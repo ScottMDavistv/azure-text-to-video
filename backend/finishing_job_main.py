@@ -24,6 +24,7 @@ import film_words
 import finishing_media as fm
 import finishing_services as fs
 import finishing_sound as sound
+import finishing_together as one
 
 SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS_TABLE", "STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER",
             "STUDIO_VERSIONS_CONTAINER", "STUDIO_FINISHING_QUEUE")
@@ -135,7 +136,8 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     """One video, and captions if wanted, for every chosen language. A line that does not fit names itself; the other
     languages are still tried, so the owner sees every such line at once."""
     base, chosen = version["base"], version["settings"]["voice"]
-    background, bad, made = sound.scene(film, base["seconds"], root=root, deadline=deadline), [], []
+    background, bad, made, whole_ones = sound.scene(film, base["seconds"], root=root, deadline=deadline), [], [], []
+    alone = room // (len(chosen["languages"]) + bool(chosen.get("together")))          # the most for one language's file
     for row in chosen["languages"]:
         code = row["language"]
         parts = [[sound.trimmed(services.speak(s, code, row["voice"])) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
@@ -158,8 +160,9 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
                 whole[start - begin:start - begin + size] = sound.samples(data)
             spoken.append((begin, whole))
         path = sound.join(film, sound.mix(background, spoken, chosen["scene_percent"]), base["seconds"], f"voice-{code}.mp4", root=root,
-                          max_bytes=room // len(chosen["languages"]), deadline=deadline)
+                          max_bytes=alone, deadline=deadline)
         made.append((path, "video/mp4"))
+        whole_ones.append((code, path, root / f"captions-{code}.srt" if chosen["captions"] else None))
         if chosen["captions"]:
             rows = voice.cues(script, code, placed)
             for name, text, kind in ((f"captions-{code}.vtt", voice.vtt(rows), "text/vtt"), (f"captions-{code}.srt", voice.srt(rows), "application/x-subrip")):
@@ -167,6 +170,8 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
                 made.append((root / name, kind))
     if bad:
         raise voice.VoiceRefused("line_too_long", lines=bad)
+    if chosen.get("together"):
+        made.append((one.together(whole_ones, root=root, max_bytes=room, deadline=deadline), "video/mp4"))
     if sum(p.stat().st_size for p, _ in made) > room:
         raise fm.MediaRefused("version_unexpected", step="size")
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
@@ -186,7 +191,7 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, servi
     logo, spoken, words = wanted.get("logo"), wanted.get("voice"), wanted.get("words")
     name = (spoken or words or {}).get("script")
     script = _script(uploads, version["project"], name) if name else None
-    if spoken and voice.checked({k: spoken[k] for k in ("script", "languages", "scene_percent", "captions")}
+    if spoken and voice.checked({k: spoken[k] for k in spoken}
                                 | {"languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]}, script, base["shots"]) != spoken:
         raise voice.VoiceRefused("script_changed")
     units = {"speech": sum(r["billed"] for r in spoken["languages"])} if spoken else film_words.units(film_words.checked(words, script), script) if words else {}

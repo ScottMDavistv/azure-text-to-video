@@ -149,8 +149,9 @@ def billed(text):
 # ------------------------------------------------------------------------------- settings
 def checked(doc, script, shots):
     """The voice part of a version's settings with everything the server knows added. ``doc``: {"script", "languages":
-    [{"language", "voice"}], "scene_percent", "captions"}."""
-    _need(type(doc) is dict and set(doc) == {"script", "languages", "scene_percent", "captions"} and type(doc["captions"]) is bool
+    [{"language", "voice"}], "scene_percent", "captions"}. 5.5 (R243): "together": true asks for the one file with every
+    language as well; what was approved before has no such key and stays as it is."""
+    _need(type(doc) is dict and set(doc) - {"together"} == {"script", "languages", "scene_percent", "captions"} and doc.get("together", True) is True and type(doc["captions"]) is bool
           and type(doc["scene_percent"]) is int and 0 <= doc["scene_percent"] <= 100 and type(doc["languages"]) is list and 1 <= len(doc["languages"]) <= len(LANGUAGES),
           "voice_settings_invalid")
     known, out = set(script["lines"][0]["text"]), []

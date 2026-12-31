@@ -50,7 +50,7 @@ export type FilmsApi = {
   words(id: string, signal?: AbortSignal): Promise<Words>
   captions(id: string, signal?: AbortSignal): Promise<Captions>
   stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>
-  file(id: string, language: Language | null, signal?: AbortSignal): Promise<Blob>
+  file(id: string, language: Language | 'all' | null, signal?: AbortSignal): Promise<Blob>
   uploadLogo(file: File, signal?: AbortSignal): Promise<StoredLogo>
   treatLogo(image: string, how: { remove_background: boolean; white: boolean }, signal?: AbortSignal): Promise<StoredLogo>
   parseScript(script: string, signal?: AbortSignal): Promise<ScriptLine[]>

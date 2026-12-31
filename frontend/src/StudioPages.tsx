@@ -283,8 +283,11 @@ export function StudioPages(parts: StudioExtras & {
   </>
 }
 
-const filesOf = (v: Version): (Language | null)[] => v.kind === 'voice' ? v.voice!.languages.map(r => r.language) : [null]
-const versionFile = (name: string, v: Version, language: Language | null) => fileName(`${name}${v.logo ? ' with logo' : ''}${language ? ' ' + LANGUAGES[language] : ''}`, '.mp4')
+/** 5.5: 'all' is the one file with every language's sound and captions inside. Versions made before it do not have it. */
+type FileOf = Language | 'all' | null
+const allInOne = (v: Version) => v.files.includes('voice-all.mp4')
+const filesOf = (v: Version): FileOf[] => v.kind !== 'voice' ? [null] : allInOne(v) ? ['all'] : v.voice!.languages.map(r => r.language)
+const versionFile = (name: string, v: Version, language: FileOf) => fileName(`${name}${v.logo ? ' with logo' : ''}${language === 'all' ? ' all languages' : language ? ' ' + LANGUAGES[language] : ''}`, '.mp4')
 
 function Watch({ title, about, id, at, build, versions, problem, player, canPlay, saving, films, off, canRedo, go, load, original, download }: {
   title: string; about: string; id: string; at: string | null; build: Build | null; versions: Version[]; problem: string; player: PlayerView; canPlay: boolean; saving: string
@@ -341,9 +344,12 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
       </section>
       {canPlay && <section className="studio-card" aria-labelledby="watch-downloads">
         <h2 id="watch-downloads">Downloads</h2>
+        {version && allInOne(version) && <p className="muted">One file holds every language{captioned ? ' and its captions' : ''}. Choose them in your player; captions start switched off. Some players and browsers play only the first language: use the single file there.</p>}
         <div className="studio-choices">
-          <button type="button" className="primary" disabled={!!saving} onClick={() => version ? download(key, versionFile(title, version, code), () => films!.file(version.id, code)) : download('b:' + id, fileName(title, '.mp4'), () => original(new AbortController().signal))}>
-            {saving === (version ? key : 'b:' + id) ? 'Getting it…' : 'Download video'}</button>
+          {version && allInOne(version) && <button type="button" className="primary" disabled={!!saving} onClick={() => download('v:' + version.id + ':all', versionFile(title, version, 'all'), () => films!.file(version.id, 'all'))}>
+            {saving === 'v:' + version.id + ':all' ? 'Getting it…' : 'Download all languages in one video'}</button>}
+          <button type="button" className={version && allInOne(version) ? 'secondary' : 'primary'} disabled={!!saving} onClick={() => version ? download(key, versionFile(title, version, code), () => films!.file(version.id, code)) : download('b:' + id, fileName(title, '.mp4'), () => original(new AbortController().signal))}>
+            {saving === (version ? key : 'b:' + id) ? 'Getting it…' : version && allInOne(version) && code ? `Download only ${LANGUAGES[code]}` : 'Download video'}</button>
           {captioned && spoken.map(c => <button key={c} type="button" className="secondary" disabled={!!saving}
             onClick={() => download('c:' + version!.id + c, fileName(`${title} ${LANGUAGES[c]}`, '.srt'), () => captionFile(c))}>Caption file, {LANGUAGES[c]}</button>)}
         </div>

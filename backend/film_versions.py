@@ -106,7 +106,9 @@ def output_room(kind, base, settings):
     if kind != "voice":
         return MAX_OUTPUT[kind]
     picture = MAX_OUTPUT["film"] if settings.get("logo") else base["size_bytes"]
-    return len(settings["voice"]["languages"]) * (picture + base["seconds"] * 20_000 + 2 * 1024 * 1024)
+    sound = len(settings["voice"]["languages"]) * (base["seconds"] * 20_000 + 2 * 1024 * 1024)
+    # 5.5: the one file holds the picture once and every language's sound and captions
+    return len(settings["voice"]["languages"]) * picture + sound + (picture + sound if settings["voice"].get("together") else 0)
 
 
 class Limits:

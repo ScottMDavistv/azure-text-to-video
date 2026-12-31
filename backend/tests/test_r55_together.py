@@ -8,6 +8,7 @@ import pytest
 import film_voice as voice
 import finishing_media as fm
 import finishing_together as one
+from test_r54_part3 import make, studio  # noqa: F401
 
 FIVE = ("en", "fr", "de", "uk", "ja")
 WORDS = {"en": "Rock & roll: 3 < 5, <b>not</b> bold", "fr": "Dès l’arrivée, « bonjour »", "de": "Größe zählt", "uk": "Щойно прибувають гості",
@@ -103,3 +104,63 @@ def test_a_wrong_list_a_broken_index_and_no_time_are_refused(tmp_path):
 
 def test_every_language_that_studio_offers_has_a_name():
     assert set(one.SHOWN) == set(voice.LANGUAGES)
+
+
+# ------------------------------------------------------------------ from the price to the download
+def _made(st, *codes, **more):
+    """A voice-over from the owner's request to the finished version, as Studio's own server sees each answer."""
+    from test_r54_part3 import TEXT, ask, keep, run, voiced
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], *codes) | more)
+    seen = st.preview(doc)
+    if seen.status_code != 200:
+        return seen, None
+    assert st.approve(doc, seen.json()).status_code == 202
+    return seen, run(st)[1]
+
+
+def test_one_approval_makes_every_language_and_the_one_file(studio):  # noqa: F811
+    from test_r54_part2 import vid
+    st = studio
+    _, report = _made(st, "en", "fr", together=True)
+    assert report["state"] == "ready", report
+    got = st.get(f"film-versions/{vid(1)}")
+    st.checked("lv-version-read", got)
+    names = [f["name"] for f in got.json()["files"]]
+    assert "voice-all.mp4" in names and {"voice-en.mp4", "voice-fr.mp4", "captions-en.srt", "captions-fr.vtt"} <= set(names)
+    answer = st.get(f"film-versions/{vid(1)}/file/all")
+    size = next(f["size_bytes"] for f in got.json()["files"] if f["name"] == "voice-all.mp4")
+    assert answer.status_code == 200 and len(answer.content) == size
+
+
+def test_it_costs_nothing_more_and_what_was_approved_before_stays_as_it_was(studio):  # noqa: F811
+    from test_r54_part2 import vid
+    old, report = _made(studio, "en", "fr")
+    assert report["state"] == "ready" and "voice-all.mp4" not in [f["name"] for f in studio.get(f"film-versions/{vid(1)}").json()["files"]]
+    assert "together" not in old.json()["settings"]["voice"]
+    assert studio.get(f"film-versions/{vid(1)}/file/all").status_code == 404
+    from test_r54_part3 import TEXT, ask, keep, voiced
+    asked = ask(studio, "voice", voice=voiced(keep(studio, TEXT).json()["script"], "en", "fr") | {"together": True})
+    new = studio.preview(asked)
+    assert new.json()["maximum_micro"] == old.json()["maximum_micro"] and new.json()["settings_digest"] != old.json()["settings_digest"]
+
+
+@pytest.mark.parametrize("value", [False, None, 1, "yes"])
+def test_only_a_plain_yes_asks_for_it(studio, value):  # noqa: F811
+    from studio_durable_gateway import versions as gw
+    assert _made(studio, "en", together=value)[0].status_code in (400, 409, 422)
+    asked = {"script": "a" * 64, "languages": [{"language": "en", "voice": "en-US-JennyNeural"}], "scene_percent": 25, "captions": True}
+    assert gw._voice(asked) and gw._voice(asked | {"together": True}) and not gw._voice(asked | {"together": value})
+
+
+def test_storage_is_held_for_the_one_file_too():
+    import film_versions as fv
+    base, row = {"seconds": 120, "size_bytes": 60_000_000}, {"language": "en"}
+    room = lambda n, **more: fv.output_room("voice", base, {"voice": {"languages": [row] * n, **more}})      # noqa: E731
+    assert room(5, together=True) == room(5) + 60_000_000 + 5 * (120 * 20_000 + 2 * 1024 * 1024)
+
+
+def test_the_address_of_the_file_is_the_only_new_one():
+    from studio_durable_gateway import versions as gw
+    root = "/projects/2f5544c3-264e-42d4-8efc-89dd73a22f16/film-versions/2f5544c3-264e-42d4-8efc-89dd73a22f17/file"
+    assert all(gw.FILE.pattern.fullmatch(root + end) for end in ("", "/en", "/all"))
+    assert not any(gw.FILE.pattern.fullmatch(root + end) for end in ("/alle", "/ALL", "/all/", "/all.mp4", "/../all"))

@@ -27,7 +27,7 @@ SERVICES = routes.Route("lv-services", re.compile(rf"/projects/(?P<project>{ID})
 NO_BODY = frozenset({"lv-services-stop", "lv-services-start"})
 BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024, "lv-services-stop": 0, "lv-services-start": 0}
 _ONE = rf"/projects/(?P<project>{ID})/film-versions/{ID}"
-FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/[a-z]{2})?\Z"), True, "video", None)
+FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/(?:[a-z]{2}|all))?\Z"), True, "video", None)
 READS = (routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
          routes.Route("lv-version-read", re.compile(_ONE + r"\Z"), True, "json", None),
          routes.Route("lv-version-stills", re.compile(_ONE + r"/stills\Z"), True, "json", None),
@@ -96,7 +96,7 @@ def _lines(rows, languages=None):
 
 def _voice(d, *, billed=False):
     keys = {"language", "voice"} | ({"billed"} if billed else set())
-    return (type(d) is dict and set(d) == {"script", "languages", "scene_percent", "captions"} and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
+    return (type(d) is dict and set(d) - {"together"} == {"script", "languages", "scene_percent", "captions"} and d.get("together", True) is True and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
             and type(d["languages"]) is list and 1 <= len(d["languages"]) <= len(LANGUAGES)
             and all(type(r) is dict and set(r) == keys and _language(r["language"]) and type(r["voice"]) is str and _VOICE.fullmatch(r["voice"]) is not None
                     and (not billed or _whole(r["billed"], 10**6)) for r in d["languages"]))
@@ -185,8 +185,8 @@ def _version(d):
           and bool(canonical_uuid(d["version_id"])) and bool(canonical_uuid(d["quote_id"])) and d["kind"] in KINDS and _whole(d["seconds"], 3600)
           and d["state"] in STATES and (d["reason"] is None or d["reason"] in _ENDED) and type(d["created_at"]) is str and _TIME.fullmatch(d["created_at"]) is not None
           and (d["ended_at"] is None or (type(d["ended_at"]) is str and _TIME.fullmatch(d["ended_at"]) is not None)) and _whole(d["maximum_micro"])
-          and _sha(d["settings_digest"]) and type(d["files"]) is list and len(d["files"]) <= 33 and (d["state"] == "ready") == bool(d["files"])
-          and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-(?:[1-9]|1[0-2])\.jpg|words\.json|voice-[a-z]{2}\.mp4|captions-[a-z]{2}\.(?:vtt|srt)", f["name"])
+          and _sha(d["settings_digest"]) and type(d["files"]) is list and len(d["files"]) <= 34 and (d["state"] == "ready") == bool(d["files"])
+          and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-(?:[1-9]|1[0-2])\.jpg|words\.json|voice-(?:[a-z]{2}|all)\.mp4|captions-[a-z]{2}\.(?:vtt|srt)", f["name"])
                   and f["type"] in ("video/mp4", "image/jpeg", "application/json", "text/vtt", "application/x-subrip") and _whole(f["size_bytes"]) and _sha(f["sha256"]) for f in d["files"]))
     _settings(d["settings"])
     _notes(d["notes"])

@@ -41,7 +41,7 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
 # Exactly the modules this job loads: no sender, no adopter, no vault reader. test_container_packaging.py runs the
 # job's work from these files alone.
 COPY deadline_send.py duration_policy.py fal_capture_envelope.py film_logo.py film_versions.py film_voice.py film_words.py finance_controls.py finishing_job_main.py .
-COPY finishing_media.py finishing_services.py finishing_sound.py ledger_client.py ledger_identity.py ledger_inventory.py ledger_wire_schema.py long_video_assembly.py long_video_plan.py .
+COPY finishing_media.py finishing_services.py finishing_sound.py finishing_together.py ledger_client.py ledger_identity.py ledger_inventory.py ledger_wire_schema.py long_video_assembly.py long_video_plan.py .
 COPY long_video_reservations.py long_video_storage_names.py paid_admission.py r184_observability.py render_request.py .
 # the shared identity helper reads this contract file at import
 COPY ledger_writer_protocol.json .

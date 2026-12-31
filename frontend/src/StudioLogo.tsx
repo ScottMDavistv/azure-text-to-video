@@ -38,7 +38,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
   useEffect(() => () => work.current?.abort(), [])
 
   const voice = keepVoice && voiceFrom?.voice ? { script: voiceFrom.voice.script, languages: voiceFrom.voice.languages.map(r => ({ language: r.language, voice: r.voice })),
-    scene_percent: voiceFrom.voice.scene_percent, captions: voiceFrom.voice.captions } : null
+    scene_percent: voiceFrom.voice.scene_percent, captions: voiceFrom.voice.captions, together: true as const } : null
   const change = (apply: () => void) => { apply(); setSeen(null); setStills(null); setNotice('') }
   async function during(what: string, job: (signal: AbortSignal) => Promise<void>) {
     if (busy) return
