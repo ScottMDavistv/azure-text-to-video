@@ -161,7 +161,7 @@ def main():
             assert len(lost) == 2 and lost[0] == lost[1], lost                                              # the same operation, asked twice, made once
             go(page, "Watch a video")
             version = page.get_by_role("button", name="With English and Arabic voice-over", exact=True)
-            expect(page.get_by_text("Being made.")).to_be_visible()
+            expect(page.get_by_text("Being made.").or_(version).first).to_be_visible()                     # it may be finished already
             expect(version).to_be_visible(timeout=120000)
             version.click()
             playing(page, 20)
@@ -257,7 +257,7 @@ def main():
             other = page.context.new_page()
             other.goto(origin)
             expect(other.get_by_role("button", name="Sign in with Microsoft")).to_be_visible()
-            other.evaluate("() => sessionStorage.setItem('studio.voice-draft.a.b.c', '{}')")
+            other.evaluate("() => { sessionStorage.setItem('studio.voice-draft.a.b.c', '{}'); sessionStorage.setItem('studio.voice-drafts-of', JSON.stringify({ who: 'demo-owner', at: Date.now() + 3600000 })) }")
             other.wait_for_timeout(1500)
             assert other.evaluate(drafts) == 1
             page.get_by_role("button", name="Sign out").click()

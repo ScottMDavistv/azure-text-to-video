@@ -123,9 +123,9 @@ test('a translation fills only the exact script and texts it was asked for', () 
 
 test('drafts live through a reload of the same account and through nothing else', () => {
   const D = { script: 'Shot 1: Hello.', lines: LINES, source: 'en', chosen: ['fr'], approved: [], speaker: 'female', scene: 25, captions: false, task: null }
-  const lines = [], channel = () => { const c = { onmessage: null, postMessage: () => { for (const o of lines) if (o !== c) o.onmessage?.({}) }, close: () => { lines.splice(lines.indexOf(c), 1) } }; lines.push(c); return c }
+  const shared = store(), clock = { t: 1e12 }, lines = [], channel = () => { const c = { onmessage: null, postMessage: () => { for (const o of lines) if (o !== c) o.onmessage?.({}) }, close: () => { lines.splice(lines.indexOf(c), 1) } }; lines.push(c); return c }
   const tab = () => {
-    const s = store(), t = { s, open: () => { t.guard?.close(); t.guard = w.draftGuard({ storage: () => s, channel }) }, page: owner => w.voiceDraft({ storage: () => s, owner, project: 'p', video: 'v' }) }
+    const s = store(), t = { s, open: () => { t.guard?.close(); t.guard = w.draftGuard({ storage: () => s, shared: () => shared, channel, now: () => ++clock.t }) }, page: owner => w.voiceDraft({ storage: () => s, owner, project: 'p', video: 'v' }) }
     t.open()
     return t
   }
@@ -151,5 +151,27 @@ test('drafts live through a reload of the same account and through nothing else'
   sign(a, 'one'); const late = sign(b, 'one')
   a.guard.saw(null); late.write(D)                                                            // and the same when it was not the button
   assert.deepEqual([kept(a), kept(b)], [0, 0])
-  assert.doesNotThrow(() => { const g = w.draftGuard({ storage: () => { throw new Error('blocked') }, channel: () => { throw new Error('none') } }); g.saw('x'); g.saw(null); g.left(); g.close() })
+  // a tab that was closed or loading while another one signed out: cleared by the mark, before anybody signs in
+  sign(a, 'one'); sign(b, 'one'); b.guard.close()
+  a.guard.left()
+  assert.equal(kept(b), 1)
+  b.open()
+  assert.equal(kept(b), 0)
+  // the same when the sign-out comes while the reloaded page still waits for a sign-in
+  sign(b, 'one'); b.open(); b.guard.saw(null)
+  assert.equal(kept(b), 1)
+  lines.length = 0                                                                            // not even listening
+  sign(a, 'one'); a.guard.left(); b.guard.saw(null)
+  assert.equal(kept(b), 0)
+  // nobody comes back: gone after fifteen minutes, on the open page and on one that is opened later
+  sign(b, 'one'); b.open(); b.guard.saw(null); clock.t += w.WAIT_MS - 1000; b.guard.saw(null)
+  assert.equal(kept(b), 1)
+  clock.t += 2000; b.guard.saw(null)
+  assert.equal(kept(b), 0)
+  sign(b, 'one'); clock.t += w.WAIT_MS; b.guard.saw('one')                                   // a long time signed in is no waiting
+  b.open(); b.guard.saw(null); b.guard.saw('one')
+  assert.equal(kept(b), 1)
+  clock.t += w.WAIT_MS; b.open()
+  assert.equal(kept(b), 0)
+  assert.doesNotThrow(() => { const g = w.draftGuard({ storage: () => { throw new Error('blocked') }, shared: () => { throw new Error('blocked') }, channel: () => { throw new Error('none') } }); g.saw('x'); g.saw(null); g.left(); g.close() })
 })

@@ -68,8 +68,8 @@ def test_a_quiet_last_sound_after_a_pause_is_still_there(speed, room, tmp_path):
     """A last consonant is easily 45 dB quieter than the vowel before it, and a studio has a tone of its own."""
     for seed in range(4):
         rnd = random.Random(seed)
-        words = sound.samples(spoken(1 + seed, before=0.1, after=0.12 + seed / 10, seed=seed)) + quiet(0.05)
-        whole = array("h", [v + rnd.randint(-room, room) for v in words + array("h", bytes(2 * int(0.6 * RATE)))])
+        words = sound.samples(spoken(1.5 + seed, before=0.1, after=0.06 + seed / 20, seed=seed)) + quiet(0.05)
+        whole = array("h", [v + rnd.randint(-room, room) for v in words + array("h", bytes(2 * int(0.3 * RATE)))])
         data = sound.trimmed(sound.raw(whole))
         kept, lead = sound.samples(data), 0 if room else int(0.1 * RATE) - sound.HEAD                  # with a room's tone nothing is taken away
         near = lambda values, at: max(map(abs, values[max(0, int(at) - RATE // 20):int(at) + RATE // 10]))     # noqa: E731
@@ -79,19 +79,56 @@ def test_a_quiet_last_sound_after_a_pause_is_still_there(speed, room, tmp_path):
         assert out is not None and near(sound.samples(out), at / speed) >= 30
 
 
-def test_a_sentence_whose_last_sound_is_lost_by_the_tool_is_not_used(tmp_path, monkeypatch):
-    """The end is measured before silence is added: the right length alone proves nothing."""
-    data = sound.trimmed(sound.raw(sound.samples(spoken(2, after=0.03)) + quiet(0.04, 60) + array("h", bytes(RATE))))
-    real = fm._run
+def _vowel(ms):
+    return array("h", [int(6000 * math.sin(2 * math.pi * 180 * i / RATE)) for i in range(RATE * ms // 1000)])
 
-    def cut(args, *, root, deadline):
+
+@pytest.mark.parametrize("room", [0, 15])
+@pytest.mark.parametrize("hz,loud", [(900, 40), (3000, 40), (2000, 120), (6000, 600)])
+def test_a_20_ms_consonant_beside_a_loud_vowel_is_copied_sample_by_sample(room, hz, loud, tmp_path, monkeypatch):
+    """The review's case, at both ends. The tool here even swallows 20 ms at each edge of what it gets: it never gets these."""
+    rnd = random.Random(7)
+    sharp = array("h", [int(loud * math.cos(2 * math.pi * hz * i / RATE)) for i in range(RATE // 50)])
+    rest = array("h", bytes(2 * (RATE // 3 if room else 0)))
+    whole = sharp + _vowel(90) + sound.samples(spoken(1.3, before=0, after=0, seed=3)) + _vowel(90) + sharp + rest
+    if room:
+        whole = array("h", [v + rnd.randint(-room, room) for v in whole])
+    real, eats = fm._run, []
+
+    def tool(args, *, root, deadline):
+        real(args, root=root, deadline=deadline)
+        if eats:
+            out = sound.samples((root / "fast.raw").read_bytes())
+            first, end = sound._heard(out)
+            (root / "fast.raw").write_bytes(sound.raw(array("h", bytes(2 * RATE // 10)) + out[first + RATE // 50:end - RATE // 50] + array("h", bytes(2 * RATE // 10))))
+    monkeypatch.setattr(fm, "_run", tool)
+    edge = RATE // 50 + RATE // 50
+    for speed in (1.005, 1.04, 1.08):
+        for eaten in (False, True):
+            eats[:] = [1] * eaten
+            out = sound.faster(sound.raw(whole), speed, root=tmp_path, deadline=time.monotonic() + 60)
+            assert out is not None or eaten
+            if out is not None:
+                a, b = sound._heard(sound.samples(out))
+                x, y = sound._heard(whole)
+                fast = sound.samples(out)[a:b]
+                assert fast[:edge] == whole[x:x + edge] and fast[-(edge + len(rest) - (len(whole) - y)):] == whole[y - edge - len(rest) + (len(whole) - y):y]
+
+
+def test_a_sound_that_the_tool_loses_inside_a_sentence_is_noticed(tmp_path, monkeypatch):
+    """60 ms of nothing where a vowel was, everything else right: another try, and another, then the line is named."""
+    data, real, runs = sound.trimmed(spoken(2.5, seed=5)), fm._run, []
+
+    def tool(args, *, root, deadline):
         real(args, root=root, deadline=deadline)
         out = sound.samples((root / "fast.raw").read_bytes())
-        end = sound._heard(out)[1]
-        (root / "fast.raw").write_bytes(sound.raw(out[:end - RATE // 25] + array("h", bytes(2 * (len(out) - end + RATE // 25)))))
+        at = max(range(len(out) // 3, 2 * len(out) // 3), key=lambda i: abs(out[i]))
+        out[at:at + RATE * 3 // 50] = array("h", bytes(2 * (RATE * 3 // 50)))
+        (root / "fast.raw").write_bytes(sound.raw(out))
+        runs.append(1)
     assert sound.faster(data, 1.05, root=tmp_path, deadline=time.monotonic() + 60) is not None
-    monkeypatch.setattr(fm, "_run", cut)
-    assert sound.faster(data, 1.05, root=tmp_path, deadline=time.monotonic() + 60) is None
+    monkeypatch.setattr(fm, "_run", tool)
+    assert sound.faster(data, 1.05, root=tmp_path, deadline=time.monotonic() + 60) is None and len(runs) == 3
 
 
 def test_a_line_that_cannot_be_spoken_faster_is_named_and_not_a_failure_of_the_job():
@@ -333,6 +370,44 @@ def test_every_message_has_the_starts_one_end_and_nothing_is_paid_or_stored_afte
     monkeypatch.setattr(fv.Store, "finish", lambda self, mine, state, **r: pytest.fail(state) if clock.t > job.WORK_SECONDS + job.LAST_SECONDS else True)
     lines = _start(st, clock)
     assert ends == [job.WORK_SECONDS] * 2 and lines[1]["reason"] == "took_too_long" and lines[1]["state"] == "approved"
+
+
+@pytest.mark.parametrize("slow", ["still_mine", "finish", "_stored_bytes"])
+def test_time_lost_in_the_last_readings_is_seen_before_the_write(studio, waits, monkeypatch, slow):  # noqa: F811
+    """The clock moves inside the reading, after every earlier look at it: still no file, and no final word."""
+    st, lost = studio, {"t": 0.0, "on": slow == "still_mine"}
+    words(st, 1)
+    uploads, commits = [], []
+
+    def after(owner, name, **k):
+        real = getattr(owner, name)
+
+        def wrapped(*a, **kw):
+            out = real(*a, **kw)
+            lost["t"] += 900 * lost["on"]
+            return out
+        monkeypatch.setattr(owner, name, wrapped)
+    if slow == "still_mine":
+        after(fv.Store, "still_mine")
+    if slow == "finish":
+        after(fv.Store, "_budget")                                   # the last thing that is read before the final write
+    if slow == "_stored_bytes":
+        after(job, "_stored_bytes")
+    kept, end = job._keep, fv.Store._commit
+    monkeypatch.setattr(job, "_keep", lambda *a: (lambda r: uploads.append(1) or lost.update(on=True) or r)(kept(*a)))
+    monkeypatch.setattr(fv.Store, "_commit", lambda self, *ops: commits.append(ops) or end(self, *ops))
+    env = {**st.env, "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}
+    t0 = time.monotonic()
+    act, report = job.handle(vid(1), fv.Store(st.table), fv.Limits(env), films=st.s.container, uploads=st.s.images, outputs=st.outputs, services=st.azure.services,
+                             clock=lambda: time.monotonic() + lost["t"], ends=t0 + job.WORK_SECONDS)
+    assert len(uploads) == (0 if slow == "still_mine" else 1)
+    assert len(commits) == 1 and act == 60 and report["state"] == "waiting"                          # the run's own count and nothing after it
+    row = fv.Store(st.table).get(vid(1))
+    assert row["state"] == "approved" and row["leaseEndsAt"] and not [k for k in st.outputs.objects if slow == "still_mine"]
+    monkeypatch.setattr(fv.Store, "_commit", end)
+    st.s.clock.t += fv.LEASE + timedelta(seconds=1)                                                  # and it is settled like a run that died
+    lost.update(t=0.0, on=False)
+    assert run(st)[1]["state"] == "ready"
 
 
 def test_one_broken_message_does_not_keep_the_others(studio, waits, monkeypatch):  # noqa: F811

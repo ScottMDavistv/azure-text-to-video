@@ -92,13 +92,14 @@ def _read_back(blob, size, digest):
     return props["etag"]
 
 
-def _keep(container, key, path, kind):
-    """Create-only, then every stored byte read back under one ETag. Returns the file's part of the receipt."""
+def _keep(container, key, path, kind, go=lambda: None):
+    """``go``: raises when it is too late; asked when nothing slow stands before the write any more. Create-only, then every stored byte read back under one ETag. Returns the file's part of the receipt."""
     from azure.core.exceptions import AzureError
     from azure.storage.blob import ContentSettings
     data = path.read_bytes()
     digest = sha256(data).hexdigest()
     blob = container.get_blob_client(key)
+    go()
     try:
         blob.upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, content_settings=ContentSettings(content_type=kind),
                          metadata={"sha256": digest})
@@ -171,15 +172,16 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
 
 
-def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None, check=lambda: None):
+def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
-    version; asked right before every file is stored. ``check``: raises after a Stop; asked right before every paid call."""
+    version; asked right before every file is stored. ``check``: raises after a Stop or when it is too late; asked right
+    before every paid call. ``go``: the same for the time alone, with nothing to read."""
     at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"              # each run its own place
 
     def keep(path, kind):
         if not mine():
             raise LeaseLost("lease_lost")
-        return _keep(outputs, at + path.name, path, kind)
+        return _keep(outputs, at + path.name, path, kind, go)
     base, wanted = version["base"], version["settings"]
     logo, spoken, words = wanted.get("logo"), wanted.get("voice"), wanted.get("words")
     name = (spoken or words or {}).get("script")
@@ -248,6 +250,9 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
     ends = began + WORK_SECONDS if ends is None else ends
     whole = ends - began >= WORK_SECONDS - 60                      # False: others used a part of this start before
     what, version = store.claim(version_id, limits, lambda: ends - clock() >= need)
+
+    def last():                                                    # after it this start writes nothing at all
+        return clock() < ends + LAST_SECONDS
     if what == "late":                                             # nothing was counted: another start has the time for it
         return 0, {"state": "waiting", "reason": "no_time_left"}
     if what == "drop":
@@ -259,15 +264,18 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
     if what == "close":
         version, why = version
         try:
-            store.close(version, why, used=_stored_bytes(outputs, version))
+            store.close(version, why, used=_stored_bytes(outputs, version), in_time=last)
         except TryAgain as again:
             return 300, {"state": "approved", "reason": str(again)}
     else:
-        def check(more=0):                                         # before every paid call, every stored file and the last write
+        def go():
+            if clock() >= ends:
+                raise fm.MediaRefused("took_too_long")
+
+        def check():                                               # the time is asked last: the reading before it may be slow
             if store.stopped_for(version):
                 raise TryAgain("services_stopped")
-            if clock() >= ends + more:                             # asked last: the reading above may have been slow
-                raise fm.MediaRefused("took_too_long")
+            go()
 
         def mine():
             check()
@@ -276,22 +284,20 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             try:
                 check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
-                                      mine=mine, services=services, check=check)
-                used = _stored_bytes(outputs, version)
-                check(LAST_SECONDS)
-                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=used)
+                                      mine=mine, services=services, check=check, go=go)
+                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version), in_time=last)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 if str(refused) == "took_too_long" and not whole:
                     raise TryAgain("took_too_long") from None      # it had only what others left of this start
                 step = {"step": refused.step} if getattr(refused, "step", None) else {}
                 lines = getattr(refused, "where", {}).get("lines")
-                store.finish(version, fv.FAILED, reason=str(refused), notes={"lines": lines} if lines else None, used=_stored_bytes(outputs, version))
+                store.finish(version, fv.FAILED, reason=str(refused), notes={"lines": lines} if lines else None, used=_stored_bytes(outputs, version), in_time=last)
             except fs.ServiceDown:
                 raise TryAgain("service_unavailable") from None
         except LeaseLost:
             return 60, {"state": "waiting", "reason": "lease_lost"}
         except TryAgain as again:
-            store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain))
+            store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain), in_time=last)
             return min(60 * 2 ** version["runs"], 900), {"state": "approved", "run": version["runs"], "reason": str(again)}
     now = store.get(version_id)                                    # a message goes only after a final state was read
     if now is not None and now["state"] in fv.FINAL:

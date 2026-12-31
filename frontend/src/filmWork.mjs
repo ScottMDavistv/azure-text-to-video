@@ -69,7 +69,7 @@ export const scriptOf = (file, source) => file[source]?.length ? file[source].ma
 export const writeLanguageFile = (lines, codes) => codes.map(c => [LANGUAGES[c], ...lines.map((l, i) => `${l.shot === null ? 'Line ' + (i + 1) : 'Shot ' + l.shot}: ${l.text[c] ?? ''}`)].join('\r\n')).join('\r\n\r\n') + '\r\n'
 
 // ---- the draft of a voice-over: in this tab only, for this account, project and video, until it is sent or the tab is closed
-const DRAFT = 'studio.voice-draft.', DRAFT_OF = 'studio.voice-drafts-of', MAX_DRAFT = 1_000_000
+const DRAFT = 'studio.voice-draft.', DRAFT_OF = 'studio.voice-drafts-of', SIGNED_OUT = 'studio.signed-out-at', MAX_DRAFT = 1_000_000
 const codeOk = c => Object.hasOwn(LANGUAGES, c)
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 function draftOk(d) {
@@ -110,26 +110,33 @@ export function forgetDrafts(storage) {
 }
 
 // ---- whose drafts this tab may hold
-/** ``saw(account)``: after every look at who is signed in (null: nobody). A reload always signs out of this page's memory, so
- *  until somebody has signed in, the drafts wait; they stay only if it is the same account. Any later change, a sign-out
- *  here (``left()``) or one in another tab clears everything in every tab. */
-export function draftGuard({ storage, channel = () => new BroadcastChannel('studio.sign-out') }) {
-  let last, line = null
-  const forget = () => forgetDrafts(storage)
-  const holder = who => { try { if (who) storage().setItem(DRAFT_OF, who); else storage().removeItem(DRAFT_OF) } catch { /* nothing is kept */ } }
-  const held = () => { try { return storage().getItem(DRAFT_OF) } catch { return null } }
-  const tell = () => { try { line?.postMessage('signed-out') } catch { /* closed */ } }
+/** ``saw(account)``: after every look at who is signed in (null: nobody). Sign-in lives in this page's memory alone, so right after
+ *  every reload nobody is signed in, and that says nothing about a sign-out. What does: a mark that every sign-out leaves for
+ *  all tabs, also those that were closed or loading then. Without one the drafts wait ``WAIT_MS`` from the last moment their
+ *  owner was seen here, and stay only for that same account. Any later change and any sign-out clear them in every tab. */
+export const WAIT_MS = 15 * 60 * 1000, SEEN_MS = 20 * 1000
+export function draftGuard({ storage, shared = () => window.localStorage, channel = () => new BroadcastChannel('studio.sign-out'), now = () => Date.now() }) {
+  let last, line = null, written = 0
+  const forget = () => { forgetDrafts(storage); try { storage().removeItem(DRAFT_OF) } catch { /* nothing was kept */ } }
+  const hold = () => { written = now(); try { storage().setItem(DRAFT_OF, JSON.stringify({ who: last, at: written })) } catch { /* nothing is kept */ } }
+  const held = () => { try { const h = JSON.parse(storage().getItem(DRAFT_OF)); return typeof h?.who === 'string' && Number.isFinite(h.at) ? h : null } catch { return null } }
+  const out = () => { try { return Number(shared().getItem(SIGNED_OUT)) || 0 } catch { return 0 } }
+  const tell = () => { try { shared().setItem(SIGNED_OUT, String(now())) } catch { /* the message below then */ } try { line?.postMessage('signed-out') } catch { /* closed */ } }
+  const fresh = h => !!h && h.at > out() && now() - h.at < WAIT_MS
   // another tab signed out: whoever is still signed in here goes on, but what was kept is gone, and nothing old writes again
-  try { line = channel(); line.onmessage = () => { forget(); holder(last ?? null) } } catch { /* this tab only then */ }
+  try { line = channel(); line.onmessage = () => { forget(); if (last) hold() } } catch { /* the mark alone then */ }
+  if (!fresh(held())) forget()
   return {
     saw(who) {
-      if (who === last || (last === undefined && !who)) return
-      if (last === undefined ? held() !== who : true) forget()
+      if (last === undefined && !who) { if (!fresh(held())) forget(); return }
+      if (who === last) { if (who && now() - written >= SEEN_MS) { if (written <= out()) forget(); hold() } return }
+      const h = held()
+      if (last !== undefined || !fresh(h) || h.who !== who) forget()
       if (last) tell()
       last = who
-      holder(who)
+      if (who) hold()
     },
-    left() { forget(); holder(null); last = null; tell() },
+    left() { forget(); last = null; tell() },
     close() { try { line?.close() } catch { /* closed */ } },
   }
 }
