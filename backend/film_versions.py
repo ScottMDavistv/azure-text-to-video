@@ -26,7 +26,7 @@ finishing work and see its money.
 Stop: every press of "Stop the services" writes the next stop number on the budget row. Every approval and every run is
 conditional on that row, so none is committed after it. A run holds the number it was claimed under and looks at it at the
 last moment before every paid request is sent and before every stored file, so a quick Start does not revive it. Messages are
-left where they are: a start that Azure still makes reads one, puts it back for five minutes and ends. So neither
+left where they are: a start that Azure still makes reads them, puts them back for five minutes and ends. So neither
 Stop nor Start can lose approved work, and Start is only the mark. A result whose files were all stored before the
 Stop may still be written; that pays for nothing.
 
@@ -310,6 +310,17 @@ class Store:
         doc, _, stamp = self._read_stamped("version:" + version_id)
         return None if doc is None else self._seen(version_id, doc, stamp, self._read("origin:" + version_id)[0])
 
+    def about(self, version_id):
+        """(what a waiting message is for, True if nobody waits for it): only for the job's order and its log. Nothing is
+        decided by it; ``claim`` reads and proves everything itself."""
+        try:
+            doc = self._read("version:" + version_id)[0]
+        except VersionUncertain:
+            doc = None
+        task = ((doc or {}).get("settings") or {}).get("words")
+        kind = (doc or {}).get("kind")
+        return (kind if kind in KINDS else "unknown"), type(task) is dict and task.get("task") == "describe"
+
     def owned(self, project, owner, version_id):
         """The version, or the same refusal for a missing one and for someone else's."""
         doc = self.get(version_id)
@@ -501,9 +512,10 @@ class Store:
         raise VersionUncertain("versions_busy")
 
     # ------------------------------------------------------------------------------- the finishing job
-    def claim(self, version_id, limits):
+    def claim(self, version_id, limits, in_time=lambda: True):
         """What to do with a message: ("drop", None), ("later", seconds), ("close", (version, reason)),
-        ("held", None) or ("work", version). A run
+        ("held", None), ("late", None) or ("work", version). ``in_time``: asked after everything was read, right before a run
+        is counted; False: too little time is left, nothing was counted and the message is for another start. A run
         is recorded, and its price moved from reserved to spent, before anything is done for it. "close": no more
         runs, and nothing was charged now; the job looks what is stored and then writes ``failed``."""
         for _ in range(8):
@@ -554,6 +566,8 @@ class Store:
             n = doc["runs"] + 1
             new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n, "runDay": b["day"], "stops": b["stops"]}
             run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": price}
+            if not in_time():
+                return "late", None
             if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look, "runs": b["runs"] + 1}, betag),
                             ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
                 return "work", new
@@ -571,8 +585,9 @@ class Store:
         return ({"reserved": b["reserved"] - price, "previewReserved": b["previewReserved"] - price * look, "spent": b["spent"] + again,
                  "previewSpent": b["previewSpent"] + again * look}, {"charging": 0, "runDay": None, "reserved": doc["reserved"] - price})
 
-    def _end(self, doc, etag, state, *, mine=None, reason=None, receipt=None, notes=None, used=None):
-        """The one final write: state, receipt, and everything still reserved given back."""
+    def _end(self, doc, etag, state, *, mine=None, reason=None, receipt=None, notes=None, used=None, in_time=lambda: True):
+        """The one final write: state, receipt, and everything still reserved given back. ``in_time``: asked after every
+        reading, right before the write; False: nothing is written, and the lease's end settles it as for a run that died."""
         b, betag = self._budget(doc["project"])
         money, mine_now = self._paid(doc, b)
         b, doc = {**b, **money}, {**doc, **mine_now}
@@ -581,6 +596,8 @@ class Store:
         new = {**doc, "state": state, "reason": reason, "receipt": receipt, "notes": notes, "endedAt": self.clock().isoformat(),
                "reserved": 0, "heldBytes": kept, "leaseEndsAt": None, "publishBy": doc["leaseEndsAt"]}
         if mine is not None and not self._holds(doc, mine, SURE):     # read last, with a minute to spare
+            return None
+        if not in_time():
             return None
         return self._commit(("budget:" + doc["project"], {**b, "reserved": b["reserved"] - doc["reserved"],
                                                                 "previewReserved": b["previewReserved"] - look, "stored": b["stored"] - doc["heldBytes"] + kept}, betag),
@@ -594,11 +611,11 @@ class Store:
         """Asked before every stored file: this run holds the claim and its lease has not ended."""
         return self._holds(self._read("version:" + mine["id"])[0], mine)
 
-    def close(self, seen, reason, *, used):
+    def close(self, seen, reason, *, used, in_time=lambda: True):
         """``failed`` with no run of its own: nobody holds the version and nothing is charged."""
         doc, etag = self._read("version:" + seen["id"])
         return (doc is not None and doc["state"] == APPROVED and doc["claim"] == seen["claim"] and doc["leaseEndsAt"] is None
-                and self._proved(seen["id"], doc) and self._end(doc, etag, FAILED, reason=reason, used=used))
+                and self._proved(seen["id"], doc) and self._end(doc, etag, FAILED, reason=reason, used=used, in_time=in_time))
 
     def finish(self, mine, state, **result):
         """Ready or failed, only by the run that holds the claim inside its lease. True: this is the version's result."""
@@ -610,11 +627,12 @@ class Store:
                 return done is True
         raise VersionUncertain("versions_busy")
 
-    def give_back(self, mine, reason, *, uncertain=False):
+    def give_back(self, mine, reason, *, uncertain=False, in_time=lambda: True):
         """This run stopped for a reason that may pass: the next delivery may start at once. ``uncertain``: a file of
         it may still arrive, so its whole room stays counted."""
         doc, etag = self._read("version:" + mine["id"])
         if self._holds(doc, mine) and self._proved(mine["id"], doc):
             b, betag = self._budget(doc["project"])
             money, now_mine = self._paid(doc, b)
-            self._commit(("budget:" + doc["project"], {**b, **money}, betag), ("version:" + mine["id"], {**doc, **now_mine, "leaseEndsAt": None, "reason": reason, "lostRuns": doc["lostRuns"] + uncertain}, etag))
+            if in_time():
+                self._commit(("budget:" + doc["project"], {**b, **money}, betag), ("version:" + mine["id"], {**doc, **now_mine, "leaseEndsAt": None, "reason": reason, "lostRuns": doc["lostRuns"] + uncertain}, etag))

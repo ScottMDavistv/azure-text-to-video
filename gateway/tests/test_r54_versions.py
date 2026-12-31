@@ -57,7 +57,7 @@ def test_each_read_passes_only_when_switched_on(tail, answer):
 
 @pytest.mark.parametrize("change", [{"kind": "voice"}, {"quote_id": "x"}, {"extra": 1}, {"settings_digest": "x"}, {"maximum_micro": 1.0}, {"maximum_micro": True}, {"version_id": None},
                                     {"logo": {**ASK["logo"], "width": 1}}, {"logo": {"image": "../x", "appearances": [SHOW]}}, {"logo": {"image": "a" * 64, "appearances": []}},
-                                    {"logo": {"image": "a" * 64, "appearances": [SHOW] * 4}}, {"logo": {"image": "a" * 64, "appearances": [{**SHOW, "position": "left;x"}]}}])
+                                    {"logo": {"image": "a" * 64, "appearances": [SHOW] * 13}}, {"logo": {"image": "a" * 64, "appearances": [{**SHOW, "position": "left;x"}]}}])
 def test_a_wrong_request_never_reaches_the_api(change):
     got, conn, _ = write(FILM, "film-versions", {**SEND, **change}, 202, VERSION)
     assert got[0] == 422 and not conn.calls

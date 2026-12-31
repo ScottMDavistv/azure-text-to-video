@@ -89,8 +89,45 @@ def main():
             page.get_by_label("Arabic", exact=True).check()
             check = page.get_by_role("button", name="Check length and price")
             expect(check).to_be_disabled()                                                                 # nothing unread is ever spoken
-            page.get_by_role("button", name="Translate", exact=True).click()
+            with page.expect_response(lambda r: r.url.endswith("/film-versions") and r.request.method == "POST"):
+                page.get_by_role("button", name="Translate", exact=True).click()
+            page.route("**/film-versions/*", lambda route: route.abort())                                  # its result cannot be read for a moment
+            note = page.get_by_text("Waiting for the translation: Arabic")                                 # 5.4.4: said where the button is
+            expect(note).to_be_visible()
+            expect(page.get_by_role("cell", name="Translating…")).to_be_visible()
+            picture(page, "11b-waiting")
+            go(page, "Watch a video")                                                                      # left and opened again, as after a reload
+            go(page, "Add a voice-over")
+            expect(note).to_be_visible()
+            page.unroute("**/film-versions/*")
+            assert "Welcome to the beach." in page.get_by_role("textbox", name="Script").input_value()
             expect(page.get_by_label("Arabic, line 1")).to_have_value("[ar] Welcome to the beach.", timeout=90000)
+            expect(note).to_have_count(0)
+            page.get_by_label("French", exact=True).check()                                                # a translation is ready, but its text cannot be fetched
+            page.route("**/film-versions/*/words", lambda route: route.abort())
+            page.get_by_role("button", name="Translate", exact=True).click()
+            expect(page.get_by_role("alert")).to_be_visible(timeout=90000)
+            fill = page.get_by_label("Fill in translations from a file")                                    # so the owner fills in and approves other words
+            fill.set_input_files({"name": "f.txt", "mimeType": "text/plain", "buffer": "French\nLine 1: Mon texte.\nLine 2: Le mien aussi.\n".encode()})
+            page.get_by_role("button", name="Approve the French translation").click()
+            page.unroute("**/film-versions/*/words")
+            go(page, "Watch a video")
+            go(page, "Add a voice-over")
+            expect(page.get_by_text("An older translation arrived and was not used for French")).to_be_visible(timeout=60000)
+            expect(page.get_by_label("French, line 1")).to_have_value("Mon texte.")                         # what was approved is what stands there
+            expect(page.get_by_label("French, line 2")).to_have_value("Le mien aussi.")
+            expect(page.get_by_role("button", name="Approve the French translation")).to_have_count(0)
+            page.get_by_label("French", exact=True).uncheck()
+            fill = page.get_by_label("Fill in translations from a file")                                    # 5.4.4: one file fills every language
+            fill.set_input_files({"name": "t.txt", "mimeType": "text/plain", "buffer": "German\nLine 1: Hallo.\n".encode()})
+            expect(page.get_by_role("alert")).to_contain_text("German: no text for")
+            expect(page.get_by_label("German", exact=True)).not_to_be_checked()                             # nothing was changed
+            fill.set_input_files({"name": "t.txt", "mimeType": "text/plain", "buffer": "German\nLine 1: Hallo.\nLine 2: Alle freuen sich.\n".encode()})
+            expect(page.get_by_label("German, line 2")).to_have_value("Alle freuen sich.")
+            with page.expect_download() as texts:
+                page.get_by_role("button", name="Download all texts").click()
+            assert "Hallo." in Path(texts.value.path()).read_text(encoding="utf-8") and "[ar] Welcome" in Path(texts.value.path()).read_text(encoding="utf-8")
+            page.get_by_label("German", exact=True).uncheck()
             page.get_by_label("Arabic, line 1").fill("مرحبا بكم في شاطئ Hitech.")
             page.get_by_label("Arabic, line 2").fill("الطائرات الورقية تطير والجميع سعداء.")
             expect(check).to_be_disabled()
@@ -124,7 +161,7 @@ def main():
             assert len(lost) == 2 and lost[0] == lost[1], lost                                              # the same operation, asked twice, made once
             go(page, "Watch a video")
             version = page.get_by_role("button", name="With English and Arabic voice-over", exact=True)
-            expect(page.get_by_text("Being made.")).to_be_visible()
+            expect(page.get_by_text("Being made.").or_(version).first).to_be_visible()                     # it may be finished already
             expect(version).to_be_visible(timeout=120000)
             version.click()
             playing(page, 20)
@@ -149,6 +186,13 @@ def main():
             page.get_by_role("textbox", name="Say what you want").fill("Bottom right for the first three seconds, then fade out.")
             page.get_by_role("button", name="Fill in the settings below").click()
             expect(page.get_by_label("Gone by")).to_have_value("0:03", timeout=90000)
+            page.get_by_role("checkbox", name="Shot 2").check()                                             # 5.4.4: times from shots
+            page.get_by_role("button", name="Use these shots").click()
+            expect(page.get_by_label("Appears at")).to_have_value("0:10")
+            expect(page.get_by_label("Gone by")).to_have_value("End")
+            page.get_by_label("Appears at").fill("0:00")
+            page.get_by_label("Gone by").fill("0:03")
+            picture(page, "14a-shots")
             page.get_by_role("button", name="Show test pictures").click()
             expect(page.get_by_role("img", name="Test picture 1 with the logo")).to_be_visible(timeout=120000)
             page.get_by_role("button", name="Add another appearance").click()
@@ -171,10 +215,12 @@ def main():
             page.get_by_label("This script is written in").select_option("fr")
             page.get_by_role("textbox", name="Script").fill("Bienvenue à la plage.")
             page.get_by_role("button", name="Use this script").click()
+            page.get_by_label("Arabic", exact=True).uncheck()                                              # the page still has the last voice-over's choices
             page.get_by_label("English", exact=True).check()
             page.get_by_role("button", name="Translate", exact=True).click()
             expect(page.get_by_label("English, line 1")).to_have_value("[en] Bienvenue à la plage.", timeout=90000)
             page.get_by_role("button", name="Approve the English translation").click()
+            page.get_by_label("Make captions in each language").uncheck()
             page.get_by_label("Keep the logo from your last version").uncheck()
             page.get_by_role("button", name="Check length and price").click()
             page.get_by_role("button", name="Make the voice-over").click()
@@ -184,13 +230,7 @@ def main():
             playing(page, 20)
             expect(page.get_by_role("combobox", name="Voice")).to_have_value("fr")
             expect(page.get_by_role("button", name="Captions")).to_have_count(0)                            # none were asked for
-            go(page, "Add a voice-over")                                                                   # exactly the same again is never a second one
-            page.get_by_label("This script is written in").select_option("fr")
-            page.get_by_role("textbox", name="Script").fill("Bienvenue à la plage.")
-            page.get_by_role("button", name="Use this script").click()
-            page.get_by_label("English", exact=True).check()
-            page.get_by_role("button", name="Translate", exact=True).click()
-            page.get_by_role("button", name="Approve the English translation").click(timeout=30000)
+            go(page, "Add a voice-over")                                                                   # exactly the same again is never a second one; the page still has it
             page.get_by_label("Keep the logo from your last version").uncheck()
             page.get_by_role("button", name="Check length and price").click()
             expect(page.get_by_text("You already have exactly this voice-over.")).to_be_visible()
@@ -208,6 +248,21 @@ def main():
                     if width == 390:
                         picture(page, "narrow-" + name.replace(" ", "-").lower())
             assert len(page.approvals) == 1 and page.problems == [], (page.approvals, page.problems)       # nothing was sent to Fal again
+            drafts = "() => Object.keys(sessionStorage).filter(k => k.startsWith('studio.voice-draft.')).length"
+            assert page.evaluate(drafts) == 1
+            page.reload()                                                                                  # a reload forgets who is signed in, not the draft
+            page.get_by_role("button", name="Sign in with Microsoft").click()
+            expect(page.get_by_role("button", name="Sign out")).to_be_visible()
+            assert page.evaluate(drafts) == 1
+            other = page.context.new_page()
+            other.goto(origin)
+            expect(other.get_by_role("button", name="Sign in with Microsoft")).to_be_visible()
+            other.evaluate("() => { sessionStorage.setItem('studio.voice-draft.a.b.c', '{}'); sessionStorage.setItem('studio.voice-drafts-of', JSON.stringify({ who: 'demo-owner', at: Date.now() + 3600000 })) }")
+            other.wait_for_timeout(1500)
+            assert other.evaluate(drafts) == 1
+            page.get_by_role("button", name="Sign out").click()
+            page.wait_for_timeout(1000)
+            assert page.evaluate(drafts) == 0 and other.evaluate(drafts) == 0                               # signed out in one tab: gone in both
             page.context.close()
 
             fresh = base.open_long_video(browser, origin)                                                 # another browser: the past is not downloaded

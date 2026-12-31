@@ -1,3 +1,4 @@
+import { draftGuard } from './filmWork.mjs'
 import { useEffect, useRef, useState } from 'react'
 import {
   getSignedInAccount, initializeAuth,
@@ -17,6 +18,7 @@ export default function App() {
   const [accountIdentity, setAccountIdentity] = useState<string | null>(null)
   const authTransition = useRef(false)
   const authEpoch = useRef(0)
+  const drafts = useRef<ReturnType<typeof draftGuard> | null>(null)
   const [authMessage, setAuthMessage] = useState(
     configured ? READY :
       'Entra frontend registration is required for sign-in.',
@@ -24,6 +26,7 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   useEffect(() => {
     if (!configured) return
+    const guard = drafts.current = draftGuard({ storage: () => window.sessionStorage })
     let alive = true
     let checking = false
     async function syncIdentity() {
@@ -33,10 +36,12 @@ export default function App() {
       try {
         const account = await getSignedInAccount()
         if (!alive || authTransition.current || epoch !== authEpoch.current) return
+        guard.saw(account?.homeAccountId ?? null)               // before any page of this account is shown
         setAccountIdentity(account?.homeAccountId ?? null)
         setAccountName(account?.name ?? account?.username ?? null)
       } catch {
         if (alive && !authTransition.current && epoch === authEpoch.current) {
+          guard.saw(null)
           setAccountIdentity(null)
           setAccountName(null)
         }
@@ -50,6 +55,7 @@ export default function App() {
     window.addEventListener('focus', syncIdentity)
     return () => {
       alive = false
+      guard.close()
       window.clearInterval(timer)
       window.removeEventListener('focus', syncIdentity)
     }
@@ -62,6 +68,7 @@ export default function App() {
     try {
       await signIn()
       const account = await getSignedInAccount()
+      drafts.current?.saw(account?.homeAccountId ?? null)
       setAccountIdentity(account?.homeAccountId ?? null)
       setAccountName(account?.name ?? account?.username ?? null)
     } catch {
@@ -70,6 +77,7 @@ export default function App() {
   }
   async function logout() {
     forgetProjects(() => window.localStorage)
+    drafts.current?.left()
     authTransition.current = true
     authEpoch.current += 1
     // Unmount SecureStudio and revoke any owned Blob URL before MSAL popup.

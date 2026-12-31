@@ -574,7 +574,7 @@ def test_lines_that_do_not_fit_are_all_named_and_nothing_is_stored(studio):
     name = keep(st, TEXT).json()["script"]
     doc = ask(st, "voice", voice=voiced(name, "en", "fr"))
     st.approve(doc, st.preview(doc).json())
-    assert run(st)[1] | {"at": 0} == {"at": 0, "job": "finishing", "version": vid(1), "state": "failed", "run": 1, "reason": "line_too_long"}
+    assert run(st)[1] | {"at": 0, "seconds": 0} == {"at": 0, "seconds": 0, "kind": "voice", "job": "finishing", "version": vid(1), "state": "failed", "run": 1, "reason": "line_too_long"}
     v = st.get(f"film-versions/{vid(1)}")
     st.checked("lv-version-read", v)
     assert [(x["language"], x["count"], [r["line"] for r in x["lines"]]) for x in v.json()["notes"]["lines"]] == [("en", 2, [1, 2]), ("fr", 2, [1, 2])] and not st.outputs.objects

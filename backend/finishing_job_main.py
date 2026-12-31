@@ -1,4 +1,6 @@
-"""Release 5.4 part 2: the finishing job. One start handles at most one queue message (design section 6).
+"""Release 5.4 part 2: the finishing job (design section 6). One start works through what waits in the queue, one
+message after the other, as long as there is time for the next one (release 5.4.4). What someone waits for goes before
+the descriptions that Studio asks for by itself. Every message is claimed, paid and ended on its own, as before.
 
 It reads finished films and uploads, writes new files under ``film-versions/`` and nothing else. It has no Fal key
 and no ledger access. A message holds only a version ID and is deleted only after a final state was read. Every
@@ -29,6 +31,11 @@ FORBIDDEN = ("FAL_KEY", "FAL_API_KEY", "LEDGER_WRITER_URL", "STUDIO_FAL_VAULT_NA
 _CHUNK = 2 * 1024 * 1024
 SPARE_DISK = 64 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
+WORK_SECONDS = fv.RUN_SECONDS - 60                          # of one start; the deployment ends it at RUN_SECONDS
+AT_ONCE = 32                                                # Azure's most for one look at the queue
+LAST_SECONDS = 30                                           # past the working time, only for the last write of a result that is stored
+# a message starts only with this much left of the start's one fixed end, the first one too; a kind that could not be read needs the most
+TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600, "unknown": 600, "invalid": 0}
 HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
 
 
@@ -85,13 +92,14 @@ def _read_back(blob, size, digest):
     return props["etag"]
 
 
-def _keep(container, key, path, kind):
-    """Create-only, then every stored byte read back under one ETag. Returns the file's part of the receipt."""
+def _keep(container, key, path, kind, go=lambda: None):
+    """``go``: raises when it is too late; asked when nothing slow stands before the write any more. Create-only, then every stored byte read back under one ETag. Returns the file's part of the receipt."""
     from azure.core.exceptions import AzureError
     from azure.storage.blob import ContentSettings
     data = path.read_bytes()
     digest = sha256(data).hexdigest()
     blob = container.get_blob_client(key)
+    go()
     try:
         blob.upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, content_settings=ContentSettings(content_type=kind),
                          metadata={"sha256": digest})
@@ -130,11 +138,14 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     background, bad, made = sound.scene(film, base["seconds"], root=root, deadline=deadline), [], []
     for row in chosen["languages"]:
         code = row["language"]
-        parts = [[services.speak(s, code, row["voice"]) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
+        parts = [[sound.trimmed(services.speak(s, code, row["voice"])) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
 
         def again(n, speed, parts=parts):
-            parts[n - 1] = [sound.faster(p, speed, root=root, deadline=deadline) for p in parts[n - 1]]
-            return [len(p) // 2 for p in parts[n - 1]]
+            sooner = [sound.faster(p, speed, root=root, deadline=deadline) for p in parts[n - 1]]
+            if None in sooner:
+                return None
+            parts[n - 1] = sooner
+            return [len(p) // 2 for p in sooner]
         placed, _, long = voice.lay(script, base["shots"], [[len(p) // 2 for p in line] for line in parts], again)
         if long:
             bad.append(voice.summary(code, long))
@@ -157,19 +168,20 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     if bad:
         raise voice.VoiceRefused("line_too_long", lines=bad)
     if sum(p.stat().st_size for p, _ in made) > room:
-        raise fm.MediaRefused("version_unexpected")
+        raise fm.MediaRefused("version_unexpected", step="size")
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
 
 
-def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None, check=lambda: None):
+def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
-    version; asked right before every file is stored. ``check``: raises after a Stop; asked right before every paid call."""
+    version; asked right before every file is stored. ``check``: raises after a Stop or when it is too late; asked right
+    before every paid call. ``go``: the same for the time alone, with nothing to read."""
     at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"              # each run its own place
 
     def keep(path, kind):
         if not mine():
             raise LeaseLost("lease_lost")
-        return _keep(outputs, at + path.name, path, kind)
+        return _keep(outputs, at + path.name, path, kind, go)
     base, wanted = version["base"], version["settings"]
     logo, spoken, words = wanted.get("logo"), wanted.get("voice"), wanted.get("words")
     name = (spoken or words or {}).get("script")
@@ -194,7 +206,7 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, servi
             path = root / "words.json"
             path.write_text(json.dumps(film_words.do(words, script, base["seconds"], called), ensure_ascii=False), encoding="utf-8")
             if path.stat().st_size > room:
-                raise fm.MediaRefused("version_unexpected")
+                raise fm.MediaRefused("version_unexpected", step="size")
             return {"files": [keep(path, "application/json")]}, None
         if logo:
             fl.checked(logo, base["seconds"])
@@ -218,7 +230,7 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, servi
             return {"files": [keep(path, "video/mp4")]}, None
         paths, notes = fm.make_stills(root / "film.mp4", logo, base["seconds"], root=root, deadline=deadline)
         if sum(p.stat().st_size for p in paths) > fv.MAX_OUTPUT["stills"]:
-            raise fm.MediaRefused("version_unexpected")
+            raise fm.MediaRefused("version_unexpected", step="size")
         return {"files": [keep(p, "image/jpeg") for p in paths]}, notes
 
 
@@ -231,10 +243,18 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic):
-    """(what to do with the message: "delete" or seconds to wait, report)."""
-    began = clock()                                                # before the claim: the lease can only end later than this says
-    what, version = store.claim(version_id, limits)
+def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic, ends=None, need=0):
+    """(what to do with the message: "delete" or seconds to wait, report). ``ends``: the start's one fixed end, for every
+    message the same; None: a start that begins now. ``need``: the time that must be left when a run is counted."""
+    began, step = clock(), {}                                      # before the claim: the lease can only end later than this says
+    ends = began + WORK_SECONDS if ends is None else ends
+    whole = ends - began >= WORK_SECONDS - 60                      # False: others used a part of this start before
+    what, version = store.claim(version_id, limits, lambda: ends - clock() >= need)
+
+    def last():                                                    # after it this start writes nothing at all
+        return clock() < ends + LAST_SECONDS
+    if what == "late":                                             # nothing was counted: another start has the time for it
+        return 0, {"state": "waiting", "reason": "no_time_left"}
     if what == "drop":
         return "delete", {"state": "final"}
     if what == "later":                                            # the approval usually follows its message within a second
@@ -244,13 +264,18 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
     if what == "close":
         version, why = version
         try:
-            store.close(version, why, used=_stored_bytes(outputs, version))
+            store.close(version, why, used=_stored_bytes(outputs, version), in_time=last)
         except TryAgain as again:
             return 300, {"state": "approved", "reason": str(again)}
     else:
-        def check():
+        def go():
+            if clock() >= ends:
+                raise fm.MediaRefused("took_too_long")
+
+        def check():                                               # the time is asked last: the reading before it may be slow
             if store.stopped_for(version):
                 raise TryAgain("services_stopped")
+            go()
 
         def mine():
             check()
@@ -258,43 +283,93 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
         try:
             try:
                 check()
-                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=began + fv.RUN_SECONDS - 60,
-                                      mine=mine, services=services, check=check)
-                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
+                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
+                                      mine=mine, services=services, check=check, go=go)
+                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version), in_time=last)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
+                if str(refused) == "took_too_long" and not whole:
+                    raise TryAgain("took_too_long") from None      # it had only what others left of this start
+                step = {"step": refused.step} if getattr(refused, "step", None) else {}
                 lines = getattr(refused, "where", {}).get("lines")
-                store.finish(version, fv.FAILED, reason=str(refused), notes={"lines": lines} if lines else None, used=_stored_bytes(outputs, version))
+                store.finish(version, fv.FAILED, reason=str(refused), notes={"lines": lines} if lines else None, used=_stored_bytes(outputs, version), in_time=last)
             except fs.ServiceDown:
                 raise TryAgain("service_unavailable") from None
         except LeaseLost:
             return 60, {"state": "waiting", "reason": "lease_lost"}
         except TryAgain as again:
-            store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain))
+            store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain), in_time=last)
             return min(60 * 2 ** version["runs"], 900), {"state": "approved", "run": version["runs"], "reason": str(again)}
     now = store.get(version_id)                                    # a message goes only after a final state was read
     if now is not None and now["state"] in fv.FINAL:
-        return "delete", {"state": now["state"], "run": version["runs"], **({"reason": now["reason"]} if now["reason"] else {})}
+        return "delete", {"state": now["state"], "run": version["runs"], **({"reason": now["reason"]} if now["reason"] else {}), **step}
     return 60, {"state": "waiting"}
 
 
-def one_message(queue, store, limits, **containers):
-    """Handle at most one message. Returns the exit code and a report without private content."""
-    message = next(iter(queue.receive_messages(max_messages=1, visibility_timeout=int(fv.LEASE.total_seconds()))), None)
-    if message is None:
-        return 0, {"idle": True}
+def _known(content):
     try:
-        ok = type(message.content) is str and str(UUID(message.content)) == message.content
+        return type(content) is str and str(UUID(content)) == content
     except ValueError:
-        ok = False
-    if not ok:
+        return False
+
+
+def one_message(queue, store, limits, message, *, ends=None, need=0, clock=time.monotonic, **containers):
+    """One received message. Returns the exit code and a report without private content."""
+    if not _known(message.content):
         queue.delete_message(message)
         return 2, {"refused": "message_invalid"}
-    act, report = handle(message.content, store, limits, first=message.dequeue_count == 1, **containers)
+    act, report = handle(message.content, store, limits, first=message.dequeue_count == 1, ends=ends, need=need, clock=clock, **containers)
     if act == "delete":
         queue.delete_message(message)
     else:
         queue.update_message(message, visibility_timeout=act)
     return 2 if report["state"] == "held" else 0, {"version": message.content, **report}
+
+
+def _put_back(queue, message):
+    from azure.core.exceptions import AzureError
+    try:
+        queue.update_message(message, visibility_timeout=0)
+    except AzureError:
+        pass                                                        # it comes back by itself when its hidden time is over
+
+
+def every_message(queue, store, limits, say, *, clock=time.monotonic, ends=None, **containers):
+    """What waits, one after the other, until nothing is left or there is too little time for the next one. The queue is
+    looked at again before each, so what arrives meanwhile takes its place too. A message that this start does not get
+    to goes back at once; if the start dies, all of its messages come back by themselves. ``ends``: this start's one fixed
+    end. Looking at the queue uses it up too, and no message gets a new one. Returns the exit code."""
+    ends, held, tried, worst = clock() + WORK_SECONDS if ends is None else ends, [], {}, 0
+    try:
+        while True:
+            if len(held) < AT_ONCE:
+                n = AT_ONCE - len(held)
+                for m in queue.receive_messages(messages_per_page=n, max_messages=n, visibility_timeout=int(fv.LEASE.total_seconds())):
+                    held.append((m, ("unknown", False)))            # held first: whatever happens now, it goes back
+                    if not _known(m.content):
+                        held[-1] = (m, ("invalid", False))
+                    elif ends - clock() >= TIME_FOR["words"]:       # no reading that nobody has time to use
+                        held[-1] = (m, store.about(m.content))
+            left = ends - clock()
+            ready = [x for x in held if left >= TIME_FOR[x[1][0]]]
+            if not ready:
+                break
+            message, (kind, _) = chosen = min(ready, key=lambda x: x[1][1])        # the first that someone waits for, else the first
+            held.remove(chosen)
+            began, tried[message.content] = clock(), tried.get(message.content, 0) + 1
+            if tried[message.content] > 3:                          # it keeps coming back: another start looks at it
+                queue.update_message(message, visibility_timeout=300)
+                continue
+            code, report = one_message(queue, store, limits, message, ends=ends, need=TIME_FOR[kind], clock=clock, **containers)
+            worst = max(worst, code)
+            say({"kind": kind, "seconds": round(clock() - began), **report})
+    finally:
+        for message, _ in held:
+            _put_back(queue, message)
+    if held:
+        say({"left": len(held)})
+    elif not tried:
+        say({"idle": True})
+    return worst
 
 
 def validate_settings(env):
@@ -331,6 +406,7 @@ def _production(env):
 
 
 def main(*, env=None, deps=None, out=sys.stdout):
+    ends = time.monotonic() + WORK_SECONDS                          # before anything else: signing in and reading count too
     env = os.environ if env is None else env
     say = lambda doc: out.write(json.dumps({"job": "finishing", "at": datetime.now(timezone.utc).isoformat(), **doc}, sort_keys=True) + "\n")  # noqa: E731
     try:
@@ -340,12 +416,10 @@ def main(*, env=None, deps=None, out=sys.stdout):
         return 3
     try:
         queue, store, containers = deps if deps is not None else _production(env)
-        code, report = one_message(queue, store, limits, **containers)
+        return every_message(queue, store, limits, say, ends=ends, **containers)
     except Exception as exc:                                        # its type only: the message stays and comes back
         say({"held": type(exc).__name__})
         return 5
-    say(report)
-    return code
 
 
 if __name__ == "__main__":

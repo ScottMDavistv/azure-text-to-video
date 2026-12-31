@@ -1,7 +1,7 @@
 // Release 5.4: versions of a finished video (logo, voice-over, captions), its description, the player and the automatic
 // download. The gateway and the API check every value; this file reads their answers, words them and keeps the page's
-// own small state. Nothing private is written to browser storage: only IDs of videos that were downloaded and of approvals
-// that are still being confirmed.
+// own small state. It writes nothing private to browser storage: only IDs of videos that were downloaded and of approvals
+// that are still being confirmed. (The draft of a voice-over is kept by filmWork.mjs, for this tab only.)
 
 export const LANGUAGES = Object.freeze({
   en: 'English', fr: 'French', de: 'German', it: 'Italian', uk: 'Ukrainian', sv: 'Swedish', ja: 'Japanese', zh: 'Mandarin', ko: 'Korean', ar: 'Arabic', es: 'Spanish',
@@ -103,9 +103,20 @@ const REASON_TEXT = Object.freeze({
   logo_settings_invalid: 'Check the logo settings.', script_invalid: 'The script could not be read. Use plain text of up to 20,000 characters.', script_too_long: 'The script is too long.', shot_without_text: 'A shot mark has no text after it.',
   shot_repeated: 'A shot is marked twice.', shot_unknown: 'The script names a shot that this video does not have.', shots_out_of_order: 'The shot marks are not in order.', sentence_too_long: 'One sentence is too long. Split it.',
   translation_missing: 'A translation is missing.', line_too_long: 'Some lines are too long for the video. Nothing was cut, and no video was made.', service_unavailable: 'The service did not answer. Try again later.',
-  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'The approval did not arrive in time, so nothing was made or charged.', another_being_made: 'Another version of this video is being made. Wait until it is finished.', unconfirmed: 'The answer was lost. Studio is checking whether it was approved. Do not send it again.', studio_intake_paused: 'New work is paused.',
+  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'The approval did not arrive in time, so nothing was made or charged.', another_being_made: 'Another version of this video is being made. Wait until it is finished.', published_too_late: 'The work took longer than its time, so its result was not used.', approval_not_proven: 'The approval could not be proven, so nothing was made. Tell the administrator.',
+  speech_refused: 'The voice service did not accept one of the lines. Check the script for unusual signs, then try again.', translation_refused: 'The translation service did not accept the text. Check the script, then try again.',
+  model_refused: 'The wording service did not accept the text. Change the text, then try again.', over_the_approved_amount: 'The work would have cost more than you approved, so it stopped.',
+  version_unexpected: 'The new video did not pass Studio’s own check, so it was not kept. Trying the same again will probably end the same way. Tell the administrator.',
+  media_refused: 'The video tools could not finish the new video. Tell the administrator.', film_unexpected: 'The finished video is not as its plan says, so nothing was made from it. Tell the administrator.',
+  film_unreadable: 'The finished video could not be read. Tell the administrator.', film_changed: 'The finished video changed since you approved this. Open the page again and start over.',
+  took_too_long: 'The work took too long and was stopped. Try fewer languages at once.', script_changed: 'The script is not the one you approved. Check the price again.', script_missing: 'The script was not found. Use it again.',
+  voice_settings_invalid: 'Check the voice settings, then check the price again.', words_settings_invalid: 'This request could not be read. Check the text, then try again.', logo_changed: 'The logo file is not the one you approved. Choose it again.',
+  settings_changed: 'The settings are not the ones you approved. Check the price again.', settings_too_large: 'These settings are too large. Use fewer languages or logo appearances.', version_id_used: 'This approval was used before. Open the page again.',
+  storage_unavailable: 'The storage did not answer. Try again later.', not_enough_disk: 'There was not enough working space. Try fewer languages at once.', unconfirmed: 'The answer was lost. Studio is checking whether it was approved. Do not send it again.', studio_intake_paused: 'New work is paused.',
 })
 export const reasonText = code => REASON_TEXT[code] ?? 'It could not be made. The original video is unchanged.'
+/** The short code beside the words, so that it can be told to the administrator. */
+export const reasonCode = code => typeof code === 'string' && /^[a-z_]{2,40}$/.test(code) ? code : 'none'
 
 /** 5.4.2: logos and voice-overs are not part of this installation yet. Then Studio's own server has no such address
  *  (404 for a read, 405 for an action, both without a reason), or the video server says so. */
@@ -201,17 +212,25 @@ export function createVersionWatch({ list: read, publish, setTimer = (f, ms) => 
   return { refresh: () => { void run() }, close() { closed = true; clearTimer(timer); task?.abort() } }
 }
 
-/** Wait until one small task has ended. Reading costs nothing and starts nothing. */
-export async function finished(read, id, { signal, sleep = ms => new Promise(done => setTimeout(done, ms)), wait = 3000, tries = 400 } = {}) {
-  for (let n = 0; n < tries; n++) {
+/** Wait until one small task has ended. Reading costs nothing and starts nothing. Only the server ends it: however long an
+ *  accepted request stands in line, the page never says that it was not made. ``waits(n, read)``: after every look. */
+export async function finished(read, id, { signal, sleep = ms => new Promise(done => setTimeout(done, ms)), wait = 3000, waits = () => {} } = {}) {
+  for (let n = 0; ; n++) {
     signal?.throwIfAborted()
     let v = null
     try { v = await read(id, signal) } catch (cause) { if (cause?.status === 403 || cause?.status === 404) throw cause }
     if (v?.state === 'ready') return v
     if (v && (v.state === 'failed' || v.state === 'expired')) throw Object.assign(new Error('not made'), { code: v.reason ?? 'unknown', version: v })
-    await sleep(wait)
+    signal?.throwIfAborted()                                       // the page was left during the look: ask nothing more
+    waits(n, v)
+    await sleep(n < 40 ? wait : 3 * wait)                          // every three seconds for two minutes, then every nine
   }
-  throw Object.assign(new Error('not made'), { code: 'approval_too_late' })
+}
+/** How many requests stand before this one, as the job takes them: first what someone waits for, the oldest first. */
+export function ahead(versions, id) {
+  const mine = versions.find(v => v.id === id)
+  if (!mine) return null
+  return versions.filter(v => v.id !== id && v.state === 'approved' && v.words?.task !== 'describe' && v.createdAt < mine.createdAt).length
 }
 
 // ---- names and descriptions of finished videos: asked for once per video and page, kept in memory only
@@ -399,9 +418,10 @@ export async function approveOnce(films, ask, seen, id, signal) {
 }
 /** A translation, a suggestion or test pictures: priced, sent and awaited. It counts against the small daily limit. The
  *  same question again gives the same answer and costs nothing. */
-export async function smallTask(films, project, ask, { signal, ...rest } = {}) {
+export async function smallTask(films, project, ask, { signal, sent = () => {}, ...rest } = {}) {
   const seen = await prepare(films, project, ask, signal)
   if (!seen.same) await approveOnce(films, ask, seen.preview, seen.id, signal)
+  sent(seen.id)
   return finished(films.read, seen.id, { signal, ...rest })
 }
 

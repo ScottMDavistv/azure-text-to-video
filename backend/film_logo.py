@@ -15,7 +15,7 @@ KEPT = (1280, 720)                              # never drawn larger than the pi
 WIDTH, HEIGHT, FPS, INSET = 1280, 720, 24, 51   # 4% of the width from the edges
 SHA = re.compile(r"[0-9a-f]{64}")
 POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "center")
-MAX_APPEARANCES = 3
+MAX_APPEARANCES = 12                            # one for each shot of a two-minute film
 MIN_SHOWN_MS, MAX_FADE_MS = 500, 5000
 _KEYS = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
 

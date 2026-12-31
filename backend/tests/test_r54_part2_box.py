@@ -37,6 +37,6 @@ def box(job, fv, root):
     store.approve(version, limits)
     rows = [SimpleNamespace(content=version, dequeue_count=1)]
     queue = SimpleNamespace(receive_messages=lambda **_: rows[:1], delete_message=rows.remove, update_message=lambda *a, **k: None)
-    code, report = job.one_message(queue, store, limits, films=films, uploads=uploads, outputs=outputs)
+    code, report = job.one_message(queue, store, limits, rows[0], films=films, uploads=uploads, outputs=outputs)
     assert code == 0 and not rows, report
     return {"state": report["state"], "files": [f["name"] for f in store.get(version)["receipt"]["files"]]}

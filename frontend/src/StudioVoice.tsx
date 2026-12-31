@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import { clock, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, versionProblem, voiceOf,
+import { clock, finished, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, versionProblem, voiceOf,
   type Ask, type Language, type Prepared, type Speaker, type Version, type VersionMoney } from './filmVersions.mjs'
 import type { FilmsApi } from './secureJourney.mjs'
+import { askedOf, matchLanguages, readLanguageFile, scriptOf, voiceDraft, withTranslation, writeLanguageFile, type VoiceTask } from './filmWork.mjs'
+import { StudioWaiting } from './StudioWaiting'
+import { useWaiting } from './useWaiting'
 
 type Line = { shot: number | null; text: Partial<Record<Language, string>> }
 const CODES = Object.keys(LANGUAGES) as Language[]
 
 // Release 5.4: a voice-over from the owner's own script. Translations are suggestions the owner reads, changes and
 // approves; nothing is spoken before that. The picture is never made again.
-export function StudioVoice({ films, project, video, seconds, logoFrom, money, waiting, onSend, onSent }: {
+export function StudioVoice({ films, owner, project, video, seconds, logoFrom, money, waiting, onSend, onSent, saveFile }: {
   films: FilmsApi
+  owner: string
   project: string
   video: string
   seconds: number
@@ -18,15 +22,22 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
   waiting: boolean                   // an approval for this video is still being confirmed
   onSend: (seen: Prepared) => Promise<unknown>
   onSent: () => void                 // only while this page is still open
+  saveFile: (blob: Blob, name: string) => void
 }) {
-  const [script, setScript] = useState('')
-  const [lines, setLines] = useState<Line[] | null>(null)
-  const [source, setSource] = useState<Language>('en')                 // the language the script is written in
-  const [chosen, setChosen] = useState<readonly Language[]>([])
-  const [approved, setApproved] = useState<readonly Language[]>([])
-  const [speaker, setSpeaker] = useState<Speaker>('female')
-  const [scene, setScene] = useState(25)
-  const [captions, setCaptions] = useState(false)
+  // what was typed here before a reload, kept in this tab only
+  const [draft] = useState(() => voiceDraft({ storage: () => window.sessionStorage, owner, project, video }))
+  const [old] = useState(() => draft.read())
+  const [script, setScript] = useState(old?.script ?? '')
+  const [lines, setLines] = useState<Line[] | null>(old?.lines ?? null)
+  const [source, setSource] = useState<Language>(old?.source ?? 'en')                 // the language the script is written in
+  const [chosen, setChosen] = useState<readonly Language[]>(old?.chosen ?? [])
+  const [approved, setApproved] = useState<readonly Language[]>(old?.approved ?? [])
+  const [speaker, setSpeaker] = useState<Speaker>(old?.speaker ?? 'female')
+  const [scene, setScene] = useState(old?.scene ?? 25)
+  const [captions, setCaptions] = useState(old?.captions ?? false)
+  const [task, setTask] = useState<VoiceTask | null>(old?.task ?? null)              // a translation that was sent and is not here yet
+  const [unkept] = useState(() => !draft.works())
+  const { waiting: line, begin, end, follow } = useWaiting(films)
   const [keepLogo, setKeepLogo] = useState(true)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
@@ -34,6 +45,10 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
   const [shorter, setShorter] = useState<{ language: Language; line: number; text: string } | null>(null)
   const work = useRef<AbortController | null>(null)
   useEffect(() => () => work.current?.abort(), [])
+  useEffect(() => {
+    if (!script && !lines) draft.clear()
+    else draft.write({ script, lines, source, chosen, approved, speaker, scene, captions, task })
+  }, [draft, script, lines, source, chosen, approved, speaker, scene, captions, task])
 
   const languages: Language[] = [source, ...chosen]
   const missing = lines ? chosen.filter(c => lines.some(l => !l.text[c]?.trim())) : []
@@ -46,14 +61,28 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
     const task = work.current = new AbortController()
     setBusy(what)
     setNotice('')
-    try { await job(task.signal) } catch (cause) { if (!task.signal.aborted) setNotice(versionProblem(cause)) }
-    finally { if (!task.signal.aborted) setBusy('') }
+    try { await job(task.signal) } catch (cause) { if (!task.signal.aborted) setNotice(cause instanceof Error && ('file' in cause || cause.name === 'Error' && !('code' in cause) && !('status' in cause)) ? cause.message : versionProblem(cause)) }
+    finally { if (!task.signal.aborted) { setBusy(''); end() } }
   }
   async function pick(file: File | undefined) {
     if (!file) return
     if (file.size > 4 * MAX_SCRIPT_CHARS) { setNotice('This file is too large. Use plain text of up to 20,000 characters.'); return }
-    const text = await file.text()
-    change(() => { setScript(text); setLines(null) })
+    await during('Reading the file…', async signal => {
+      const text = await file.text(), got = readLanguageFile(text)
+      if (!got) { change(() => { setScript(text); setLines(null); setApproved([]) }); return }
+      // a file with languages: the script in it, or the one that is used here already
+      const own = scriptOf(got, source)
+      if (!own && !lines) throw new Error(`Use your script first, or put it into the file under “${LANGUAGES[source]}”. Nothing was changed.`)
+      const base: Line[] = own ? (await films.parseScript(own, signal)).map(l => ({ shot: l.shot, text: { [source]: l.text } })) : lines!
+      const found = Object.keys(got).length === 1 && own ? {} : matchLanguages(got, base, source), codes = CODES.filter(c => found[c])
+      change(() => {
+        if (own) setScript(own)
+        setLines(base.map((l, i) => ({ ...l, text: { ...(own ? {} : l.text), [source]: l.text[source] ?? '', ...Object.fromEntries(codes.map(c => [c, found[c]![i]])) } })))
+        setChosen(now => [...now, ...codes.filter(c => !now.includes(c))])
+        setApproved(now => own ? [] : now.filter(c => !codes.includes(c)))
+      })
+      setNotice(codes.length ? `Filled in from the file: ${codes.map(c => LANGUAGES[c]).join(', ')}. Read and approve each one below.` : 'The script was read from the file.')
+    })
   }
   const kept = (signal: AbortSignal, codes: readonly Language[]) => films.keepScript({ source,
     lines: (lines ?? []).map(l => ({ shot: l.shot, text: Object.fromEntries(codes.map(c => [c, (l.text[c] ?? '').trim()])) })) }, signal)
@@ -63,14 +92,36 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
     setApproved([])
     setSeen(null)
   })
-  const translate = () => during('Translating. This can take a few minutes…', async signal => {
-    const name = await kept(signal, [source])
-    const v = await smallTask(films, project, { kind: 'words', quote_id: video, logo: null, voice: null, words: { task: 'translate', script: name, to: missing } }, { signal })
-    const words = await films.words(v.id, signal)
+  const names = (codes: readonly Language[]) => codes.map(c => LANGUAGES[c]).join(', ')
+  async function translated(sent: VoiceTask, signal: AbortSignal) {
+    const words = await films.words(sent.id, signal)
+    setTask(null)
     if (words.task !== 'translate') return
-    setLines(now => now && now.map((l, i) => ({ ...l, text: { ...l.text, ...Object.fromEntries(missing.map(c => [c, words.lines[c]?.[i] ?? ''])) } })))
+    // nothing can be typed while the page waits, so these are the lines that stand there now
+    const got = withTranslation(lines, source, sent, words.lines)
+    setLines(got.lines)
+    setApproved(now => now.filter(c => !got.filled.includes(c)))   // whatever was approved before: this text was not read yet
     setSeen(null)
+    if (got.left.length) setNotice(`An older translation arrived and was not used for ${names(got.left)}, because the text was changed after it was asked for. Your own text is still there.`)
+  }
+  /** Only the server ends a task; then the page forgets it. A lost connection does not. */
+  const over = (cause: unknown) => { if (cause instanceof Error && ('version' in cause || (cause as { status?: number }).status === 404)) setTask(null); throw cause }
+  const translate = () => during('Translating…', async signal => {
+    const to = [...missing], at = Date.now(), of = askedOf(lines ?? [], source, to)
+    begin(`Waiting for the translation: ${names(to)}`, at)
+    const name = await kept(signal, [source]), options = follow(signal)
+    const v = await smallTask(films, project, { kind: 'words', quote_id: video, logo: null, voice: null, words: { task: 'translate', script: name, to } },
+      { ...options, sent: id => { options.sent(id); setTask({ id, to, at, of }) } }).catch(over)
+    await translated({ id: v.id, to, at, of }, signal)
   })
+  // a translation that was still under way when the page was left: only read, never asked for again
+  const again = useRef(() => {})
+  useEffect(() => { again.current = () => { if (task) void during('Translating…', async signal => {
+    begin(`Waiting for the translation: ${names(task.to)}`, task.at)
+    await finished(films.read, task.id, follow(signal, task.id)).catch(over)
+    await translated(task, signal)
+  }) } })
+  useEffect(() => { again.current() }, [])
   const check = () => during('Checking the length and the price…', async signal => {
     const name = await kept(signal, languages)
     const ask: Ask = { kind: 'voice', quote_id: video, logo, words: null,
@@ -78,10 +129,11 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
     setSeen(await prepare(films, project, ask, signal))
   })
   const suggest = (language: Language, line: number, overMs: number) => during('Looking for a shorter wording…', async signal => {
+    begin(`Waiting for a shorter wording: ${LANGUAGES[language]}, line ${line}`)
     const words = lines?.[line - 1].text[language] ?? ''
     const name = await kept(signal, languages)
     const v = await smallTask(films, project, { kind: 'words', quote_id: video, logo: null, voice: null,
-      words: { task: 'shorten', script: name, language, line, characters: shorterBy(language, words, overMs) } }, { signal })
+      words: { task: 'shorten', script: name, language, line, characters: shorterBy(language, words, overMs) } }, follow(signal))
     const got = await films.words(v.id, signal)
     if (got.task === 'shorten' && got.line) setShorter({ language, line, text: got.line })
     else setNotice('No shorter wording was found. Change the line yourself.')
@@ -115,7 +167,8 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
         })}>{CODES.map(c => <option key={c} value={c}>{LANGUAGES[c]}</option>)}</select></label>
         <textarea aria-label="Script" lang={source} dir="auto" rows={6} value={script} maxLength={MAX_SCRIPT_CHARS} disabled={!!busy}
           onChange={event => change(() => { setScript(event.target.value); setLines(null) })} />
-        <p className="muted">Start a line with “Shot 3:” to tie it to a shot. Without marks, the script reads straight through. Only you can see it.</p>
+        <p className="muted">Start a line with “Shot 3:” to tie it to a shot. Without marks, the script reads straight through. Only you can see it. One file can also hold the translations: put the language, like “French”, on a line of its own above each one.</p>
+        {unkept && <p role="status">This browser does not keep your text. A reload of this page would lose it.</p>}
         {!lines && <button type="button" className="primary" disabled={!!busy || !script.trim()} onClick={() => void read()}>Use this script</button>}
       </section>
       <section className="studio-card" aria-labelledby="voice-languages">
@@ -124,6 +177,12 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
         <div className="studio-choices">{CODES.filter(c => c !== source).map(c => <label key={c}><input type="checkbox" checked={chosen.includes(c)} disabled={!!busy}
           onChange={event => change(() => setChosen(now => event.target.checked ? [...now, c] : now.filter(x => x !== c)))} /> {LANGUAGES[c]}</label>)}</div>
         {lines && missing.length > 0 && <button type="button" className="primary" disabled={!!busy} onClick={() => void translate()}>Translate</button>}
+        <StudioWaiting waiting={line} stay={!task} />
+        {lines && <div className="studio-choices">
+          <label className="studio-file">Fill in translations from a file{' '}<input type="file" accept=".txt,text/plain" disabled={!!busy}
+            onChange={event => { void pick(event.target.files?.[0]); event.target.value = '' }} /></label>
+          <button type="button" className="secondary" disabled={!!busy} onClick={() => saveFile(new Blob([writeLanguageFile(lines, languages)], { type: 'text/plain;charset=utf-8' }), 'voice-over texts.txt')}>Download all texts</button>
+        </div>}
       </section>
       {lines && <section className="studio-card" aria-labelledby="voice-check">
         <h2 id="voice-check">Check before you pay</h2>
@@ -133,7 +192,7 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
             <th scope="row">{LANGUAGES[c]}</th>
             <td>{missing.includes(c) ? '' : clock(speakingSeconds(c, lines.map(l => l.text[c] ?? '')))}</td>
             <td>{!seen ? 'Not checked yet' : long(c) ? <strong>{long(c)!.count} {long(c)!.count === 1 ? 'line is' : 'lines are'} too long</strong> : 'Fits'}</td>
-            <td>{c === source ? 'Your own words' : missing.includes(c) ? 'Not translated yet' : approved.includes(c) ? 'Approved' : 'Read and approve it below'}</td>
+            <td>{c === source ? 'Your own words' : task?.to.includes(c) && missing.includes(c) ? 'Translating…' : missing.includes(c) ? 'Not translated yet' : approved.includes(c) ? 'Approved' : 'Read and approve it below'}</td>
           </tr>)}</tbody>
         </table></div>
         {seen?.preview.tooLong.map(r => <div key={r.language} className="studio-long">
@@ -169,7 +228,7 @@ export function StudioVoice({ films, project, video, seconds, logoFrom, money, w
         : <button type="button" className="primary" disabled={!!busy || waiting || !!seen.same || !!seen.preview.tooLong.length} onClick={() => void make()}>Make the voice-over</button>}
       {seen?.same && <p role="status">{seen.same.state === 'ready' ? 'You already have exactly this voice-over. It is with the versions of this video.' : 'Exactly this voice-over is being made now.'}</p>}
       {waiting && <p role="status">Studio is still checking whether your last approval for this video arrived. This is decided within about 15 minutes.</p>}
-      {!lines ? <p className="muted">Start with your script.</p> : missing.length ? <p className="muted">Translate first, or remove a language.</p>
+      {!lines ? <p className="muted">Start with your script.</p> : missing.length ? <p className="muted">{line ? 'Your translations are on their way. See the note under Languages.' : 'Translate first, or remove a language.'}</p>
         : unread.length ? <p className="muted">Read and approve the {LANGUAGES[unread[0]]} translation first.</p> : seen?.preview.tooLong.length ? <p className="muted">Shorten the lines that do not fit, then check again.</p> : null}
       {money && <p className="muted">Translations and suggestions share a limit of {smallUsd(money.smallDailyMicro)} a day.</p>}
       {busy && <p role="status">{busy}</p>}
