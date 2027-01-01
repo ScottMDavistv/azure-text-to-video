@@ -163,10 +163,13 @@ async def from_bin(project_id: UUID, quote_id: UUID, position: int, request: Req
 def _may_be_seen(client, quote, clip):
     """5.5 (R199): a clip has no check of its own. It was looked at as a part of its finished video, every second and both edges
     of each shot, and its sound too if that video has the shots' sound. So it goes out only when that video passed. A release of
-    the video is for that one file and lets no clip go."""
+    the video is for that one file and lets no clip go. From before the check is only a clip whose video, if it was ever
+    finished, is from before it as well."""
     final = seg._ledger(client, "final", {"approval_id": quote.quote_id})
     heard = final is not None and not quote.silent
-    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], lv.finished_at(quote, clip.get("committedAt") or ""), released=False)
+    dates = [lv.finished_at(quote, x.get("committedAt") or "") for x in (clip, final) if x is not None]
+    made = None if None in dates else max(dates)
+    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], made, released=False)
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/file")

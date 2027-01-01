@@ -852,12 +852,15 @@ def finished_at(quote, committed):
 
 
 def set_aside(key, project_id, seconds, shots, *, films=1, scene=False, write=True):
-    """5.5: before paid work is approved, the most that checking its result can cost is set aside, or the work is refused."""
+    """5.5: before paid work is approved, the most that checking its result can cost is set aside, or the work is refused.
+    Returns what to call when the work is refused for certain: then it counts no longer."""
     import content_safety as cs
     on = _safety(project_id)
     if on is not None:
         store, _, conf = on
-        store.set_aside(key, project_id, cs.cost_of_result(conf, seconds, shots, films=films, scene=scene), conf, write=write)
+        if store.set_aside(key, project_id, cs.cost_of_result(conf, seconds, shots, films=films, scene=scene), conf, write=write):
+            return lambda: store.put_back(key, project_id)
+    return lambda: None
 
 
 def closed_while_checked():
@@ -997,7 +1000,7 @@ async def _r184_approve(project_id, quote_id, request):
     def run():
         quote = _r184_admitted(project_id, authorization, quote_id, body["quote_digest"])
         _safe_quote(project_id, quote)
-        set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
+        put_back = set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
         import reference_images
         import film_segments
@@ -1009,6 +1012,10 @@ async def _r184_approve(project_id, quote_id, request):
                   _reference_container() if pictures else nullcontext() as images):
                 return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
                                              owner_token=token, container=container, images=images)
+        except ledger_studio.StudioHeld as held:
+            if str(held) in ("confirm_mismatch", "lane_fenced", "quote_expired"):      # nothing was approved, for certain
+                put_back()
+            raise
         except reference_images.ReferenceRefused as refused:                 # not set up: nothing was asked for
             raise _image_problem(refused) from None
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)

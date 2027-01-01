@@ -289,20 +289,36 @@ class Store:
 
     def set_aside(self, key, project, micro, conf, *, write=True):
         """Before paid work is approved: the most that checking its result can cost is counted today and kept for it. Pressed
-        twice it counts once. ``write`` False: only whether it could be done now, for a price that is shown."""
+        twice it counts once; if more is needed than was kept, the difference is added. ``write`` False: only whether it could be
+        done now, for a price that is shown. True: this call set something aside, so a refusal of the work may give it back."""
         for _ in range(8):
             have, etag = self._read("aside:" + key)
-            if have is not None:
-                if have["project"] != project:
-                    raise SafetyRefused("safety_unavailable")
-                return
+            if have is not None and have["project"] != project:
+                raise SafetyRefused("safety_unavailable")
+            more = micro - (have["micro"] if have is not None else 0)
+            if more <= 0:
+                return False
             fresh(conf, self.clock())
             doc, betag = self._day()
-            if doc["spent"] + micro > conf["daily"]:
+            if doc["spent"] + more > conf["daily"]:
                 raise SafetyRefused("safety_limit_reached")
-            if not write or self._commit(("aside:" + key, {"project": project, "left": micro, "at": self.clock().isoformat()}, None), ("budget", {**doc, "spent": doc["spent"] + micro}, betag)):
-                return
+            kept = {"project": project, "micro": micro, "left": (have["left"] if have is not None else 0) + more, "day": doc["day"], "at": self.clock().isoformat()}
+            if not write or self._commit(("aside:" + key, kept, etag), ("budget", {**doc, "spent": doc["spent"] + more}, betag)):
+                return write
         raise SafetyRefused("safety_unavailable")
+
+    def put_back(self, key, project):
+        """The work was refused for certain, so nothing will be checked: what was kept for it counts no longer today."""
+        for _ in range(8):
+            have, etag = self._read("aside:" + key)
+            if have is None or have["project"] != project or not have["left"]:
+                return
+            doc, betag = self._day()
+            writes = [("aside:" + key, {**have, "micro": have["micro"] - have["left"], "left": 0}, etag)]
+            if betag is not None and doc["day"] == have["day"]:
+                writes.append(("budget", {**doc, "spent": max(0, doc["spent"] - have["left"])}, betag))
+            if self._commit(*writes):
+                return
 
     def keep_text(self, project, script, language, levels, checked):
         """These exact words were checked whole: in the script's own language, in the language that is spoken and in English again.
@@ -354,10 +370,10 @@ class Store:
         except (KeyError, TypeError):
             return None
 
-    def keep_verdict(self, project, sha, state, findings=(), *, whole=True):
+    def keep_verdict(self, project, sha, state, findings=(), *, whole=True, worst=None):
         """What was refused once stays refused, whoever was first and also after a pass; the highest levels count. Passed is
         final otherwise, and refused when everything was checked. Returns what counts."""
-        key, worst = f"file:{project}:{POLICY}:{sha}", _worst(findings)
+        key, worst = f"file:{project}:{POLICY}:{sha}", worst or _worst(findings)
         for _ in range(8):
             have, etag = self._read(key)
             if have is not None and final(have) and (state != REFUSED or (have["state"] == REFUSED and all(worst[c] <= have["worst"][c] for c in CATEGORIES))):
@@ -392,8 +408,11 @@ class Store:
         have = [self.verdict(project, p) for p in parts]
         if not have or not all(v is not None and final(v) for v in have):
             return False
-        found = [f for v in have for f in v["findings"] if v["state"] == REFUSED]
-        self.keep_verdict(project, sha, REFUSED if found else PASSED, found)
+        bad = [v for v in have if v["state"] == REFUSED]
+        worst = {c: max([v["worst"][c] for v in bad], default=0) for c in CATEGORIES}        # of every finding, also of those not listed
+        mine = self.verdict(project, sha)
+        if mine is None or (bad and not (mine["state"] == REFUSED and all(worst[c] <= mine["worst"][c] for c in CATEGORIES))):
+            self.keep_verdict(project, sha, REFUSED if bad else PASSED, [f for v in bad for f in v["findings"]], worst=worst)
         return True
 
     def _let_go(self, key, project, sha, found, who, reason):
