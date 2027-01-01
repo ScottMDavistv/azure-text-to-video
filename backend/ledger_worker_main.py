@@ -287,7 +287,38 @@ def _lease_left(clock, started):
     return LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS - (clock() - started)
 
 
-def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep, binding_env=None):
+def input_gate(env):
+    """5.5 (R157, V10 round 7): None while ``LEDGER_INPUT_CHECK`` is not 1. Otherwise (item key, payload) -> None, or why this shot may not be
+    sent now: its video was not admitted with exactly these bytes, something stricter was found since, or it is not known.
+    The job only reads one table of Studio's for it."""
+    if env.get("LEDGER_INPUT_CHECK", "0") == "0":
+        return None
+    if env["LEDGER_INPUT_CHECK"] != "1" or not env.get("STUDIO_VERSIONS_TABLE_ACCOUNT") or not env.get("STUDIO_VERSIONS_TABLE"):
+        return lambda item_key, payload: "input_check_unclear"
+    from azure.data.tables import TableServiceClient
+    from content_safety import Store
+    from ledger_identity import managed_identity_credential
+    store = Store(TableServiceClient(endpoint=f"https://{env['STUDIO_VERSIONS_TABLE_ACCOUNT']}.table.core.windows.net",
+                                     credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env), connection_timeout=2, read_timeout=3,
+                                     retry_total=0).get_table_client(env["STUDIO_VERSIONS_TABLE"]))
+    return gate_of(store)
+
+
+def gate_of(store):
+    from content_safety import SafetyRefused
+
+    def gate(item_key, payload):
+        try:
+            store.still_admitted("film:" + item_key.split(":")[1], send=hashlib.sha256(payload).hexdigest())
+        except SafetyRefused as no:
+            return {"content_refused": "input_refused", "content_unchecked": "input_not_admitted"}.get(str(no), "input_check_unclear")
+        except Exception:
+            return "input_check_unclear"
+        return None
+    return gate
+
+
+def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep, binding_env=None, gate=None):
     if lane not in LANES:
         raise ValueError("lane")
     started = clock()                         # before acquire: the lease cannot have started earlier
@@ -343,16 +374,34 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
                 report["stopped_because"] = "lease_low"
                 break
             binding = lane_binding(key, binding_env) if binding_env is not None else None
+            why = None
+
+            def look():
+                if gate is None:
+                    return None
+                try:
+                    return _bounded(lambda: gate(item_key, payload), _lease_left(clock, started))      # noqa: B023 - used in this turn only
+                except PreflightTimeout:
+                    return "input_check_unclear"
             try:
                 for _ in range(SHOT_TRIES):
+                    why = look()                             # before an attempt is made, and once more right before the ledger's word to send
+                    if why is not None:
+                        break
                     r = run_shot(client, item_key=item_key, execution_id=execution_id, payload=payload,
-                                 fal_key=lambda: key, post=post, clock=clock, binding=binding, sleep=sleep)
+                                 fal_key=lambda: key, post=post, clock=clock, binding=binding, sleep=sleep, last=look)
+                    if r.outcome == "held":
+                        why = r.detail
+                        break
                     # another attempt only when the ledger itself says this one is aborted and unsent
                     if not (r.outcome == "abandoned" and r.detail == "aborted_unsent") \
                             or _lease_left(clock, started) <= 0:
                         break
             finally:
                 key = None
+            if why is not None:                              # nothing was sent for it in this try; its money stays held until the video is stopped or its cutoff ends it
+                report["shots"].append({"item": item_key, "outcome": "skipped", "detail": why})
+                continue
             report["shots"].append({"item": item_key, "outcome": r.outcome, "recorded": r.recorded,
                                     "bound": r.bound, "detail": r.detail})
             if (r.outcome == "no_intent" and r.detail in STOPPING_CODES) or \
@@ -436,7 +485,7 @@ def _lane_main(client, lane, env, may_send, source, read_fal_key, post, out):
         out.write(json.dumps({"lane": lane, "attest": attested, "idle": "key not activated"}, sort_keys=True) + "\n")
         return 0
     report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport(),
-                      binding_env=env)
+                      binding_env=env, gate=input_gate(env))
     if attested is not None:
         report["attest"] = attested
     report["counts"] = summary_counts(report)

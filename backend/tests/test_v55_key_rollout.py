@@ -170,9 +170,10 @@ def test_used_needs_the_jobs_own_confirmed_use_of_every_key(tmp_path):
     assert check("used", **env, SAYS="{}")[0] == 1
 
 
-@pytest.mark.parametrize("versions, answer, good, asked", [([], 200, True, 1), ([], 403, False, 1), ([{"purpose": "clip"}], 200, False, 0)])
-def test_the_key_service_is_asked_with_the_jobs_own_identity_and_never_when_it_would_switch_something_off(tmp_path, versions, answer, good, asked):
-    (tmp_path / "ledger_identity.py").write_text(STAND_IN)
+@pytest.mark.parametrize("answer, may, good", [(200, ["tidy"], True), (200, ["open", "save", "tidy"], False), (200, [], False), (403, ["tidy"], False), (302, ["tidy"], False)])
+def test_the_key_service_is_only_asked_who_this_job_is_whatever_the_ledger_says(tmp_path, answer, may, good):
+    """V15, round 3, HIGH 5: a check that reads must not be able to change anything, whatever happens meanwhile."""
+    (tmp_path / "ledger_identity.py").write_text("raise RuntimeError('the ledger is not asked')\n")
     (tmp_path / "fal_key_callers.py").write_text("def bearer(env):\n    return 'Bearer mine'\n")
     seen = []
 
@@ -180,20 +181,23 @@ def test_the_key_service_is_asked_with_the_jobs_own_identity_and_never_when_it_w
         def log_message(self, *_):
             pass
 
-        def do_POST(self):
-            seen.append((self.path, self.headers.get("Authorization")))
-            self.rfile.read(int(self.headers.get("content-length") or 0))
+        def _go(self):
+            seen.append((self.command, self.path, self.headers.get("Authorization")))
+            body = json.dumps({"may": may}).encode()
             self.send_response(answer)
-            self.send_header("content-length", "0")
+            self.send_header("location", "/v1/tidy")
+            self.send_header("content-length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
+        do_GET = do_POST = _go
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        code, said = check("service-used", PYTHONPATH=str(tmp_path), FAL_KEY_SERVICE_URL=f"http://127.0.0.1:{server.server_address[1]}", SAYS=json.dumps({"key_switch_off:": {"versions": versions}}))
+        code, said = check("service-used", PYTHONPATH=str(tmp_path), FAL_KEY_SERVICE_URL=f"http://127.0.0.1:{server.server_address[1]}")
     finally:
         server.shutdown()
         server.server_close()
-    assert (code == 0) is good is said["pass"] and seen == [("/v1/tidy", "Bearer mine")] * asked
+    assert (code == 0) is good is said["pass"] and seen == [("GET", "/v1/who", "Bearer mine")]
 
 
 def test_each_job_has_to_show_its_own_real_use_before_the_rollout_goes_on():

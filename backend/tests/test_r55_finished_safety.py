@@ -46,7 +46,7 @@ def on(studio, monkeypatch):  # noqa: F811
     def inspect(project, sha, frames, sound, seconds, language, said, scene, aside):
         frames = [(at, jpeg + BAD.encode() if at == st.bad_frame else jpeg) for at, jpeg in frames]
         return cs.look_at(sha, frames, sound, seconds, language, script=said, scene=scene, aside=aside, project=project, store=store, client=client, conf=conf, listen=lambda d, c: st.words(d, c))
-    st.look = lambda: st.run(services=st.azure.services, inspect=inspect, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
+    st.look = lambda: st.run(services=st.azure.services, inspect=inspect, still=store, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
     st.store, st.conf = store, conf
     return st
 

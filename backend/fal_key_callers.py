@@ -34,13 +34,14 @@ class Callers:
             raise RuntimeError("the key service's callers")
         self.tenant, self.audience = tenant, audience[6:]
         self.allowed = {"/v1/" + name: frozenset(v) for name, v in allowed.items()}
+        self.allowed["/v1/who"] = frozenset().union(*self.allowed.values())          # says only who is known here; does nothing
         if jwks is None:
             import jwt
             jwks = jwt.PyJWKClient(f"https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys", cache_keys=True, timeout=5)
         self.jwks = jwks
 
     def check(self, path, headers):
-        """``headers``: every Authorization header of the request. Returns nothing, or raises NotACaller."""
+        """``headers``: every Authorization header of the request. Returns what this caller may ask for, or raises NotACaller."""
         import jwt
         try:
             if len(headers) != 1 or not re.fullmatch(r"Bearer [A-Za-z0-9_.-]+", headers[0]) or len(headers[0]) > MAX_TOKEN:
@@ -53,6 +54,7 @@ class Callers:
                                 options={"require": ["exp", "iat", "iss", "aud", "tid", "oid"]})
             if claims["tid"] != self.tenant or "scp" in claims or claims.get("roles") != [ROLE] or claims["oid"] not in self.allowed[path]:
                 raise ValueError
+            return sorted(n for n in PATHS if claims["oid"] in self.allowed["/v1/" + n])
         except Exception:                                    # its text can hold parts of a token
             raise NotACaller("not a caller") from None
 

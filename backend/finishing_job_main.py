@@ -218,7 +218,7 @@ def _look(version, source, films, outputs, *, root, deadline, inspect, keep, go)
     return [keep(done, "application/json")]
 
 
-def _also_in_english(spoken, script, services, check):
+def _also_in_english(spoken, script, services, check, more=lambda items: None):
     """5.5 (R194): before the first word is spoken. A finding ends the version; no answer ends only this run."""
     import content_safety as cs
     back = voice.back_to_english(spoken, script)
@@ -235,6 +235,32 @@ def _also_in_english(spoken, script, services, check):
         if str(refused) == "content_refused":
             raise voice.VoiceRefused("content_refused") from None
         raise TryAgain(str(refused)) from None
+    more(items)
+
+
+def _admitted(version, still):
+    """(what is asked before every paid call, what names more items). 5.5 (V10, round 7): exactly this version was admitted with
+    everything that goes into it, and nothing stricter was found since. A finding ends the version; no clear answer ends this run."""
+    import content_safety as cs
+    work, about, also = f"version:{version['id']}", fv.settings_digest(version["kind"], version["base"], version["settings"]), []
+
+    def ask(what, *a, **k):
+        try:
+            what(*a, **k)
+        except cs.SafetyRefused as refused:
+            if str(refused) == "content_refused":
+                raise voice.VoiceRefused("content_refused") from None
+            raise TryAgain(str(refused)) from None
+
+    def before():
+        ask(still.still_admitted, work, about=about)
+        if also:
+            ask(still.still_admitted, work + ":english", about=about)
+
+    def more(items):                                             # the translations back into English were checked after the approval
+        ask(still.admit, version["project"], work + ":english", about, [cs.Known(i.kind, i.sha, i) for i in items])
+        also.append(True)
+    return before, more
 
 
 def _one(version, source, outputs, *, root, deadline, room, keep):
@@ -259,7 +285,7 @@ def _one(version, source, outputs, *, root, deadline, room, keep):
     return [keep(one.together(parts, root=root, max_bytes=min(room, fv.MAX_ONE), deadline=deadline), "video/mp4")]
 
 
-def make(version, *, films, uploads, outputs, deadline, source=None, safety=None, inspect=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
+def make(version, *, films, uploads, outputs, deadline, source=None, safety=None, inspect=None, still=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
     version; asked right before every file is stored. ``check``: raises after a Stop or when it is too late; asked right
     before every paid call. ``go``: the same for the time alone, with nothing to read."""
@@ -285,7 +311,8 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
         raise voice.VoiceRefused("script_changed")
     if units and services is None:
         raise TryAgain("services_off")
-    called = services(fs.Meter(ends=deadline, before=check, **units)) if units else None
+    admitted, more = _admitted(version, still) if units and still is not None else (lambda: None, lambda items: None)
+    called = services(fs.Meter(ends=deadline, before=lambda: (admitted(), check()), **units)) if units else None
     if called is not None and fv.keeps(version):                     # 5.5 (R242): a finished sentence or answer is never paid for again
         called = finishing_kept.Kept(called, outputs, version, hold=hold, again=TryAgain, uncertain=WriteUncertain)
     room = fv.output_room(version["kind"], base, wanted)
@@ -322,7 +349,7 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
             else:
                 fm.film_facts(film, base["seconds"], root=root, deadline=deadline)
             if safety is not None:
-                _also_in_english(spoken, script, called, lambda items, passed: safety(version["project"], items, passed))
+                _also_in_english(spoken, script, called, lambda items, passed: safety(version["project"], items, passed), more)
             return {"files": _voices(version, film, script, root=root, services=called, deadline=deadline, room=room, keep=keep)}, None
         if version["kind"] == "film":
             path, _, _ = fm.make_film(root / "film.mp4", logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)
@@ -345,7 +372,7 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-def handle(version_id, store, limits, *, films, uploads, outputs, services=None, safety=None, inspect=None, first=False, clock=time.monotonic, ends=None, need=0):
+def handle(version_id, store, limits, *, films, uploads, outputs, services=None, safety=None, inspect=None, still=None, first=False, clock=time.monotonic, ends=None, need=0):
     """(what to do with the message: "delete" or seconds to wait, report). ``ends``: the start's one fixed end, for every
     message the same; None: a start that begins now. ``need``: the time that must be left when a run is counted."""
     began, step = clock(), {}                                      # before the claim: the lease can only end later than this says
@@ -386,7 +413,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             try:
                 check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
-                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, safety=safety, inspect=inspect, check=check, go=go)
+                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, safety=safety, inspect=inspect, still=still, check=check, go=go)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version), in_time=last)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 if str(refused) == "took_too_long" and not whole:
@@ -512,6 +539,12 @@ def _safety(env, cred):
     return lambda project, items, passed=(): cs.check(items, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf, passed=passed, most=2 * cs.MAX_ITEMS)      # what passed before the approval, and as much again in English
 
 
+def _still(env, cred):
+    """Where the admissions are, or None while the check is off."""
+    import content_safety as cs
+    return None if cs.settings(env) is None else cs.Store(fv.open_table(env, cred))
+
+
 def _inspect(env, cred):
     """The check of finished files, or None while it is off or there is no Speech account to hear with."""
     import content_safety as cs
@@ -535,7 +568,7 @@ def _production(env):
         return ContainerClient.from_container_url(env[name], credential=cred, connection_timeout=5, read_timeout=60, retry_total=1)
     return (QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=cred, retry_total=1), fv.Store(fv.open_table(env, cred)),
             {"films": container("STUDIO_FILMS_CONTAINER"), "uploads": container("STUDIO_REFERENCE_CONTAINER"), "outputs": container("STUDIO_VERSIONS_CONTAINER"),
-             "safety": _safety(env, cred), "inspect": _inspect(env, cred),
+             "safety": _safety(env, cred), "inspect": _inspect(env, cred), "still": _still(env, cred),
              "services": (lambda meter: fs.Services(env, lambda scope: cred.get_token(scope).token, meter)) if env.get("STUDIO_SPEECH_URL") else None})
 
 
