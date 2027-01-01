@@ -1,12 +1,13 @@
 """R206, R209, R210, R211, R212, R244, in the ledger: one key is replaced in small steps, each of which can fail safely."""
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 
 import pytest
 
-from fal_capacity_ledger import Caller, LedgerRefused
+from fal_capacity_ledger import Caller, LedgerRefused, archive_path
 from ledger_key_names import ENTRIES, PURPOSES, ROLE_KEYS
+import ledger_key_versions as key_versions
 from ledger_key_versions import KeyVersions
 from test_r184_capacity_ledger import ACCOUNT
 from test_r184_protocol_v3 import H, RENDER_PERMS, V3World
@@ -24,7 +25,7 @@ class World(V3World):
         self.activate(vault=V["render"])
         self.ledger.owner_oids = {*self.ledger.owner_oids, OWNER}
         self.k, self.keys = KeyVersions(self.ledger), Caller("keys-oid", ROLE_KEYS)
-        self.ledger.bind_sends, self.ledger._key_may_return = True, self.k.may_return
+        self.ledger.bind_sends, self.ledger._key_may_return, self.ledger._key_stamp = True, self.k.may_return, self.k.stamp
         if started:
             self.start()
             self.adopt()
@@ -46,7 +47,11 @@ class World(V3World):
     def adopt(self):
         """The first runs of every job after the set-up: each has loaded its key, and Fal's list confirms all four."""
         for p in PURPOSES:
-            self.use(p, version=V[p], fp=FP[p], proof=False)
+            uid = self.use(p, version=V[p], fp=FP[p], proof=False)
+            self.over(uid, who={"clip": self.adopter, "render": self.lane}.get(p))
+        self.adopt_first()
+
+    def adopt_first(self, *_):
         while (cid := self.k.check_first(self.collector)["checkId"]) is not None:
             p = self.row("keycheck:" + cid)["purpose"]
             self.k.record_check(self.collector, check_id=cid, found=True, key_list_digest=H("l"), team_fp=ACCOUNT, key_id_fp=FP[p],
@@ -86,7 +91,12 @@ class World(V3World):
 
     def use(self, purpose, who=None, *, version=NEW, fp=H("new"), proof=True):
         who = who or {"clip": self.adopter, "render": self.lane}.get(purpose, self.collector)
-        return self.k.begin_use(who, purpose=purpose, version=version, key_id_fp=fp, proof=proof)["useId"]
+        end = json.loads(self.row("keyslot:" + purpose)["candidate" if proof else "active"] or "{}").get("expiresAt") or self.clock().isoformat()
+        vault_end = (datetime.fromisoformat(end) - timedelta(days=1)).isoformat()
+        return self.k.begin_use(who, purpose=purpose, version=version, key_id_fp=fp, proof=proof, vault_end=vault_end, execution="job-" + purpose)["useId"]
+
+    def over(self, *uses, who=None):
+        return self.k.end_use(who or self.collector, use_ids=list(uses))
 
     def take_over(self):
         """A new run of the balance reader begins: its claim, before it loads any key."""
@@ -95,29 +105,36 @@ class World(V3World):
 
     def full_run(self, proof=None, claimed=False, **over):
         """What one complete run of the balance reader publishes under its own claim. Gives the ID of its proof."""
-        with pytest.MonkeyPatch.context() as m:
-            if claimed:
-                m.setattr(self.ledger, "collector_claim", lambda *a, **k: None)
-            row = self.collector_tick(publish=False, **over)
+        if not claimed:
+            self.take_over()
         uid = self.use(proof) if proof else None
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(self.ledger, "collector_claim", lambda *a, **k: None)
+            row = self.collector_tick(publish=False, **over)
         self.clock.step(seconds=1)
         self.recon()
         self.publish(row)
         return uid
 
-    def archived(self, item="item:a1:000"):
-        """A clip that was saved just now."""
+    def archived(self, item="item:a1:000", uid=None):
+        """A clip that was saved just now, by the run with this key use."""
         self.clock.step(seconds=1)
-        self.ledger._finish(self.acct(), [self.ledger._new("archive:" + item, item=item, committedAt=self.clock().isoformat())])
+        run = json.loads(self.row("keyruns:clip")["runs"])[uid] if uid else {}
+        key = {"keyUse": uid, "keyVersion": run["version"], "keyIdFp": run["keyIdFp"], "keyExecution": run["execution"]} if uid else {}
+        self.ledger._finish(self.acct(), [self.ledger._new("archive:" + item, item=item, committedAt=self.clock().isoformat(), **key)])
         return item
 
     def prove(self, purpose, worked=True):
         """One whole proof run of the job of this key."""
         if purpose == "clip":
             uid = self.use(purpose)
-            return self.k.record_proof(self.adopter, use_id=uid, worked=worked, **({"item": self.archived("item:p" + uid[:6] + ":000")} if worked else {}))
+            done = self.k.record_proof(self.adopter, use_id=uid, worked=worked, **({"item": self.archived("item:p" + uid[:6] + ":000", uid)} if worked else {}))
+            self.over(uid, who=self.adopter)
+            return done
         uid = self.full_run(proof=purpose) if worked else self.use(purpose)
-        return self.k.record_proof(self.collector, use_id=uid, worked=worked)
+        done = self.k.record_proof(self.collector, use_id=uid, worked=worked)
+        self.over(uid)
+        return done
 
     def switch_off(self, purpose, version):
         assert self.k.begin_switch_off(self.keys, purpose=purpose, version=version) == {"go": True}
@@ -432,7 +449,7 @@ def test_another_key_in_the_vault_than_the_recorded_one_stops_the_job_and_is_sho
     right, wrong = dict(version=V[purpose], key_id_fp=FP[purpose]), dict(version=V[purpose], key_id_fp=H("other"))
     assert w.k.begin_use(who, purpose=purpose, proof=False, **wrong) == {"state": "wrong_key", "useId": None}
     assert status()["state"] == "wrong_key"
-    assert w.k.begin_use(who, purpose=purpose, proof=False, **right) == {"state": "right_key", "useId": None}
+    assert w.k.begin_use(who, purpose=purpose, proof=False, **right)["state"] == "right_key"
     assert status()["state"] == "in_use" and status()["seenAt"] and w.k.read_version(who, purpose=purpose, use="work")["seen"] is True
     w.clock.step(hours=25)
     assert status()["state"] == "recorded" and w.k.read_version(who, purpose=purpose, use="work")["seen"] is False
@@ -608,7 +625,9 @@ def test_the_render_key_is_proven_by_the_first_finished_paid_shot_only(w):
     assert w.acct()["dispatchStopped"] is True                                   # activating never resumes
     assert w.k.prove_render(w.adopter) == {"state": "waiting"}
     status = next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == "render")
-    assert status["state"] == "proving"
+    assert status["state"] == "activated" and status["seenAt"] is None           # turned on is not used
+    w.use("render", version=NEW, fp=H("r2"), proof=False)
+    assert next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == "render")["state"] == "proving"
     refused("key_in_use", w.discard, "render")
     w.clock.step(seconds=30)
     w.resume(key=H("r2"), vault=NEW)
@@ -873,3 +892,101 @@ def test_the_earlier_end_of_fal_and_the_vault_counts_everywhere(w):
     clip = next(k for k in doc["keys"] if k["purpose"] == "clip")
     assert (clip["expiresAt"], clip["usableUntil"], clip["warn"]) == (fal_end, vault_end, True) and clip["daysLeft"] in (8, 9)
     assert doc["endsFirst"] == vault_end == w.k.read_keys_end()
+
+
+# ---------------------------------------------------------------- WorkSpace, V11 round 3
+def test_a_clip_proof_needs_the_very_run_that_fetched_the_clip_with_the_new_key(w):
+    old = w.use("clip", version=V["clip"], fp=FP["clip"], proof=False)           # a run with the old key is still at work
+    w.saved("clip")
+    uid = w.use("clip")
+    for item, by in (("item:o1:000", old), ("item:o2:000", None)):               # saved after the proof run began, but not by it
+        assert w.k.record_proof(w.adopter, use_id=uid, worked=True, item=w.archived(item, by)) == {"state": "candidate"}
+        uid = w.use("clip")
+    for field, other in (("keyVersion", V["clip"]), ("keyIdFp", FP["clip"]), ("keyExecution", "job-other"), ("keyUse", "0" * 32)):
+        item = w.archived(f"item:{field}:000", uid)
+        w.row("archive:" + item)[field] = other
+        assert w.k.record_proof(w.adopter, use_id=uid, worked=True, item=item) == {"state": "candidate"}, field
+        uid = w.use("clip")
+    assert w.k.record_proof(w.adopter, use_id=uid, worked=True, item=w.archived("item:mine:000", uid)) == {"state": "active"}
+
+
+@pytest.mark.parametrize("row", ["tick", "obs", "recon"])
+def test_a_reader_proof_needs_every_row_written_under_that_very_use(w, row):
+    w.saved("billing")
+    uid = w.full_run(proof="billing")
+    key = next(k for k in sorted((k[1] for k in w.table.rows), reverse=True) if k.startswith(f"ev:{row}:"))
+    assert json.loads(w.row(key)["keyUses"])["billing"] == {"use": uid, "version": NEW, "keyIdFp": H("new"), "execution": "job-billing"}
+    w.row(key)["keyUses"] = w.row(key)["keyUses"].replace(uid, "0" * 32)
+    assert w.k.record_proof(w.collector, use_id=uid, worked=True) == {"state": "candidate"}
+
+
+def test_the_ledgers_own_record_of_a_clip_names_the_key(w):
+    w.resume(vault=V["render"])
+    w.approve("a1", w.shots(1))
+    real = w.send
+    w.send = lambda wk, it: real(wk, it, vault=V["render"])
+    w.complete_shot(w.worker(), "item:a1:000", archive=False)
+    uid = w.use("clip", version=V["clip"], fp=FP["clip"], proof=False)
+    bind = w.ledger.read_bind(w.adopter, item_key="item:a1:000")
+    args = dict(bind_id=bind["bindId"], blob_key=archive_path("p1", "a1", 1, bind["bindId"]), blob_etag="x", size_bytes=9, sha256=H("a"))
+    refused("key_version_changed", w.k.record_archive, w.adopter, use_id="0" * 32, **args)
+    for _ in range(2):                                                           # a lost answer, asked again
+        assert w.k.record_archive(w.adopter, use_id=uid, **args) == {"archived": True}
+    row = w.row("archive:item:a1:000")
+    assert (row["keyUse"], row["keyVersion"], row["keyIdFp"], row["keyExecution"]) == (uid, V["clip"], FP["clip"], "job-clip")
+
+
+def test_the_old_version_stays_on_while_any_run_still_holds_it(w):
+    slow = w.use("billing", version=V["billing"], fp=FP["billing"], proof=False)
+    w.saved("billing")
+    w.prove("billing")
+    off = dict(purpose="billing", version=V["billing"])
+    assert w.k.read_switch_off(w.keys) == {"versions": []}
+    refused("key_version_changed", w.k.begin_switch_off, w.keys, **off)
+    refused("key_version_changed", w.use, "billing", version=V["billing"], fp=FP["billing"], proof=False)          # and no new run can take it
+    w.over(slow, who=w.adopter)                                                  # only the job itself can say that it is over
+    assert w.k.read_switch_off(w.keys) == {"versions": []}
+    w.over(slow), w.over(slow)
+    w.switch_off("billing", V["billing"])
+
+
+def test_a_run_that_died_holds_the_old_version_for_a_day(w):
+    w.use("clip", version=V["clip"], fp=FP["clip"], proof=False)
+    w.saved("clip")
+    w.prove("clip")
+    w.clock.step(hours=23)
+    w.use("clip", proof=False)
+    assert w.k.read_switch_off(w.keys) == {"versions": []}
+    w.clock.step(hours=2)
+    assert len(w.k.read_switch_off(w.keys)["versions"]) == 1
+
+
+def test_many_dead_runs_never_stop_the_job_and_hold_every_switch_off(w):
+    w.saved("clip")
+    w.prove("clip")
+    for _ in range(key_versions.MAX_RUNS + 3):
+        w.clock.step(seconds=60)
+        w.use("clip", proof=False)
+    assert len(json.loads(w.row("keyruns:clip")["runs"])) == key_versions.MAX_RUNS
+    assert w.k.read_switch_off(w.keys) == {"versions": []}
+
+
+def test_both_end_dates_are_kept_and_a_key_without_the_vaults_own_is_not_confirmed():
+    w = World(started=False)
+    w.start()
+    status = lambda p: next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == p)           # noqa: E731
+    w.k.begin_use(w.adopter, purpose="clip", version=V["clip"], key_id_fp=FP["clip"], proof=False)    # loaded, but without the vault's date
+    w.adopt_first("clip")
+    assert status("clip")["state"] == "recorded" and not w.row("keyslot:clip").get("adopted")
+    soon = (w.clock() + timedelta(days=3)).isoformat()
+    w.k.begin_use(w.adopter, purpose="clip", version=V["clip"], key_id_fp=FP["clip"], proof=False, vault_end=soon)
+    w.check("clip", FP["clip"])                                                  # Fal's date arrives later and does not remove the vault's
+    assert status("clip")["state"] == "in_use" and status("clip")["usableUntil"] == soon and status("clip")["expiresAt"] > soon
+
+
+def test_a_notice_in_the_log_is_not_called_an_email(w):
+    w.saved("clip")
+    notice = w.k.read_notices(w.collector)["notices"][0]["notice"]
+    w.k.record_notice(w.collector, notice=notice)
+    row = w.row("keynotice:" + notice)
+    assert (row["state"], row["delivery"]) == ("logged", "not verified")

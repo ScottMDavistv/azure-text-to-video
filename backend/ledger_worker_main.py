@@ -407,13 +407,25 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     if read_fal_key is None:
         from studio_vault_credentials import read_render_key
         read_fal_key = lambda: read_render_key(env=env)            # noqa: E731
+    uses = []
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0" and may_send:
+        read_fal_key = fal_key_jobs.lane_key(client, env, read_fal_key, uses)
+    try:
+        return _lane_main(client, lane, env, may_send, source, read_fal_key, post, out)
+    finally:
+        if uses:
+            fal_key_jobs.end_uses(client, uses)
+
+
+def _lane_main(client, lane, env, may_send, source, read_fal_key, post, out):
     if env.get("LEDGER_ATTEST_CHALLENGE"):                      # v3 §10.3: attest only, never send
         result = attest_render_main(client, lane, env["LEDGER_ATTEST_CHALLENGE"], read_fal_key, env)
         out.write(json.dumps({"lane": lane, "attest": result}, sort_keys=True) + "\n")
         return 0 if result == "attested" else 2
     if env.get("LEDGER_KEY_VERSIONS", "0") != "0" and may_send:
+        import fal_key_jobs
         try:
-            fal_key_jobs.lane_loaded(client, env, read_fal_key)
+            fal_key_jobs.lane_loaded(client, read_fal_key)
         except Exception as no:                                    # the vault, the ledger, or another key: nothing is sent
             out.write(json.dumps({"lane": lane, "refused": "not the recorded key" if type(no) is fal_key_jobs.KeyVersionUnknown else "key not confirmed"}) + "\n")
             return 5

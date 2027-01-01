@@ -30,22 +30,22 @@ export function readWork(v, projectId) {
 }
 
 export function readOneWork(v, projectId, workId) {
-  need(keys(v, ['project_id', 'as_of', 'plan', 'tries', 'results', 'steps', 'once', ...ROW, ...MONEY]) && v.project_id === projectId && v.work_id === workId && time(v.as_of)
-    && typeof v.plan === 'string' && /^[0-9a-f]{64}$/.test(v.plan) && count(v.tries) && [0, 1].includes(v.results) && ['none', 'once', 'more', 'unknown'].includes(v.once)
+  need(keys(v, ['project_id', 'as_of', 'plan', 'tries', 'results', 'steps', 'once', 'counted', 'calls', ...ROW, ...MONEY]) && v.project_id === projectId && v.work_id === workId && time(v.as_of)
+    && typeof v.plan === 'string' && /^[0-9a-f]{64}$/.test(v.plan) && count(v.tries) && [0, 1].includes(v.results) && ['none', 'once', 'more', 'unknown'].includes(v.once) && v.counted === (v.kind === 'render' ? 'sendings' : 'runs') && (v.calls === null ? v.kind !== 'render' : count(v.calls))
     && nano(v.held_nano) && nano(v.booked_nano) && (v.kind === 'render' ? nano(v.billed_nano) : v.billed_nano === null) && Array.isArray(v.steps) && v.steps.length <= 256
     && v.steps.every((s, i) => keys(s, ['position', 'tries', 'sendings', 'requests', 'state', ...MONEY]) && s.position === i + 1 && count(s.tries) && count(s.sendings)
       && has(MONEY_WORDS, s.state) && MONEY.every(k => nano(s[k])) && Array.isArray(s.requests) && s.requests.every(r => typeof r === 'string' && /^[A-Za-z0-9_-]{6}$/.test(r))))
   const money = s => ({ heldCents: cents(s.held_nano), bookedCents: cents(s.booked_nano), billedCents: s.billed_nano === null ? null : cents(s.billed_nano) })
-  return { ...row(v), plan: v.plan, tries: v.tries, results: v.results, once: v.once, ...money(v),
+  return { ...row(v), plan: v.plan, tries: v.tries, results: v.results, once: v.once, calls: v.calls, ...money(v),
     steps: v.steps.map(s => ({ position: s.position, tries: s.tries, sendings: s.sendings, requests: s.requests, state: s.state, ...money(s) })) }
 }
 
 /** What may be said about doing it only once. Said only from what was read. */
 export function onceText(w) {
-  if (w.once === 'unknown') return 'The records do not show how often each shot was sent. Look at it before you build again.'
+  if (w.kind === 'render' && w.once === 'unknown') return 'The records do not show how often each shot was sent. Look at it before you build again.'
   if (w.kind === 'render' && w.once === 'more') return 'A shot has more than one sending or request. Look at it before you build again.'
   if (w.kind === 'render' && w.once === 'none') return 'Nothing was sent to Fal.'
   if (w.kind === 'render') return w.results ? 'Each shot was sent to Fal once, and there is one finished video.' : 'No shot was sent to Fal more than once.'
-  return w.tries > 1 ? `It was started ${w.tries} times, and each start counts. ${w.results ? 'There is one result.' : 'There is no result yet.'}`
-    : w.results ? 'It was started once, and there is one result.' : w.tries ? 'It was started once.' : 'It has not been started yet.'
+  if (!w.tries) return 'Our job has not been started for it yet.'
+  return `Our job was started ${w.tries > 1 ? `${w.tries} times, and each start counts` : 'once'}. ${w.results ? 'There is one result.' : 'There is no result yet.'} How often it asked Azure is not known here.`
 }

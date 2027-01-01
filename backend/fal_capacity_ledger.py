@@ -1102,6 +1102,8 @@ class Ledger:
                 cost = r["cost_estimate_nano_usd"]
                 trusted = type(cost) is int and 0 <= cost <= MAX_BILL_NANO and not oversize
                 row["cost_estimate_nano_usd"] = str(cost) if trusted else UNTRUSTED
+            if kind in ("obs", "recon", "tick") and self._key_stamp is not None:
+                row |= self._key_stamp(caller, claim)       # 5.5 (R211): the keys that this very run has loaded
             existing = self._get(row["RowKey"])
             if existing is not None:
                 if existing.get("canon") != canon:
@@ -1340,6 +1342,8 @@ class Ledger:
                      admissionStopped=False, dispatchStopped=False)
 
     bind_sends = False                                   # 5.5 (R211): ledger_key_writer.attach
+
+    _key_stamp = None                          # 5.5 (R211): set only while the writer knows key versions
 
     def _key_may_return(self, acct, act):
         """5.5 (R211): only ``ledger_key_versions`` can say yes: a key change alone ended this activation, and it came to nothing."""
@@ -3152,8 +3156,8 @@ class Ledger:
                 return []
         return [self._upd(approval, state="complete", closedAt=_iso(self.clock()))]
 
-    def record_archive(self, caller, *, bind_id, blob_key, blob_etag, size_bytes, sha256_hex):
-        """AdoptLong's only write. No money, dispatch or approval rights."""
+    def record_archive(self, caller, *, bind_id, blob_key, blob_etag, size_bytes, sha256_hex, key_use=None):
+        """``key_use`` (5.5, R211; only from ``ledger_key_versions``): the loaded key that fetched the clip. AdoptLong's only write. No money, dispatch or approval rights."""
         self._role(caller, ROLE_ADOPT_LONG)
         acct = self._begin()
         if not (type(bind_id) is str and SHA256_RE.fullmatch(bind_id)):
@@ -3178,7 +3182,7 @@ class Ledger:
             if all(prior.get(k) == v for k, v in payload.items()):
                 return {"archived": True}
             raise LedgerRefused("archive_exists")
-        ops = [self._new("archive:" + key, item=key, committedAt=_iso(self.clock()), **payload),
+        ops = [self._new("archive:" + key, item=key, committedAt=_iso(self.clock()), **payload, **(key_use or {})),
                self._audit("recordArchive", caller, item=key)]
         ops += self._complete_ops(bind["approvalId"], archived_now=key)
         self._finish(acct, ops)

@@ -22,8 +22,10 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
     "key_discard": ((_API,), True, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
     "key_close": ((_API,), True, {}, {}, {"state": "enum:closed"}),
-    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool"}, {},
+    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool"}, {"vault_end": "str", "execution": "str"},
                       {"state": "enum:right_key|wrong_key", "useId": "str?"}),
+    "key_use_end": ((_COLLECT, _ADOPT, _LONG), False, {"use_ids": "fresh_render"}, {}, {"ended": "true"}),
+    "key_record_archive": ((_ADOPT,), False, {"use_id": "str", "bind_id": "sha256", "blob_key": "str", "blob_etag": "str", "size_bytes": "int", "sha256": "sha256"}, {}, {"archived": "true"}),
     "record_key_notice": ((ROLE_KEYS, _COLLECT), False, {"notice": "str"}, {}, {"said": "true"}),
     "record_key_check": ((_COLLECT,), False, {"check_id": "str", "found": "bool", "key_list_digest": "sha256"},
                          {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
@@ -56,7 +58,7 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
     "key_switch_off": ((ROLE_KEYS, _COLLECT), {}, {"versions": "any"}, False),
     "key_unclear": ((_COLLECT, _ADOPT, _LONG), {}, _ASKED, True),
     "key_version": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str", "use": "str"},
-                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool", "checksItself": "bool"}, False),
+                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool", "checksItself": "bool", "confirmed": "bool", "execution": "str?"}, False),
 }
 NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close")      # the writer passes the claims of ADMIN's own token
 KEY_REFUSALS = (

@@ -81,7 +81,7 @@ export async function seal(key, publicKey, permit) {
 const HEX32 = /^[0-9a-f]{32}$/, HEX64 = /^[0-9a-f]{64}$/
 const time = v => typeof v === 'string' && Number.isFinite(Date.parse(v))
 const need = ok => { if (!ok) throw new Error('The Fal keys could not be read.') }
-const STATES = ['in_use', 'not_confirmed', 'can_return', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
+const STATES = ['in_use', 'not_confirmed', 'activated', 'can_return', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
 
 export function readKeys(data) {
   need(data && typeof data.started === 'boolean' && Array.isArray(data.keys) && data.keys.length === (data.started ? 4 : 0))
@@ -218,6 +218,7 @@ export function stateWords(k) {
   if (k.state === 'waiting_for_activation') return 'New key saved, not in use yet'
   if (k.state === 'waiting_for_first_run') return k.failedRuns ? 'New key saved. Its first run did not work; one more try follows' : 'New key saved. Waiting for its first good run'
   if (k.state === 'wrong_key') return 'STOP: the vault holds another key than the recorded one. The job does not use it'
+  if (k.state === 'activated') return 'Turned on. No job has used it yet'
   if (k.state === 'not_confirmed') return 'Fal’s own list does not confirm this key. Check it in Fal'
   if (k.state === 'can_return') return 'Off since the last key change. That change came to nothing, so you can turn this key on again'
   if (k.checksItself && !['waiting_for_first_run', 'wrong_key'].includes(k.state)) return 'Ended, or refused by Fal. Replace it now'
