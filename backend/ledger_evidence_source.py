@@ -360,7 +360,9 @@ def _tier_price(spec):
 class FalEvidenceSource:
     """``shapes``: the writer's LEDGER_SHAPES ({shape: {endpoint, units, unit, billing, ...}})."""
 
-    def __init__(self, reader, *, account, environment, shapes, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(self, reader, *, account, environment, shapes, clock=lambda: datetime.now(timezone.utc),
+                 say_exact=False):
+        self.say_exact = say_exact   # 5.5 (R248): say which prices are Fal's own exact estimate
         self.reader, self.account, self.env, self.clock = reader, account, environment, clock
         self.shapes = shapes
         self.diagnostics = {}
@@ -493,6 +495,7 @@ class FalEvidenceSource:
                     raise ReadFailed("price unit does not match the shape")
                 totals = self._estimates(endpoint, [spec for _, spec in members])
                 for (shape, spec), total in zip(members, totals):
+                    exact = total is not None
                     tier, rate = _tier_price(spec), price
                     if total is None:
                         # 12-22 (Scott, P11p): Fal answers "The endpoint does not support request estimates
@@ -510,6 +513,8 @@ class FalEvidenceSource:
                         rate, total = max(price, tier[0]), max(total, tier[0] * spec["units"], price * spec["units"])
                     row = {"unit": _unit(unit), "unitPrice": _canon(rate), "specDigest": spec_digest(spec),
                            "estimateNano": _nano(total, ROUND_CEILING)}                       # UP
+                    if exact and self.say_exact:
+                        row["exact"] = True          # every amount stays as it is, with its floor
                     if row["specDigest"] is None or valid_price(row, spec) is None:           # the ledger's own rule
                         raise ReadFailed("the ledger would not accept this price")
                     priced[shape] = row
@@ -914,7 +919,7 @@ def production_source(env):
     reader = FalReader(requests_send(),
                        lambda before_io=None: tuple(read_collector_keys(env=env, before_io=before_io)))
     return FalEvidenceSource(reader, account=env["LEDGER_ACCOUNT_FP"], environment=env["LEDGER_ENVIRONMENT"],
-                             shapes=json.loads(env["LEDGER_SHAPES"]))
+                             shapes=json.loads(env["LEDGER_SHAPES"]), say_exact=env.get("LEDGER_PRICE_EXACT") == "1")
 
 
 # ============================================================================ v3 §10.3: key-policy attestation

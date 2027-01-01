@@ -27,11 +27,12 @@ ADOPTER_SETTINGS = ("LV_QUOTE_STORAGE_ACCOUNT", "LV_QUOTE_TABLE", "LV_ARCHIVE_ST
                     "STUDIO_FAL_COLLECTOR_CLIENT_ID")          # 5.4: without it, "not the collector" was never checked
 
 
-def load_quote(table, quote_id, limits):
-    """The stored quote exactly as 5.2.2 persisted it, rebuilt and digest-checked (_frozen_snapshot)."""
+def load_quote(table, quote_id, limits=None):
+    """The stored quote exactly as 5.2.2 persisted it, rebuilt and digest-checked (_frozen_snapshot). 5.5 (R247): by its
+    own frozen terms. ``limits`` no longer matters: a paid clip is saved also after a limit was lowered."""
     from long_video_reservations import PARTITION, _frozen_snapshot, _quote_key
     row = table.get_entity(partition_key=PARTITION, row_key=_quote_key(quote_id))
-    return _frozen_snapshot(row, quote_id=quote_id, project=row["projectId"], owner=row["ownerId"], limits=limits)
+    return _frozen_snapshot(row, quote_id=quote_id, project=row["projectId"], owner=row["ownerId"])
 
 
 def adopt_approval(client, fal, container, quote, *, validate):

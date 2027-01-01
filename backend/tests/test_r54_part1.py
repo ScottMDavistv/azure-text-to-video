@@ -423,7 +423,7 @@ def test_every_part_of_a_picture_and_the_sound_is_in_the_quote_digest():
     seen_digests = {quote(references={1: r}).quote_digest for r in (
         [ref()], [ref(2)], [ref(etag='"2"')], [ref(size_bytes=8)], [ref(url=ref(3)["url"])], [ref(), ref(2)], [ref(2), ref()])}
     # one fixed quote ID, so only the content differs
-    make_one = lambda **kw: plan.restore_quote(kw, project_id=str(uuid.UUID(int=1)), owner_id=str(uuid.UUID(int=2)), limits=LIMITS,  # noqa: E731
+    make_one = lambda **kw: plan.restore_quote(kw, project_id=str(uuid.UUID(int=1)), owner_id=str(uuid.UUID(int=2)),  # noqa: E731
                                                now=NOW, quote_id=str(uuid.UUID(int=3)), pricing_version="r64-happywan-720p-v2").quote_digest
     base = {"model_id": plan.HAPPYWAN, "sound": "all"}
     shot = lambda **kw: [{"prompt": "a", "duration_s": 3, **kw}]                 # noqa: E731

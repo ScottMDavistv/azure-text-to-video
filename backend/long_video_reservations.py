@@ -5,6 +5,7 @@ import contextvars
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 import json
+import os
 import re
 from uuid import UUID, uuid4
 
@@ -17,7 +18,7 @@ from finance_controls import (
     load, replace, scope_key,
 )
 from long_video_plan import (
-    PlanQuote, PlanRejected, QuoteLimits, _PRICING_VERSION, check_acknowledgment, film_document,
+    PlanQuote, PlanRejected, QuoteLimits, _PRICING_VERSION, admit_quote, check_acknowledgment, film_document,
     make_quote, reference_document, restore_quote,
 )
 from paid_admission import available_cents, duration_key
@@ -88,6 +89,7 @@ def _quote_payload(quote):
         "shared_brief": quote.shared_brief,
         "concurrency": quote.concurrency,
         **({"sound": quote.sound} if quote.sound is not None else {}),
+        **({"sound_text": quote.sound_text, "payloads": list(quote.payloads)} if quote.payloads is not None else {}),
         "shots": [{"duration_s": item.duration_s, "prompt": item.prompt,
                    **({"references": [reference_document(r) for r in item.references]} if item.references else {})}
                   for item in quote.shots],
@@ -179,7 +181,29 @@ def _check_storage_binding(row, storage_binding=_FROM_SCOPE):
         raise AdmissionRejected("storage_binding_mismatch")
 
 
-def _frozen_snapshot(row, *, quote_id, project, owner, limits):
+def words_bound():
+    """5.5 (R204), off unless "1": new HappyWan quotes hold their exact words and payloads in the digest."""
+    return os.environ.get("STUDIO_QUOTE_WORDS_BOUND") == "1"
+
+
+def admitted(quote, limits):
+    """A stored quote may lead to paid work only while today's limits still allow it (``admit_quote``). The refusal is
+    the one that lowered limits always gave, so no page or gateway sees a new answer."""
+    try:
+        return admit_quote(quote, limits, bound=words_bound())
+    except PlanRejected:
+        raise AdmissionRejected("quote_policy_or_snapshot_changed") from None
+
+
+def _stored_expiry(row):
+    try:
+        return _instant(row.get("expiresAt"))
+    except AdmissionRejected:
+        raise PlanRejected("quote_clock_invalid") from None
+
+
+def _frozen_snapshot(row, *, quote_id, project, owner):
+    """The stored quote by its own frozen terms (R247). Reading only: see ``admitted`` for anything paid."""
     count = row.get("planChunks")
     if type(count) is not int or not 1 <= count <= MAX_CHUNKS:
         raise AdmissionRejected("stored_quote_invalid")
@@ -197,8 +221,9 @@ def _frozen_snapshot(row, *, quote_id, project, owner, limits):
         keys = row.keys() & {"pricingVersion", "shotCents"}
         if keys and len(keys) != 2:
             raise PlanRejected("quote_pricing_invalid")
-        frozen = restore_quote(body, project_id=project, owner_id=owner, limits=limits,
+        frozen = restore_quote(body, project_id=project, owner_id=owner,
                                quote_id=quote_id, now=_instant(row.get("issuedAt")),
+                               expires_at=_stored_expiry(row),
                                pricing_version=row["pricingVersion"] if keys else _PRICING_VERSION)
         if keys and row["shotCents"] != json.dumps(
                 [shot.estimated_cents for shot in frozen.shots], separators=(",", ":")):
@@ -214,7 +239,7 @@ def _frozen_snapshot(row, *, quote_id, project, owner, limits):
 
 
 def _rebuild(row, *, quote_id, project, owner, limits, acknowledged_digest, clock):
-    frozen = _frozen_snapshot(row, quote_id=quote_id, project=project, owner=owner, limits=limits)
+    frozen = admitted(_frozen_snapshot(row, quote_id=quote_id, project=project, owner=owner), limits)
     try:
         check_acknowledgment(frozen, project_id=project, owner_id=owner,
                              quote_digest=acknowledged_digest, now=clock())
@@ -282,11 +307,11 @@ def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=
         raise AdmissionRejected("reservation_unconfirmed")
     receipt = _receipt_from_pair(table, row, quote_id)
     try:
-        limits = QuoteLimits(receipt["reserved_seconds"], receipt["shot_count"],
-                            receipt["shot_count"], receipt["reserved_cents"])
+        QuoteLimits(receipt["reserved_seconds"], receipt["shot_count"],     # a hold is never larger than a plan may be
+                    receipt["shot_count"], receipt["reserved_cents"])
     except PlanRejected:
         raise AdmissionRejected("reservation_unconfirmed") from None
-    plan = _frozen_snapshot(row, quote_id=quote_id, project=project, owner=owner, limits=limits)
+    plan = _frozen_snapshot(row, quote_id=quote_id, project=project, owner=owner)
     if ((plan.total_seconds, len(plan.shots), plan.estimated_cents)
             != (receipt["reserved_seconds"], receipt["shot_count"], receipt["reserved_cents"])):
         raise AdmissionRejected("reservation_unconfirmed")

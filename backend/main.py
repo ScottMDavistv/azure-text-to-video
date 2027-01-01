@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import os
 import time
@@ -15,7 +16,14 @@ from pydantic import BaseModel, Field
 from storage import get_jobs_table_client
 
 
+@asynccontextmanager
+async def _lifespan(_app):
+    diag.startup("api", _START, _STARTED_AT)
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="Azure Text-to-Video API",
     description="Backend API for cinematic AI video generation",
     version="0.2.0",
@@ -87,11 +95,6 @@ app.add_middleware(JobApiAuthMiddleware)
 from job_timeline import JobTimelineMiddleware
 app.add_middleware(JobTimelineMiddleware)
 app.add_middleware(diag.ApiTraceMiddleware)
-
-
-@app.on_event("startup")
-def _r184_startup_diagnostics():
-    diag.startup("api", _START, _STARTED_AT)
 
 
 class VideoJobRequest(BaseModel):

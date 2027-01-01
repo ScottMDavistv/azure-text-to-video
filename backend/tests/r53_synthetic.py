@@ -91,6 +91,7 @@ class SyntheticFal:
         self.never_arrive = set()        # POST numbers lost before Fal: no record will ever exist
         self.fail = set()                # shots (1-based order of arrival) that Fal reports as failed
         self.hide_locators = False
+        self.refusal_body = b'{"detail": "User is locked."}'       # as Fal documents its errors
         self.refuse = {}                 # POST number -> the HTTP status Fal refuses it with (no request exists)
 
     def post(self, url, headers, body, deadline):
@@ -100,7 +101,7 @@ class SyntheticFal:
             raise ConnectionResetError("synthetic: lost before Fal")
         rid, endpoint = str(uuid.uuid4()), url[len("https://queue.fal.run/"):]
         if n in self.refuse:
-            return self.refuse[n], b"", "/" + endpoint
+            return self.refuse[n], self.refusal_body, "/" + endpoint
         tag = {k.lower(): v for k, v in headers.items()}["x-fal-tags"].removeprefix("vr-op=")      # as the collector does
         self.requests[rid] = {"n": len(self.requests) + 1, "endpoint": endpoint, "body": json.loads(body),
                               "tag": tag, "at": self.clock()}
