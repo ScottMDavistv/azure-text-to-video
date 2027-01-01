@@ -173,12 +173,23 @@ class Source:
     """The balance reader's evidence source: its two reads, good or bad."""
     account = base.ACCOUNT
 
-    def __init__(self, ok=True, read="read", fail=False):
+    def __init__(self, ok=True, read="read", fail=False, no=None):
         self.ok, self.read, self.fail, self.reader = ok, read, fail, SimpleNamespace(begin=lambda: None, end=lambda: None, read_keys=lambda: self.keys)
-        self.keys, self.publish = ("made-up-billing:x", "made-up-requests:x"), None
+        self.keys, self.publish, self.no = ("made-up-billing:x", "made-up-requests:x"), None, no
+
+        def once(method, url, body=None, key="billing"):
+            from ledger_evidence_source import ReadFailed
+            if self.no == key:
+                raise ReadFailed("http 401")
+        self.reader._request_once = once
 
     def rows(self):
         self.reader.read_keys()
+        for key in ("billing", "requests"):
+            try:
+                self.reader._request_once("GET", "x", None, key)
+            except Exception:
+                pass
         if self.fail:
             raise RuntimeError
         if self.publish:
@@ -227,7 +238,16 @@ def test_the_balance_reader_proves_a_new_key_and_the_old_one_is_switched_off(p):
 
 
 @pytest.mark.parametrize("bad", [dict(ok=False), dict(read="unread"), dict(read="key_unverified"), dict(fail=True)])
-def test_two_runs_that_cannot_read_bring_the_old_key_back(p, bad):
+def test_a_fal_that_does_not_answer_is_no_word_against_a_new_key(p, bad):
+    new = p.save("billing")
+    for more in ({}, {"no": "requests"}):                                 # nor is its no to the other key
+        for _ in range(3):
+            assert "proof" not in reader_run(p, Source(**bad, **more))[2]
+    assert p.w.slot("billing")["candidate"]["version"] == new and p.w.acct()["keyFence"] == "proof"
+
+
+@pytest.mark.parametrize("bad", [dict(ok=False, no="billing"), dict(fail=True, no="billing")])
+def test_two_runs_in_which_fal_refuses_the_new_key_bring_the_old_one_back(p, bad):
     new = p.save("billing")
     assert reader_run(p, Source(**bad))[2].get("proof", "candidate") == "candidate"
     assert reader_run(p, Source(**bad))[1] == new

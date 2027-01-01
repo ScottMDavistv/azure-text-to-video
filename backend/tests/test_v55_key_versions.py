@@ -646,3 +646,50 @@ def test_after_a_replacement_the_scope_still_names_the_old_key_and_no_new_baseli
     with pytest.raises(LedgerRefused) as e:
         w.scope()
     assert str(e.value) == "scope_exists"
+
+
+# ------------------------------------------------------------------ from the second look of a reviewer who did not write this (Dec 31, 2026)
+@pytest.mark.parametrize("other", ["write", "proof"])
+def test_the_end_of_one_change_never_lifts_the_fence_of_another(w, other):
+    w.saved("clip", H("n3"), "e" * 32)                                                      # waits for its first clip
+    unclear(w) if other == "write" else w.saved("billing")
+    assert w.acct()["keyFence"] == other
+    w.discard("clip", "e" * 32)
+    assert w.acct()["keyFence"] == other
+    refused("key_change_unfinished", w.ledger._key_fence, w.acct())
+
+
+def test_a_proven_render_key_leaves_an_open_write_fenced(w):
+    replace_render(w)
+    w.clock.step(seconds=30)
+    w.resume(key=H("r2"), vault=NEW)
+    w.approve("a1", w.shots(1))
+    real = w.send
+    w.send = lambda wk, it: real(wk, it, key=H("r2"), vault=NEW)
+    w.complete_shot(w.worker(), "item:a1:000")
+    w.stop()
+    w.collector_tick()
+    w.ledger.release_fence(w.settle)
+    unclear(w)
+    assert w.k.prove_render(w.adopter) == {"state": "active"} and w.acct()["keyFence"] == "write"
+
+
+def test_a_shot_that_fal_failed_holds_no_key_change(w):
+    import uuid
+    w.resume(vault=V["render"])
+    w.approve("a1", w.shots(1))
+    wk, item, rid = w.worker(), "item:a1:000", str(uuid.uuid4())
+    sent, _ = w.send(wk, item, vault=V["render"])
+    w.result(wk, sent["attempt"], rid)
+    w.ledger.record_provider_terminal(w.settle, attempt_key=sent["attempt"], request_id=rid, status="FAILED", evidence_key=w.terminal(rid, code=422))
+    assert w.ledger._idle(w.acct()) is False                                                # still being settled
+    w.ledger.finalize_item(w.settle, item_key=item)
+    w.ledger.close_stalled(w.settle, approval_id="a1")
+    w.stop()
+    w.clock.step(minutes=1)
+    w.collector_tick()
+    w.ledger.release_fence(w.settle)
+    w.ledger.bind_sends = False
+    assert w.ledger._idle(w.acct()) is False                                                # without key versions: as in 5.4.4
+    w.ledger.bind_sends = True
+    assert w.ledger._idle(w.acct()) is True and w.permit(w.check("clip", H("zz")))

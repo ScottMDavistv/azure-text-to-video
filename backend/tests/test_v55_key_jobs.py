@@ -155,6 +155,7 @@ def test_the_mark_finds_an_unclear_write_without_reading_a_value(w):    # noqa: 
     for odd in ({"enabled": False}, {"expires_on": None}, {"expires_on": end + timedelta(days=1)}):      # the mark alone is not enough
         listing = lambda entry, odd=odd: [tuple({**whole, **odd}[k] for k in ("version", "tags", "enabled", "expires_on"))]      # noqa: E731
         assert jobs.settle_unclear(Client(w, w.adopter), listing) == "vault_unexpected"
+    assert int(w.row("keypermit:" + w.acct()["keyPermitId"])["looks"]) == 3                # each look counts, so ADMIN can end it
     assert jobs.settle_unclear(Client(w, w.adopter), lambda entry: []) == "unclear"
     props = [SimpleNamespace(version=V["clip"], tags=None, enabled=True, expires_on=None), SimpleNamespace(**whole)]
     vault = SimpleNamespace(list_properties_of_secret_versions=lambda entry: props if entry == ENTRIES["clip"] else 1 / 0)

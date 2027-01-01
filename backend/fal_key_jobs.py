@@ -141,10 +141,11 @@ def settle_unclear(client, list_versions):
         found = sorted(v for v, _, enabled, ends in marked if enabled is True and ends is not None and ends.replace(microsecond=0) == end)
     except Exception:
         return "vault_unread"
-    if len(found) != len(marked):                                    # something carries the mark and is not what was written
-        return "vault_unexpected"
-    o = client.command("settle_key_save", {"mark": mark, "versions": found[:20]})
-    return o.result["state"] if o.kind == COMMITTED else "refused:" + str(o.code or o.kind)
+    # something carries the mark and is not what was written, or ADMIN has already switched it off in Azure: it is never taken, but
+    # the look counts, so that ADMIN can end the change
+    odd = len(marked) > 1 or len(found) != len(marked)
+    o = client.command("settle_key_save", {"mark": mark, "versions": [] if odd else found})
+    return ("vault_unexpected" if odd else o.result["state"]) if o.kind == COMMITTED else "refused:" + str(o.code or o.kind)
 
 
 def vault_versions(secret_client):
@@ -214,8 +215,19 @@ def say_notices(client, out):
 def _watch(source, client, env, proof):
     """Notes what the run's own rows say about its reads: the balance (billing key) and the request list (requests key), and
     tells the ledger which keys were loaded, before the first of them is used."""
-    seen = {"billing": False, "requests": False, "use": None, "wrong": False}
-    plain, load = source.rows, source.reader.read_keys
+    seen = {"billing": False, "requests": False, "use": None, "wrong": False, "refused": set()}
+    plain, load, ask = source.rows, source.reader.read_keys, getattr(source.reader, "_request_once", None)
+
+    def asked(method, url, body=None, key="billing"):
+        from ledger_evidence_source import ReadFailed
+        try:
+            return ask(method, url, body, key)
+        except ReadFailed as no:
+            if str(no) in ("http 401", "http 403"):                  # Fal's own no to this key. A slow or broken Fal is none
+                seen["refused"].add(key)
+            raise
+    if ask is not None:
+        source.reader._request_once = asked
 
     @functools.wraps(load)                                           # the reader looks at its arguments
     def loaded(*args, **kw):
@@ -268,8 +280,10 @@ def balance_reader_main(env, *, connect, production, run, out, post=None, listin
     fields = {}
     complete = code == 0 and not {"skipped", "halted", "refused"} & set(said)
     read_failed = complete or str(said.get("halted", "")).startswith("evidence source")
-    if seen.get("use") and read_failed:                         # a run that was skipped or stopped by something else says nothing
-        fields["proof"] = tell_proof(client, seen["use"], complete and seen.get("billing") is True and seen.get("requests") is True)
+    good = complete and seen.get("billing") is True and seen.get("requests") is True
+    # a run that was skipped, or that Fal did not answer, says nothing: only a good one, or Fal's own no to exactly the new key
+    if seen.get("use") and (good or (read_failed and proof in seen["refused"])):
+        fields["proof"] = tell_proof(client, seen["use"], good)
     if seen.get("wrong"):
         fields["key"] = "not_the_recorded_one"
     source = prod["source"]

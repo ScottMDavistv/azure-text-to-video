@@ -130,13 +130,16 @@ class KeyVersions:
         _need(self.l._get("signin:" + fresh.sign_in_id) is None, "sign_in_used")
         return [self.l._new("signin:" + fresh.sign_in_id, used=used, at=_iso(self._now()))]
 
-    def _rest(self, candidate):
-        """What still holds Resume once one change is over: only a saved render key that is not the activated one."""
-        return "activate:" + candidate["version"] if candidate else ""
-
-    def _fence_after(self, purpose, **now):
-        """The fence after this commit. ``candidate``: the render key's, if this commit changes it."""
-        return self._rest(now["candidate"] if purpose == "render" else self._part(self._slot("render"), "candidate"))
+    def _fence_after(self, acct, purpose, candidate=None, *, write_over=False):
+        """What holds Resume after this commit, worked out from every key change that is open, never from this one alone: a write
+        nobody knows the end of, then a read key without its proof, then a saved render key that is not the activated one.
+        ``candidate``: what ``purpose`` has after this commit. ``write_over``: this commit ends the open write."""
+        if not write_over and self._open_write(acct) is not None:
+            return "write"
+        left = {p: candidate if p == purpose else self._part(self._slot(p), "candidate") for p in PURPOSES}
+        if any(left[p] for p in _ONE_RUN):
+            return "proof"
+        return "activate:" + left["render"]["version"] if left["render"] else ""
 
     def _notice(self, name, event, purpose):
         return self.l._new("keynotice:" + name, event=event, purpose=purpose, state="due", at=_iso(self._now()))
@@ -400,7 +403,7 @@ class KeyVersions:
         return {"saved": True}
 
     def _save(self, acct, row, version, caller, command):
-        fence = {"billing": "proof", "requests": "proof"}.get(row["purpose"]) or self._fence_after(row["purpose"], candidate={"version": version})
+        fence = self._fence_after(acct, row["purpose"], {"version": version}, write_over=True)
         self.l._finish(acct, self._candidate_ops(row, version, caller, command), keyFence=fence)
 
     def record_unclear(self, caller, *, permit, refused=False):
@@ -414,7 +417,7 @@ class KeyVersions:
             return {"state": "unclear"}
         if refused:
             self.l._finish(acct, [self.l._upd(row, state="refused", reason="vault_refused"),
-                                  self.l._audit("keySaveUnclear", caller, purpose=row["purpose"], refused=True)], keyFence=self._fence_after(row["purpose"], candidate=None))
+                                  self.l._audit("keySaveUnclear", caller, purpose=row["purpose"], refused=True)], keyFence=self._fence_after(acct, row["purpose"], write_over=True))
             return {"state": "refused"}
         self.l._finish(acct, [self.l._upd(row, state="unclear", looks=0), self._notice("unclear-" + row["mark"], "fal-key-unclear", row["purpose"]),
                               self.l._audit("keySaveUnclear", caller, purpose=row["purpose"], refused=False)])
@@ -485,7 +488,7 @@ class KeyVersions:
         once = self._fresh_once(token, sign_in, started_at=None, used="keyClose")
         self.l._finish(acct, uti + once + [self.l._upd(row, state="refused", reason="closed_by_owner"),
                                            self.l._audit("keyClose", caller, purpose=row["purpose"], uti=token.uti)],
-                       keyFence=self._fence_after(row["purpose"], candidate=None))
+                       keyFence=self._fence_after(acct, row["purpose"], write_over=True))
         return {"state": "closed"}
 
     # ------------------------------------------------------------------ R212: one lasting notice for each saved version
@@ -596,7 +599,7 @@ class KeyVersions:
         self.l._finish(acct, [slot_op, self.l._upd(use, state=state, evidence=shown, endedAt=_iso(self._now())),
                               self.l._audit("keyProven" if shown else "keyDiscarded" if state == "discarded" else "keyProofFailed" if not worked else "keyProofOpenStill",
                                             caller, purpose=purpose, version=version, use=use_id, evidence=shown)],
-                       **({} if state == "candidate" else {"keyFence": self._fence_after(purpose)}))
+                       **({} if state == "candidate" else {"keyFence": self._fence_after(acct, purpose)}))
         return {"state": state}
 
     def prove_render(self, caller):
@@ -618,7 +621,7 @@ class KeyVersions:
                     or self.l._get("archive:" + item["RowKey"]) is None or self.l._get("bind:" + item["RowKey"]) is None):
                 continue
             self.l._finish(acct, [self._promote(slot), self.l._audit("keyProven", caller, purpose="render", version=cand["version"],
-                                                                     item=item["RowKey"], attempt=att["RowKey"])], keyFence="")
+                                                                     item=item["RowKey"], attempt=att["RowKey"])], keyFence=self._fence_after(acct, "render"))
             return {"state": "active"}
         return {"state": "waiting"}
 
@@ -647,7 +650,7 @@ class KeyVersions:
         once = self._fresh_once(token, sign_in, started_at=None, used="keyDiscard")
         self.l._finish(acct, uti + once + [self._put(slot, candidate=None, retiring=cand, failed=0, proofId=""),
                                            self.l._audit("keyDiscarded", caller, purpose=purpose, version=version, uti=token.uti)],
-                       keyFence=self._fence_after(purpose, candidate=None))
+                       keyFence=self._fence_after(acct, purpose))
         return {"state": "discarded"}
 
     def read_switch_off(self, caller):

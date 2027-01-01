@@ -2631,7 +2631,9 @@ class Ledger:
         if any(a["state"] in (CREATED, SENDING) for a in self._rows("attempt:")):
             return False
         for it in self._rows("item:"):
-            if it["state"] != FINAL and it.get("sent") is True:
+            # 5.5 (R210): with key versions on, a shot that Fal ended without a clip is over as well. Nothing of it is under way:
+            # its attempt and its plan are closed above. Without this, one failed shot would hold every key change for good
+            if it.get("sent") is True and it["state"] not in (CLOSED if getattr(self, "bind_sends", False) else (FINAL,)):
                 return False
         return True
 
