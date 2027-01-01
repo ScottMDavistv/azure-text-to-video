@@ -238,13 +238,14 @@ def test_a_look_that_never_ran_uses_up_nothing(on):  # noqa: F811
     st = on
     st.azure_safe.broken = (503, b"")
     assert state(st) == "checking" and st.look()["state"] == "ready" and state(st) == "unchecked"
+    st.s.clock.t += cs.PATIENCE
     b, etag = fv.Store(st.table)._budget(project_of(st))
     with pytest.MonkeyPatch.context() as m:
         m.setattr(fv.Store, "_budget", lambda self, project: ({**b, "spent": fv.Limits(st.env).daily}, etag))
         answers = [wish(st, again=True) for _ in range(8)]
     assert answers[0].status_code == 422 and all(a.json().get("state") == "unchecked" for a in answers[1:])        # no new try at once
     st.azure_safe.broken = None
-    st.s.clock.t += timedelta(minutes=11)
+    st.s.clock.t += cs.PATIENCE + timedelta(minutes=1)
     assert state(st, again=True) == "checking"
     st.look()                                                                              # the message of the try that was refused comes along
     assert state(st) == "passed"
@@ -355,13 +356,12 @@ def test_a_long_outage_locks_no_video_for_good(on):  # noqa: F811
     st = on
     st.azure_safe.broken = (503, b"")
     state(st)
-    for _ in range(fvr.LOOKS_AT_MOST):
-        assert st.look()["state"] == "ready" and state(st) == "unchecked"
-        wish(st, again=True)
+    for _ in range(fvr.LOOKS_AT_MOST):                                                      # "Check again" pressed again and again while Azure is away
+        st.look()
+        assert state(st, again=True) == "unchecked"
+    assert [k[1][-2:] for k in st.table.rows if k[1].startswith("attempt:")] == [":1"]      # it costs one attempt of one picture, and no second look
     st.azure_safe.broken = None
-    assert state(st, again=True) == "unchecked"                                            # six looks that day
-    st.s.clock.t += timedelta(days=1)
-    st.conf["read"] = st.s.clock()
+    st.s.clock.t += cs.PATIENCE
     assert state(st, again=True) == "checking" and st.look()["state"] == "ready" and state(st) == "passed"
 
 
@@ -382,6 +382,7 @@ def test_one_refused_language_stops_neither_the_look_at_another_nor_its_captions
     got = wish(st, version=vid(1)).json()
     assert (got["state"], got["incomplete"], got["may_release"]) == ("refused", True, [])
     st.words = lambda sound, language: "a kite"
+    st.s.clock.t += cs.PATIENCE
     assert state(st, version=vid(1), again=True) == "checking" and st.look()["state"] == "ready"
     assert st.get(f"film-versions/{vid(1)}/file/fr").status_code == 200 and code(st.get(f"film-versions/{vid(1)}/file/en")) == (409, "content_held")
     captions = st.get(f"film-versions/{vid(1)}/captions")
@@ -551,8 +552,8 @@ def once(world, azure, *words):
     cs.check([cs.Item("shot", n, w) for n, w in enumerate(words, 1)], project="p", store=world.store, client=cs.Client(world.conf, lambda: "t", azure), conf=world.conf)
 
 
-@pytest.mark.parametrize("lost", [None, 500, 502, 504, 408])
-def test_a_lost_answer_is_asked_for_once_more_and_never_a_third_time(world, lost):  # noqa: F811
+@pytest.mark.parametrize("lost", [None, 400, 403, 408, 429, 500, 502, 503, 504])
+def test_every_failed_attempt_counts_and_there_is_never_a_third(world, lost):  # noqa: F811
     azure = Counted(lost, lost)
     for asked in (1, 2, 2, 2):
         before = world.store.spent()
@@ -562,13 +563,19 @@ def test_a_lost_answer_is_asked_for_once_more_and_never_a_third_time(world, lost
     once(world, azure, "a boat")                             # another text is not touched by it
 
 
-@pytest.mark.parametrize("busy", [429, 503, 403])
-def test_a_clear_refusal_of_azure_does_not_count(world, busy):  # noqa: F811
-    azure = Counted(*[busy] * 5, None, busy, None)
-    for _ in range(8):
-        assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked"
-    assert len(azure.asked) == 8                             # five busy, one lost, one busy, one lost: two that count
-    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and len(azure.asked) == 8
+def rows(world, what):
+    return {k[1]: json.loads(v["doc"]) for k, v in world.store.t.rows.items() if k[1].startswith(what + ":")}
+
+
+def test_after_the_first_failure_nothing_else_is_asked(world):  # noqa: F811
+    words = [f"a kite, number {n}" for n in range(40)]
+    azure = Counted(*[503] * 400)
+    assert refused(lambda: once(world, azure, *words))[0] == "content_unchecked"
+    assert len(azure.asked) == len(rows(world, "attempt")) == 1                             # one alone is asked first; the others keep both attempts
+    world.store.clock = lambda at=world.store.clock(): at + timedelta(minutes=1)
+    azure = Counted()
+    once(world, azure, *words)                               # Azure is back: the next check goes on from there, and everything passes
+    assert len(azure.asked) == 40
 
 
 def test_an_answer_on_record_is_not_paid_again_after_an_interruption(world, monkeypatch):  # noqa: F811
@@ -583,28 +590,105 @@ def test_an_answer_on_record_is_not_paid_again_after_an_interruption(world, monk
     assert len(azure.asked) == 1 and world.store.spent() == spent
 
 
-def test_only_the_part_without_an_answer_is_asked_again(world):  # noqa: F811
+def test_only_the_part_without_an_answer_is_asked_again(world, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(cs, "AT_ONCE", 1)
     long = " ".join(f"word{n}" for n in range(3000))
     item = cs.Item("look", None, long)
     assert len(item.parts) > 2
     azure = Counted("ok", None)
-    assert refused(lambda: once(world, azure, long))[0] == "content_unchecked" and len(azure.asked) == len(item.parts)
+    assert refused(lambda: once(world, azure, long))[0] == "content_unchecked" and len(azure.asked) == 2
     once(world, azure, long)
     assert len(azure.asked) == len(item.parts) + 1
 
 
-def test_two_checks_at_once_send_at_most_two_and_a_dead_one_stays_counted(world):  # noqa: F811
-    part = cs.Item("shot", 1, "a kite").marks[0]
-    assert world.store.begin_asking("p", [part]) == {part}   # this one dies before its answer
-    assert world.store.begin_asking("p", [part]) == {part}
-    assert world.store.begin_asking("p", [part]) == set()
+def test_a_second_attempt_needs_the_outcome_of_the_first(world):  # noqa: F811
+    """Two checks at the same time, and a run that died. An open attempt is no lost answer."""
+    store, part, start = world.store, cs.Item("shot", 1, "a kite").marks[0], world.store.clock()
+    assert store.answer("p", part) == (None, 1)
+
+    def dies():
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        store.ask("p", part, 1, dies, cs.Event())
     azure = Counted()
-    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and azure.asked == []
+    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and azure.asked == []      # perhaps somebody still waits for it
+    store.clock = lambda: start + cs.GIVEN_UP
+    once(world, azure, "a kite")
+    assert len(azure.asked) == 1 and [d["state"] for d in rows(world, "outcome").values()] == ["unresolved", "answered"]
 
 
-def test_more_parts_than_one_write_can_hold(world):  # noqa: F811
-    parts = [("image", cs.sha256(str(n).encode()).hexdigest()) for n in range(200)]
-    assert world.store.begin_asking("p", parts) == set(parts) and len(world.store.asked_before("p", parts)[1]) == 200
+def test_of_two_at_the_same_moment_one_sends(world):  # noqa: F811
+    store, part, sent = world.store, cs.Item("shot", 1, "a kite").marks[0], []
+    zero = dict.fromkeys(cs.CATEGORIES, 0)
+
+    def call():
+        sent.append(1)
+        assert store.ask("p", part, 1, lambda: sent.append(2), cs.Event()) is None           # the other one, while this call is under way
+        return zero
+    assert store.ask("p", part, 1, call, cs.Event()) == zero and sent == [1]
+
+
+@pytest.mark.parametrize("level,counts", [(6, "content_refused"), (0, None)])
+def test_an_answer_that_comes_after_all_still_counts(world, level, counts):  # noqa: F811
+    """The first run was given up, the second one got a mild answer, and then the first one's answer is there."""
+    store, start, item = world.store, world.store.clock(), cs.Item("shot", 1, "a kite")
+    azure = Counted()
+
+    def slow():
+        store.clock = lambda: start + cs.GIVEN_UP
+        once(world, azure, "a kite")
+        return {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": level}
+    got = store.ask("p", item.marks[0], 1, slow, cs.Event(), item)
+    assert got["Violence"] == level and len(rows(world, "late")) == 1                       # both are on record, and the higher level counts
+    if counts:
+        assert refused(lambda: once(world, azure, "a kite"))[0] == counts
+    else:
+        once(world, azure, "a kite")
+    assert len(azure.asked) == 1
+
+
+@pytest.mark.parametrize("arrives", [True, False])
+def test_an_answer_whose_record_is_not_proven_lets_nothing_pass(world, monkeypatch, arrives):  # noqa: F811
+    azure, real = Counted(), cs.Store._write
+
+    def write(me, key, doc, etag):
+        if key.startswith(("outcome:", "late:")):
+            if arrives:
+                real(me, key, doc, etag)
+            raise cs.SafetyRefused("safety_unavailable")
+        return real(me, key, doc, etag)
+    monkeypatch.setattr(cs.Store, "_write", write)
+    if arrives:
+        once(world, azure, "a kite")                         # the answer to the write was lost; it is found there word for word
+    else:
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked"
+        assert [d["whole"] for d in rows(world, "decision").values()] == [False]             # a finding would count, a pass does not
+    assert len(azure.asked) == 1
+
+
+def test_an_attempt_that_may_not_be_written_is_not_sent(world, monkeypatch):  # noqa: F811
+    azure, real = Counted(), cs.Store._write
+
+    def write(me, key, doc, etag):
+        if key.startswith("attempt:"):
+            raise cs.SafetyRefused("safety_unavailable")
+        return real(me, key, doc, etag)
+    monkeypatch.setattr(cs.Store, "_write", write)
+    assert refused(lambda: once(world, azure, "a kite", "a boat"))[0] == "content_unchecked" and azure.asked == []
+
+
+def test_a_row_of_another_attempt_proves_nothing(world):  # noqa: F811
+    once(world, Counted(), "a kite")
+    key = next(k for k in world.store.t.rows if k[1].startswith("outcome:"))
+    row = world.store.t.rows[key]
+    world.store.t.rows[key] = {**row, "doc": json.dumps({**json.loads(row["doc"]), "attempt": "0" * 32})}
+    assert refused(lambda: world.store.answer("p", cs.Item("shot", 1, "a kite").marks[0]))[0] == "safety_unavailable"
+
+
+def test_more_words_than_can_be_kept_are_no_answer(world):  # noqa: F811
+    with pytest.raises(cs.NoAnswer):
+        cs._listen(b"voice", "en", 9, lambda *a: "word " * 5000, project="p", store=world.store, conf=world.conf, aside=None)
+    assert [d["why"] for d in rows(world, "outcome").values()] == ["more words than can be kept"]
 
 
 def test_listening_follows_the_same_rule(world):  # noqa: F811
@@ -615,9 +699,12 @@ def test_listening_follows_the_same_rule(world):  # noqa: F811
     def lost(*a):
         asked.append(a)
         raise cs.NoAnswer
-    for n in "abc":
+    start = world.store.clock()
+    world.conf["read"] = start
+    for n, minutes in zip("abcd", (0, 1, 30, 90)):
+        world.store.clock = lambda m=minutes: start + timedelta(minutes=m)
         assert go(n * 64, lost) == cs.UNCHECKED
-    assert len(asked) == 2
+    assert len(asked) == 2                                   # at 0 and at 30 minutes, and never again
     assert cs.look_at("d" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lambda *a: asked.append(a) or "a kite", **clients(world, Azure())) == cs.PASSED
     assert cs.look_at("e" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lost, **clients(world, Azure())) == cs.PASSED      # heard already
     assert len(asked) == 3
@@ -673,3 +760,19 @@ def test_the_one_file_keeps_what_its_parts_passed_with(world):  # noqa: F811
     one, two = (world.store.verdict("p", s * 64)["evidence"] for s in "cd")
     assert (one["copies"], two["copies"]) == (1, 2) and one["sha256"] != two["sha256"]
     assert world.store.copied("p", "e" * 64, ["a" * 64, "f" * 64]) is False and world.store.verdict("p", "e" * 64) is None      # a part without a result
+
+
+def test_a_part_of_a_finished_file_waits_before_its_second_attempt(world):  # noqa: F811
+    start, frames = world.store.clock(), [(n, b"frame%d" % n) for n in range(20)]
+    world.conf["read"] = start
+
+    def go(azure):
+        return cs.look_at("a" * 64, frames, None, 20, None, project="p", store=world.store, client=cs.Client(world.conf, lambda: "t", azure), conf=world.conf, listen=lambda *a: "")
+    away = Counted(*[503] * 99)
+    for minutes in (0, 1, 29):
+        world.store.clock = lambda m=minutes: start + timedelta(minutes=m)
+        assert go(away) == cs.UNCHECKED
+    assert len(away.asked) == 1                              # the same outage costs one attempt of one picture, however often somebody asks
+    world.store.clock = lambda: start + cs.PATIENCE
+    back = Counted()
+    assert go(back) == cs.PASSED and len(back.asked) == 20
