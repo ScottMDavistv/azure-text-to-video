@@ -187,7 +187,7 @@ def _look(version, source, films, outputs, *, root, deadline, inspect, keep, go)
     if want["version"] is not None:
         try:
             made = source(want["version"])
-            kept, said = {f["name"]: f for f in made["receipt"]["files"]}, (made["settings"]["voice"] or {}).get("script")
+            kept, said = {f["name"]: f for f in made["receipt"]["files"]}, (made["settings"].get("voice") or {}).get("script")
         except (fv.VersionRefused, KeyError, TypeError):
             raise fm.MediaRefused("film_changed") from None
     for n, f in enumerate(want["files"]):

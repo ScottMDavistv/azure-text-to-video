@@ -121,6 +121,16 @@ def test_every_language_passes_by_itself_and_a_sound_nobody_can_hear_does_not(on
     assert [(f["field"], f["language"]) for f in wish(st, version=vid(1)).json()["findings"]] == [("sound", "fr")]
 
 
+def test_a_video_with_only_a_logo_is_checked_too(on):
+    st = on
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"])
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
+    assert state(st, version=vid(1)) == "checking" and st.look()["state"] == "ready"
+    assert state(st, version=vid(1)) == "passed" and st.get(f"film-versions/{vid(1)}/file").status_code == 200
+
+
 def test_arabic_that_was_checked_as_text_is_trusted_and_only_then(on, monkeypatch):
     """ADMIN, December 31: the words that are spoken passed three checks, and that is on record before they are spoken."""
     st, listened = on, []
