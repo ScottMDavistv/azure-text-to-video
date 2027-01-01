@@ -48,7 +48,7 @@ def receipt(name, quote_id, d):
 
 def read(name, d):
     if name == "lv-segment-list":
-        _need(set(d) - {"no_files"} == {"project_id", "as_of", "bytes", "videos", "left_out"} and d.get("no_files", True) is True and bool(canonical_uuid(d["project_id"])) and _time(d["as_of"]) and _whole(d["bytes"])
+        _need(set(d) - {"no_files", "ledger_cut"} == {"project_id", "as_of", "bytes", "videos", "left_out"} and d.get("no_files", True) is True and d.get("ledger_cut", True) is True and bool(canonical_uuid(d["project_id"])) and _time(d["as_of"]) and _whole(d["bytes"])
               and type(d["videos"]) is list and len(d["videos"]) <= 500 and _whole(d["left_out"])
               and all(type(v) is dict and set(v) == {"quote_id", "approved_at", "clips", "binned", "bytes", "newest_at"} and bool(canonical_uuid(v["quote_id"])) and _maybe(_time, v["approved_at"])
                       and _maybe(_time, v["newest_at"]) and _whole(v["clips"], 99) and _whole(v["binned"], 99) and _whole(v["bytes"]) for v in d["videos"])

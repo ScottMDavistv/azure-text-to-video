@@ -114,3 +114,17 @@ def test_the_api_answers_a_stranger_as_the_plan_expects(st, monkeypatch):
     assert got["versionsOther"] == "404 versions_off"
     new = hasattr(__import__("film_version_routes"), "film_segments")
     assert got["segments"] == ("404 segments_off" if new else "404 -")
+
+
+def test_whether_an_api_without_the_bin_may_come_back(st):
+    if "film_segments" not in __import__("sys").modules and not (Path(job.__file__).parent / "film_segments.py").exists():
+        pytest.skip("5.4.4 has no bin")
+    import film_segments as seg
+    got, code = ask("bin")
+    assert code == 0 and (got["active"], got["binned"], got["safe"]) == (False, 0, True), got
+    clip = {"blobKey": "k", "blobEtag": "e", "bindId": "b", "sizeBytes": 1, "sha256": "0" * 64}
+    seg.Bin(st.table).put(PROJECT, "o", "00000000-0000-4000-8000-000000000003", 1, clip)
+    got, code = ask("bin")
+    assert code == 0 and (got["active"], got["binned"], got["safe"]) == (True, 1, False)
+    seg.Bin(st.table).back(PROJECT, "o", "00000000-0000-4000-8000-000000000003", 1)
+    assert ask("bin")[0]["safe"] is True

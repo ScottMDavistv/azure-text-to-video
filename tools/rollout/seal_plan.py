@@ -35,10 +35,7 @@ def _need(ok, why):
 
 
 def voice_event(job):
-    """The start rule after the change. The switch of R221 is set one step earlier in the plan; here it is assumed."""
-    job = json.loads(json.dumps(job))
-    env = job["properties"]["template"]["containers"][0].setdefault("env", [])
-    env[:] = [e for e in env if e["name"] != schedule.SWITCH] + [{"name": schedule.SWITCH, "value": "1"}]
+    """The start rule after the change. The switch of R221 must be on in the running program already."""
     change, bad = schedule.plan(job)
     _need(not bad, "the voice job's schedule cannot be changed: " + "; ".join(bad))
     return change["properties"]["configuration"]["eventTriggerConfig"]
@@ -106,6 +103,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         _need(not any(s.get("value") for s in now["properties"]["configuration"].get("secrets") or []), f"the start of {name} shows a secret")
         on = sorted(k for k in plan.get("off_at_start", {}).get(name, []) if k in _env(now))
         _need(not on, f"{name} has settings that must be off at the start: " + ", ".join(on))
+        only = plan.get("only_active", {}).get(name)
+        _need(only is None or now["activeRevisions"] == [only], f"{name} has other active revisions than {only}")
         p["start"] = now
     for s in out:
         _need(installed(s, start), f"{s['id']} is left out, other steps need it, and the start does not show that it is installed")

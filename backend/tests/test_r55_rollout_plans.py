@@ -37,16 +37,20 @@ def values(plan):
             "activeRevisionsMode": "Multiple" if k == "api" else "Single", "ingress": {"traffic": [{"revisionName": p["name"] + "--old", "weight": 100}]}}}}
         doc["name"] = p["name"]
         doc["properties"]["template"]["containers"][0]["image"] = out[p["image_now"].strip("@")]
+        if k == "voice" and '"voice-every-minute"' in text:                          # this plan begins after the switch of R221
+            doc["properties"]["template"]["containers"][0]["env"].append({"name": vs.SWITCH, "value": "1"})
         out["START"][k] = doc
+    if "API_REVISION_IS" in out:
+        out["API_REVISION_IS"] = "ca-textvideo-api-v44-pilot--old"
     return out
 
 
 @pytest.mark.parametrize("path", PLANS, ids=lambda p: p.stem)
 def test_each_plan_can_be_sealed_and_the_engine_accepts_its_form(path, tmp_path):
     plan = json.loads(path.read_text())
-    text = sp.seal(plan, values(plan), root=ROOT / "deploy/r55", job=JOB)
+    text = sp.seal(plan, values(plan), root=ROOT / "deploy/r55")
     assert "@@" not in text and "@file:" not in text and "R55CHECK" in text
-    assert sp.seal(plan, values(plan), root=ROOT / "deploy/r55", job=JOB) == text        # the same words give the same seal
+    assert sp.seal(plan, values(plan), root=ROOT / "deploy/r55") == text        # the same words give the same seal
     if not shutil.which("pwsh"):
         pytest.skip("needs PowerShell 7")
     (tmp_path / "plan.json").write_text(text)
@@ -67,7 +71,7 @@ def test_the_first_part_touches_only_what_the_mp4_needs_and_opens_the_new_way_la
     s = steps("1-mp4")
     assert {x["part"] for x in s.values()} == {"voice", "api", "studio"}
     order = list(s)
-    assert order.index("voice") < order.index("api") < order.index("api-visitors") < order.index("studio") < order.index("voice-switches") < order.index("voice-every-minute") < order.index("api-switches")
+    assert order.index("voice") < order.index("api") < order.index("api-visitors") < order.index("studio") < order.index("voice-switches") < order.index("api-switches") and "voice-every-minute" not in order
     first = [s[k] for k in order[:order.index("voice-switches")]]
     assert all("env" not in x for x in first)                                              # new programs first, every switch off
     for k in ("STUDIO_FILM_ONE_FILE", "STUDIO_SPEECH_HD_MICRO_PER_MILLION", "STUDIO_VOICE_TONES", "STUDIO_FINISHING_PRICES_READ"):
@@ -98,16 +102,16 @@ def test_a_plan_that_is_not_whole_is_not_sealed(change, why):
     v = values(plan)
     change(v)
     with pytest.raises(sp.NotWhole, match=why):
-        sp.seal(plan, v, root=ROOT / "deploy/r55", job=JOB)
+        sp.seal(plan, v, root=ROOT / "deploy/r55")
 
 
 def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path, capsys):
     plan = json.loads(PLANS[0].read_text())
     v = values(plan)
-    got = json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", job=JOB, leave_out=["voice-every-minute"]))
-    assert "voice-every-minute" not in [s["id"] for g in got["stages"] for s in g["steps"]]
+    got = json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", leave_out=["studio-wakes-the-api"]))
+    assert "studio-wakes-the-api" not in [s["id"] for g in got["stages"] for s in g["steps"]]
     with pytest.raises(sp.NotWhole, match="no such step"):
-        sp.seal(plan, v, root=ROOT / "deploy/r55", job=JOB, leave_out=["voice-evry-minute"])
+        sp.seal(plan, v, root=ROOT / "deploy/r55", leave_out=["studio-wakes-the-apy"])
     (tmp_path / "start.json").write_text(json.dumps(v.pop("START")))
     (tmp_path / "v.json").write_text(json.dumps(v))
     args = [str(PLANS[0]), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json")]
@@ -116,8 +120,11 @@ def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path,
 
 
 def test_the_schedule_change_is_the_tools_own_and_a_job_that_is_not_as_expected_is_refused():
-    assert sp.voice_event(JOB)["scale"]["pollingInterval"] == vs.AFTER
+    with pytest.raises(sp.NotWhole, match="one at a time"):
+        sp.voice_event(JOB)                                                              # the program does not hold to one at a time yet
     odd = json.loads(json.dumps(JOB))
+    odd["properties"]["template"]["containers"][0]["env"].append({"name": vs.SWITCH, "value": "1"})
+    assert sp.voice_event(odd)["scale"]["pollingInterval"] == vs.AFTER
     odd["properties"]["configuration"]["eventTriggerConfig"]["scale"]["maxExecutions"] = 2
     with pytest.raises(sp.NotWhole, match="runs at once"):
         sp.voice_event(odd)
@@ -125,7 +132,7 @@ def test_the_schedule_change_is_the_tools_own_and_a_job_that_is_not_as_expected_
 
 # ------------------------------------------------------------------ review V14, numbers 1 and 7
 def sealed(plan, v, **kw):
-    return json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", job=JOB, **kw))
+    return json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", **kw))
 
 
 def put(v, part, **env):
@@ -177,3 +184,19 @@ def test_a_step_that_others_need_is_left_out_only_when_the_start_shows_it():
     v["START"]["voice"]["properties"]["template"]["containers"][0]["image"] = v["VOICE_IS"] = v["VOICE_IMAGE"]
     got = sealed(plan, v, leave_out=["voice"])
     assert got["done_before"] == ["voice"] and got["stages"][0]["steps"][0]["id"] == "api"
+
+
+def test_the_voice_job_looks_every_minute_only_by_a_plan_of_its_own():
+    """Review V12, round 2: five minutes until the watching and the way back are there."""
+    assert [p.stem for p in PLANS if "VOICE_EVENT" in p.read_text()] == ["4-voice-every-minute"] and list(steps("4-voice-every-minute")) == ["voice-every-minute"]
+
+
+def test_the_library_is_switched_on_only_over_an_api_of_5_5_that_is_alone():
+    plan = json.loads((ROOT / "deploy/r55/plans/3-saved-clips.json").read_text())
+    first = plan["stages"][0]["steps"][0]
+    assert first["id"] == "api-library" and first["before"] == ["api-now"] and plan["probes"]["api-now"]["equals"]["segments"] == "404 segments_off"      # 5.4.4 does not know this answer
+    v = values(plan)
+    sealed(plan, v)
+    v["START"]["api"]["activeRevisions"].append("ca-textvideo-api-v44-pilot--older")
+    with pytest.raises(sp.NotWhole, match="other active revisions"):
+        sealed(plan, v)

@@ -99,9 +99,9 @@ async def video_segments(project_id: UUID, quote_id: UUID, request: Request):
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
-def _used(client, quote, position, clip, mark=None):
+def _used(client, quote, position, clip, mark=None, *, asked=False):
     with lv._ledger_tables() as (_, ledger):
-        return seg.uses(ledger, client, quote.project_id, quote.owner_id, quote.quote_id, position, clip, datetime.now(timezone.utc), os.environ, (mark or {}).get("plans"))
+        return seg.uses(ledger, client, quote.project_id, quote.owner_id, quote.quote_id, position, clip, datetime.now(timezone.utc), os.environ, (mark or {}).get("plans"), asked=asked)
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/uses")
@@ -114,7 +114,7 @@ async def segment_uses(project_id: UUID, quote_id: UUID, position: int, request:
         quote = _quote(pid, authorization, qid)
         client, _ = lv._r184_deps()
         clip = _clip(client, quote, position)
-        used_by, needed = _used(client, quote, position, clip, _bin().read(qid, position)[0])
+        used_by, needed = _used(client, quote, position, clip, _bin().read(qid, position)[0], asked=True)
         return {"quote_id": qid, "position": position, "used_by": used_by, "in_use": needed, "confirm": seg.confirmation(clip, used_by)}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
@@ -131,6 +131,7 @@ async def to_bin(project_id: UUID, quote_id: UUID, position: int, request: Reque
         client, _ = lv._r184_deps()
         clip = _clip(client, quote, position)
         looked = _bin().read(qid, position)[:2]                      # first the row, then the question: an approval in between changes the row
+        seg.settle(client, (looked[0] or {}).get("plans"), datetime.now(timezone.utc))
         used_by, needed = _used(client, quote, position, clip, looked[0])
         seg._need(not needed, "segment_in_use")
         seg._need(doc["confirm"] == seg.confirmation(clip, used_by), "confirm_mismatch")

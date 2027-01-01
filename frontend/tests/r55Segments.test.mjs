@@ -10,7 +10,8 @@ const LIST = { project_id: P, as_of: T, bytes: 5e6, left_out: 0, videos: [{ quot
 test('odd answers are never shown as clips', () => {
   assert.equal(s.readSegmentList(LIST, P).videos[0].id, Q)
   assert.deepEqual([s.readSegmentList(LIST, P).noFiles, s.readSegmentList({ ...LIST, no_files: true }, P).noFiles], [false, true])
-  for (const bad of [null, { ...LIST, no_files: 'no' }, { ...LIST, project_id: Q }, { ...LIST, videos: [{ ...LIST.videos[0], clips: -1 }] }, { ...LIST, bytes: '5' }, { ...LIST, left_out: null }]) assert.throws(() => s.readSegmentList(bad, P))
+  assert.deepEqual([s.readSegmentList(LIST, P).ledgerCut, s.readSegmentList({ ...LIST, ledger_cut: true }, P).ledgerCut], [false, true])
+  for (const bad of [null, { ...LIST, no_files: 'no' }, { ...LIST, ledger_cut: false }, { ...LIST, project_id: Q }, { ...LIST, videos: [{ ...LIST.videos[0], clips: -1 }] }, { ...LIST, bytes: '5' }, { ...LIST, left_out: null }]) assert.throws(() => s.readSegmentList(bad, P))
   for (const bad of [{ state: 'x' }, { position: 0 }, { sha256: 'x' }, { state: 'binned', until: T }, { size_bytes: null }, { until: 'soon' }]) assert.throws(() => s.readClip(clip(bad)))
   assert.throws(() => s.readVideoSegments({ quote_id: P, clips: [] }, Q))
   assert.throws(() => s.readUses({ quote_id: Q, position: 1, in_use: false, confirm: SHA, used_by: [] }, Q, 2))

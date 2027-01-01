@@ -188,7 +188,7 @@ function New-Proof([string]$Part, $Run, [string]$Shape, $Report) {
 }
 function Read-Working([string]$Part) { return , @((Read-Runs $Part).PSBase.Values | Where-Object { $Terminal -cnotcontains $_.status } | ForEach-Object { $_.name }) }
 function Wait-Quiet([string]$Part) {
-    $p = $script:S.plan.parts[$Part]; $ends = (Now).AddSeconds((60 + [int]$p.limit_seconds) * $script:S.pace + 1)
+    $p = $script:S.plan.parts[$Part]; $ends = (Now).AddSeconds((60 + [int]$p.limit_seconds) * $script:S.pace + 8)
     while (($w = Read-Working $Part).Count) { if ((Now) -gt $ends) { Stop-Rollout "run $($w[0]) did not end" }; Wait-Step 10 'run' "$($w[0]), before its job is changed" }
 }
 # Old runs of a job are proven ended once. The proof is kept under everything that made it, and is good only while Azure's fresh list
@@ -319,7 +319,7 @@ function Start-Probes([string[]]$Names, $With = $null) {
         $note = Add-Note ([ordered]@{ asked = (Stamp $at); plan = $script:S.planSha; check = $q; part = $d.part; shape = $shape })
         $x = Send-Azure 'post' "$(Get-Path $script:S.plan.parts[$d.part])/start" $body "probe $q"; $run = [string](Get-Field $x 'name')
         if (-not $run) { Stop-Rollout "the check $q was asked for, but Azure gave no name for it. It only reads; the next look finds out what became of it" }
-        Close-Note $note $run; $mine[$q] = @{ run = $run; shape = $shape; at = $at; ends = (Now).AddSeconds([int]$d.seconds * $script:S.pace + 1) }
+        Close-Note $note $run; $mine[$q] = @{ run = $run; shape = $shape; at = $at; ends = (Now).AddSeconds([int]$d.seconds * $script:S.pace + 20) }
     }
     foreach ($q in $Names) {
         $d = $script:S.plan.probes[$q]; $m = $mine[$q]; $run = $m.run
@@ -453,7 +453,7 @@ function Send-Step($step, $p, $want) {
 # Replaced revisions are proven stopped, and once more after the longest request could have ended. Only then may anything that depends on
 # it follow. ``Quiet`` 0: one proof, for a part whose old and new program may work side by side.
 function Confirm-Drained($p, [string[]]$Names, [int]$Quiet) {
-    if (-not $Names.Count) { return }; $ends = (Now).AddSeconds(600 * $script:S.pace + 1)
+    if (-not $Names.Count) { return }; $ends = (Now).AddSeconds(600 * $script:S.pace + 8)
     foreach ($off in $Names) { while ($b = Test-Stopped $p $off) { if ((Now) -gt $ends) { Stop-Rollout "${off}: $b" }; Wait-Step 5 'run' "$off to stop" } }
     if (-not $Quiet) { Say "  stopped: $($Names -join ', ')"; return }
     $ends = (Now).AddSeconds($Quiet * $script:S.pace); while ((Now) -lt $ends) { Wait-Step 10 'run' "the quiet time of $($Names -join ', ')" -LeftSeconds ([int]($ends - (Now)).TotalSeconds) }
@@ -490,7 +490,7 @@ function Invoke-Step($step, $cps) {
         $after = $intent.doc.after; $old = [string]$intent.doc.old; if ($sha -cne $after -and $sha -cne $intent.doc.from) { Stop-Rollout "$part is neither as before nor as after step $($step.id)" }
         Say "  $($step.id): was begun before the stop; looking what became of it"
     }
-    $ends = (Now).AddSeconds(600 * $script:S.pace + 1)
+    $ends = (Now).AddSeconds(600 * $script:S.pace + 8)
     while ($true) {
         $doc = (Read-Parts @($part))[$part]; $state = [string](Get-Field $doc 'properties.provisioningState'); $now = Get-FaceSha $doc
         if ($now -ceq $after -and $state -ceq 'Succeeded' -and (-not $off -or -not (Test-Stopped $p $off))) { break }
@@ -515,7 +515,7 @@ function Invoke-Step($step, $cps) {
 }
 # The new revision itself is healthy, runs exactly the app's own template, and has the share of visitors that it should have.
 function Confirm-Revision($p, $step, $doc) {
-    $want = "$($p.name)--$($step.revision)"; $ends = (Now).AddSeconds(600 * $script:S.pace + 1)
+    $want = "$($p.name)--$($step.revision)"; $ends = (Now).AddSeconds(600 * $script:S.pace + 8)
     while ($true) {
         $r = (Read-Azure ([ordered]@{ "revision $want" = @('containerapp', 'revision', 'show', '-g', $p.group, '-n', $p.name, '--revision', $want, '--subscription', $script:S.plan.subscription) })).PSBase.Values | Select-Object -First 1
         $h = [string](Get-Field $r 'properties.healthState'); $s = [string](Get-Field $r 'properties.runningState')

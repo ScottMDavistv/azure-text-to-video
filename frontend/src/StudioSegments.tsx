@@ -80,5 +80,6 @@ export function StudioSegments({ api, nameOf, saveFile }: {
             </span></td></tr>)}</tbody></table></div>)}
       </li>)}</ul>}
     {!!list?.leftOut && <p role="status">This list is not complete: {list.leftOut === 1 ? '1 older video is' : `${list.leftOut} older videos are`} not shown.</p>}
+    {list?.ledgerCut && <p role="status">Only the newest videos are known here by their approval. Older ones appear if a clip of them is saved, perhaps without the right date.</p>}
   </section>
 }
