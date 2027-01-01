@@ -357,6 +357,8 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         return refused[0], {"refused": refused[1]}
     try:
         claim.writer_claim = take_claim(client, claim.before_writer_call)   # the takeover commit (CAS)
+        if hasattr(source, "run_claim"):             # 5.5 (R211): the keys of this run are written down under its own claim
+            source.run_claim = claim.writer_claim
         if claim.state["epoch"] <= 0 or claim.state["inFlight"]:
             rolled = "first_run" if claim.state["epoch"] <= 0 else "abandoned_publish"
             claim.before_writer_call(inFlight=True)             # if we die here, the next owner rolls again

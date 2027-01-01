@@ -16,11 +16,12 @@ import pytest
 
 import ledger_identity
 from fal_capacity_ledger import ROLE_ADOPT_LONG, ROLE_SETTLE
-from r53_synthetic import OWNER_H, PROJECT
+from r53_synthetic import OWNER_H, PROJECT, VERSIONS_TABLE
 from test_r54_part3 import make, studio  # noqa: F401
 import finishing_job_main as job
 import film_versions as fv
 
+TABLE = VERSIONS_TABLE["STUDIO_VERSIONS_TABLE_ID"]
 CHECKS = Path(os.environ.get("R55_CHECKS") or Path(__file__).resolve().parents[2] / "deploy/r55/checks")
 
 
@@ -46,6 +47,7 @@ def st(studio, monkeypatch):  # noqa: F811
     monkeypatch.setenv("AZURE_CLIENT_ID", "00000000-0000-4000-8000-000000000001")
     monkeypatch.setattr(type(studio.queue), "get_queue_properties", lambda me: SimpleNamespace(approximate_message_count=len(me.rows)), raising=False)
     monkeypatch.setattr("time.sleep", lambda s: None)
+    studio.table.account_name, studio.table.table_name = VERSIONS_TABLE["STUDIO_VERSIONS_TABLE_ACCOUNT"], VERSIONS_TABLE["STUDIO_VERSIONS_TABLE"]
     return studio
 
 
@@ -116,62 +118,142 @@ def test_the_api_answers_a_stranger_as_the_plan_expects(st, monkeypatch):
     assert got["segments"] == ("404 segments_off" if new else "404 -")
 
 
-def test_whether_an_api_without_the_bin_may_come_back(st):
-    """Review V12, round 3, HIGH 4: an empty bin is not enough. The plans that hold clips count too, and the table must be the right one."""
+def reasons(bin_, money, files, table=TABLE):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/rollout"))
+    try:
+        from clips_way_back import reasons as of
+    finally:
+        sys.path.pop(0)
+    return of(table, bin_, money, files)
+
+
+def files_of(st, monkeypatch, *plans):
+    """The same text in the clip job, with that job's own identity: settlement may not read a receipt."""
+    with monkeypatch.context() as m:
+        m.setattr(ledger_identity, "connect", lambda env: st.s.client(ROLE_ADOPT_LONG))
+        got, code = ask("holds", "files", *plans)
+    assert code == 0, got
+    return got
+
+
+def both_stops(st):
+    """As right before a way back: nothing may be approved or sent."""
+    st.s.w.table.rows[next(k for k in st.s.w.table.rows if k[1] == "account")].update(admissionStopped=True, dispatchStopped=True)
+
+
+def test_whether_an_api_without_the_bin_may_come_back(st, monkeypatch):
+    """Review V12, rounds 3 and 4, HIGH 4: an empty bin is not enough. The plans that hold clips count too, and the table must be the approved one."""
     if "film_segments" not in sys.modules and not (Path(job.__file__).parent / "film_segments.py").exists():
         pytest.skip("5.4.4 has no bin")
     import film_segments as seg
-    assert ask("bin")[1] == 1                                                                # a table without this project's own row proves nothing
     store, rows = fv.Store(st.table), seg.Bin(st.table)
     store.stop(PROJECT)
-    got, code = ask("bin")
-    assert code == 0 and (got["active"], got["binned"], got["empty"], got["plans"]) == (False, 0, True, []), got
+    both_stops(st)
+    got, code = ask("bin", TABLE)
+    assert code == 0 and (got["active"], got["binned"], got["empty"], got["plans"], got["table"]) == (False, 0, True, [], TABLE), got
     none = ask("holds", "money")[0]
-    assert none["over"] is True and none["plansSha256"] == got["plansSha256"]
+    assert none["idle"] is True and none["plansSha256"] == got["plansSha256"]
+    assert reasons(got, none, files_of(st, monkeypatch)) == []                                  # empty, settled and the right table: nothing is missing
+    # a table with this project's own row that is not the approved one, a name that is not whole, none at all
+    for wrong in ([TABLE + "Old"], [TABLE.replace("Accounts/synthetic", "Accounts/another")], ["FilmVersions"], [""], []):
+        assert ask("bin", *wrong)[1] == 1
+    assert reasons(got, none, files_of(st, monkeypatch), table=TABLE + "Old") == ["bin: not the approved table"]
+    budget = ("film-versions-v1", "budget:" + PROJECT)
+    kept = st.table.rows.pop(budget)
+    assert ask("bin", TABLE)[1] == 1                                                            # and one without this project's own row
+    st.table.rows[budget] = kept
     quote, plan = "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-00000000000d"
     clip = {"blobKey": "k", "blobEtag": "e", "bindId": "b", "sizeBytes": 1, "sha256": "0" * 64}
     rows.put(PROJECT, "o", quote, 1, clip)
-    got, code = ask("bin")
+    got, code = ask("bin", TABLE)
     assert code == 0 and (got["active"], got["binned"], got["empty"]) == (True, 1, False)
+    assert reasons(got, none, files_of(st, monkeypatch)) == ["bin: a clip is in the bin"]
     rows.back(PROJECT, "o", quote, 1)
     slot = SimpleNamespace(quote_id=quote, position=1, bind_id="b", blob_etag="e", size_bytes=1, sha256="0" * 64)
     rows.reserve(PROJECT, "o", slot, plan, st.s.clock().isoformat())
-    got, code = ask("bin")
+    got, code = ask("bin", TABLE)
     assert code == 0 and got["empty"] is True and got["plans"] == [plan]
     held, code = ask("holds", "money", plan)
-    assert code == 0 and (held["unknown"], held["over"]) == (1, False) and held["plansSha256"] == got["plansSha256"]      # on its way, perhaps: no
-    assert ask("holds", "money")[0]["plansSha256"] != got["plansSha256"]                                       # a shorter list does not fit
+    assert code == 0 and held["unknown"] == [plan] and held["plansSha256"] == got["plansSha256"]
+    assert reasons(got, held, files_of(st, monkeypatch, plan)) == ["money: a plan could still be approved"]                 # on its way, perhaps: no
+    assert reasons(got, none, files_of(st, monkeypatch)) == ["the three checks were not asked about the same plans", "money: not every plan is in exactly one list"]      # a shorter list does not fit
     from fal_capacity_ledger import ROLE_API
     from ledger_studio import close_if_never_approved
     assert close_if_never_approved(st.s.client(ROLE_API), plan) is True
     held, code = ask("holds", "money", plan)
-    assert code == 0 and (held["closed"], held["over"]) == (1, True)
+    assert code == 0 and held["closed"] == [plan] and reasons(got, held, files_of(st, monkeypatch, plan)) == []
     del st.table.rows[(seg.PARTITION, seg.LIBRARY)]
-    assert ask("bin")[1] == 1                                                                # marks without the lasting row
+    assert ask("bin", TABLE)[1] == 1                                                            # marks without the lasting row
 
 
-def test_a_plan_at_work_or_a_wrong_list_is_no_way_back(st, monkeypatch):
-    """The first film's own plan: approved and at work, and one that is finished."""
+def test_cancelled_work_that_is_not_settled_is_no_way_back(st, monkeypatch):
+    """Review V12a, HIGH 4: a plan that is cancelled after its approval may still have paid shots and held money."""
     if not (Path(job.__file__).parent / "film_segments.py").exists():
         pytest.skip("5.4.4 has no bin")
+    from fal_capacity_ledger import ROLE_API
     fv.Store(st.table).stop(PROJECT)
-    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
     q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
     assert st.s.build(q, st.s.preview(q).json()).status_code == 200
-    got, code = ask("holds", "money", q["quote_id"])
-    assert code == 0 and (got["open"], got["over"]) == (1, False)
-    got, code = ask("holds", "money", st.quote_id)
-    assert code == 0 and (got["complete"], got["over"]) == (1, True)
-    with monkeypatch.context() as m:
-        m.setattr(ledger_identity, "connect", lambda env: st.s.client(ROLE_ADOPT_LONG))               # the clip job's own identity
-        files, code = ask("holds", "files", q["quote_id"], st.quote_id)
-        assert code == 0 and files["joined"] == 1 and files["plansSha256"] == ask("holds", "files", st.quote_id, q["quote_id"])[0]["plansSha256"]
-        assert ask("holds", "money", st.quote_id, "00000000-0000-4000-8000-00000000000d")[0]["over"] is False
+    plan, bin_ = q["quote_id"], lambda *p: {"check": "bin", "pass": True, "table": TABLE, "binned": 0, "empty": True, "plans": sorted(p), "plansSha256": ask("holds", "money", *p)[0]["plansSha256"]}
+    got, code = ask("holds", "money", plan)
+    assert code == 0 and got["open"] == [plan] and got["idle"] is False
+    assert reasons(bin_(plan), got, files_of(st, monkeypatch, plan)) == ["money: a plan is at work", "money: the ledger is not stopped and settled"]
+    from ledger_studio import cancel
+    cancel(st.s.client(ROLE_API), plan)
+    both_stops(st)
+    got, code = ask("holds", "money", plan)
+    account = next(r for k, r in st.s.w.table.rows.items() if k[1] == "account")
+    assert code == 0 and got["closed"] == [plan] and account["exposureNano"] != "0"             # closed for new shots, and its money is still held
+    assert got["idle"] is False and reasons(bin_(plan), got, files_of(st, monkeypatch, plan)) == ["money: the ledger is not stopped and settled"]
+    settled = {"exposureNano": "0", "lvFence": ""}
+    kept = {k: account.get(k) for k in settled}
+    account.update(settled)
+    assert ask("holds", "money", plan)[0]["idle"] is True
+    for change in (kept, {"admissionStopped": False}, {"dispatchStopped": False}, {"unmatchedNano": "5"}):      # each alone is a no
+        was = {k: account.get(k) for k in change}
+        account.update(change)
+        assert ask("holds", "money", plan)[0]["idle"] is False, change
+        account.update(was)
+
+
+def test_the_finished_plans_are_compared_by_name_and_not_by_number(st, monkeypatch):
+    if not (Path(job.__file__).parent / "film_segments.py").exists():
+        pytest.skip("5.4.4 has no bin")
+    both_stops(st)
+    money, files = ask("holds", "money", st.quote_id)[0], files_of(st, monkeypatch, st.quote_id)
+    assert money["complete"] == [st.quote_id] == files["receipts"]
+    bin_ = {"check": "bin", "pass": True, "table": TABLE, "binned": 0, "empty": True, "plans": [st.quote_id], "plansSha256": money["plansSha256"]}
+    assert reasons(bin_, money, files) == []
+    # as many receipts as finished plans, but another plan's: the two counts would agree
+    import hashlib
+    a, b = st.quote_id, "00000000-0000-4000-8000-00000000000d"
+    both = {"plans": sorted([a, b]), "plansSha256": hashlib.sha256("\n".join(sorted([a, b])).encode()).hexdigest()}
+    bin2, m2, f2 = {**bin_, **both}, {**money, "closed": [b], "plansSha256": both["plansSha256"]}, {**files, "receipts": [b], "plansSha256": both["plansSha256"]}
+    assert len(m2["complete"]) == len(f2["receipts"]) and reasons(bin2, m2, f2) == ["files: the finished plans are not exactly those with a receipt"]
+    assert reasons(bin2, m2, {**f2, "receipts": [a]}) == []
+    for wrong in ({**m2, "closed": []}, {**m2, "closed": [a, b]}, {**m2, "pass": False}, {**m2, "what": "files"}, {**m2, "complete": 1}, None):
+        assert reasons(bin2, wrong, {**f2, "receipts": [a]})
     assert ask("holds", "files", st.quote_id)[1] == 1                                          # settlement may not read a receipt: no answer, never a zero
     assert ask("holds", "both", st.quote_id)[1] == 1
     for wrong in (["x"], [st.quote_id, st.quote_id], [st.quote_id.upper() + "A"]):
         got, code = ask("holds", "money", *wrong)
-        assert code == 1 and "over" not in got
+        assert code == 1 and "idle" not in got
+
+
+def test_the_comparison_as_a_program(tmp_path):
+    import subprocess
+    tool = Path(__file__).resolve().parents[2] / "tools/rollout/clips_way_back.py"
+    empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    lines = {"bin": {"check": "bin", "pass": True, "table": TABLE, "binned": 0, "empty": True, "plans": [], "plansSha256": empty},
+             "money": {"check": "holds", "what": "money", "pass": True, "closed": [], "complete": [], "open": [], "unknown": [], "idle": True, "plansSha256": empty},
+             "files": {"check": "holds", "what": "files", "pass": True, "receipts": [], "plansSha256": empty}}
+    for k, v in lines.items():
+        (tmp_path / k).write_text(json.dumps(v))
+    run = lambda *a: subprocess.run([sys.executable, str(tool), *a], capture_output=True, text=True)      # noqa: E731
+    paths = [str(tmp_path / k) for k in ("bin", "money", "files")]
+    good = run(TABLE, *paths)
+    assert good.returncode == 0 and json.loads(good.stdout) == {"proven": True, "missing": []}
+    assert run(TABLE + "Old", *paths).returncode == 1 and run(TABLE, *paths[:2], str(tmp_path / "none")).returncode == 1 and run(TABLE).returncode == 2
 
 
 def test_the_content_checks_settings_are_tried_with_one_harmless_sentence(st, monkeypatch):

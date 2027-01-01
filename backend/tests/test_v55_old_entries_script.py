@@ -242,7 +242,7 @@ class Shell:
     def apply(self, st, step, plan=None, back=False):
         if plan is None:
             code, same, said = self.dry(st, step, *(["-Undo", "-Receipt", self.file(step, "receipt")[1]] if back else []))
-            assert code == 0 and same["writes"] == [] and "nothing was changed" in said, said
+            assert code == 0 and same["writes"] == [] and "nothing was changed" in flat(said), said
             plan = self.file(step, "undo-plan" if back else "plan")
         return self(st, step, *(["-Undo"] if back else []), "-Apply", *GO, *plan)
 
@@ -302,7 +302,7 @@ def test_the_three_steps_in_order_and_each_way_back(run):
     assert gone["asked"].count(["job-r184-lane-long", "used", "render"]) == 4 and len(gone["asked"]) == 4 * 5 + 1
     assert code == 0 and sorted(gone["deleted"]) == sorted(OLD) and all(f"{VID}/secrets/{n}" in gone["arm"] for n in NOW), said
     code, same, said = run.dry({**st, "older_on": True}, "delete")
-    assert code != 0 and "older version that is still on" in said
+    assert code != 0 and "older version that is still on" in flat(said)
     run.dry(st, "delete")
     done = json.loads(Path(run.file("delete", "receipt")[1]).read_text())
     assert all(t["recoverableUntil"] and len(t["versions"]) == 2 for t in done["todo"]) and set(done["before"]) == {"rights", "off"}
@@ -317,11 +317,11 @@ def test_everything_is_looked_at_again_before_each_change_and_at_the_end(run, ot
     assert code == 0, said
     assert run(state(), "rights")[0] == 0
     code, st, said = run.apply({**state(), "other": other}, "rights", run.file("rights", "plan"))
-    assert code != 0 and len(st["writes"]) == writes and word in said, said
+    assert code != 0 and len(st["writes"]) == writes and word in flat(said), said
     receipt = run.file("rights", "receipt")[1]
     assert json.loads(Path(receipt).read_text())["result"] == "NOT COMPLETE"
     code, _, said = run.dry(st | {"other": None}, "off", "-RightsReceipt", receipt)
-    assert code != 0 and "does not count" in said
+    assert code != 0 and "does not count" in flat(said)
 
 
 @pytest.mark.parametrize("over, n, writes", [
@@ -339,7 +339,7 @@ def test_the_ledger_itself_is_asked_before_each_change_and_at_the_end(run, over,
 def test_deleting_needs_work_done_after_the_switching_off_and_a_real_way_back(run):
     st = run.after("off")
     code, same, said = run.dry({**st, "open": True}, "delete")
-    assert code != 0 and "less than a full day" in said                            # the receipt is of today, whatever Azure's date says
+    assert code != 0 and "less than a full day" in flat(said)                            # the receipt is of today, whatever Azure's date says
     st = run.day_later(st)
     assert run.dry(st, "delete")[0] == 0
     plan = run.file("delete", "plan")
@@ -348,9 +348,9 @@ def test_deleting_needs_work_done_after_the_switching_off_and_a_real_way_back(ru
         bad = copy.deepcopy(st)
         bad["ledger"]["used"]["billing" if who == "requests" else who][who].update(over)
         code, same, said = run.apply(bad, "delete", plan)
-        assert code != 0 and same["writes"] == [] and f"{who} key" in said and word in said, (job, said)
+        assert code != 0 and same["writes"] == [] and f"{who} key" in flat(said) and word in flat(said), (job, said)
     code, gone, said = run.apply({**st, "kept": 0}, "delete")
-    assert code != 0 and len(gone["writes"]) == 1 and "does not match" in said     # deleted without a way back: stop at the first
+    assert code != 0 and len(gone["writes"]) == 1 and "does not match" in flat(said)     # deleted without a way back: stop at the first
     code, gone, said = run.apply({**st, "lose": 2}, "delete")
     assert code != 0 and len(gone["writes"]) == 2
 
@@ -362,7 +362,7 @@ def test_a_plan_back_is_made_from_todays_facts(run):
     changed = copy.deepcopy(st)
     _reader(changed, scope=f"{VID}/secrets/fal-render", id="/again", principalId=WHO["id-v501-prod-render"])
     code, same, said = run.dry(changed, "rights", "-Undo", "-Receipt", run.file("rights", "receipt")[1])
-    assert code != 0 and "has a reader again" in said
+    assert code != 0 and "has a reader again" in flat(said)
 
 
 def _job(st, name):
@@ -445,7 +445,7 @@ def test_any_other_fact_than_the_known_ones_stops_before_a_change(run, break_it,
     plan = run.file("rights", "plan")
     break_it(st)
     code, same, said = run(st, "rights")
-    assert code != 0 and same["writes"] == [] and word in said, said
+    assert code != 0 and same["writes"] == [] and word in flat(said), said
     code, same, _ = run.apply(st, "rights", plan)
     assert code != 0 and same["writes"] == []
 
@@ -456,7 +456,7 @@ def test_a_small_difference_from_the_reviewed_plan_stops_it(run):
     plan = run.file("rights", "plan")
     secret(st, "team-fal-billing-read")["properties"]["secretUriWithVersion"] = "https://x/" + "b" * 32
     code, same, said = run.apply(st, "rights", plan)
-    assert code != 0 and same["writes"] == [] and "from the reviewed plan" in said
+    assert code != 0 and same["writes"] == [] and "from the reviewed plan" in flat(said)
 
 
 @pytest.mark.parametrize("lose", [1, 3])
@@ -472,7 +472,7 @@ def test_a_lost_answer_stops_with_a_receipt_that_says_so_and_nothing_is_repeated
 
 def test_a_change_that_azure_did_not_make_is_never_called_done(run):
     code, st, said = run.apply({**state(), "ignore": True}, "rights")
-    assert code != 0 and len(st["writes"]) == 1 and "does not match" in said
+    assert code != 0 and len(st["writes"]) == 1 and "does not match" in flat(said)
 
 
 def test_only_an_approved_file_and_the_ledgers_word_start_a_change(run):
@@ -507,7 +507,7 @@ def test_a_person_who_can_read_counts_only_when_admin_names_exactly_him(run):
     _reader(st, scope=VID, principalType="User", principalId=PERSON, roleDefinitionId="/x/ours")
     assert run(st, "rights")[0] != 0 and run(st, "rights", "-PersonMayRead", "00000000-0000-4000-8000-0000000000e2")[0] != 0
     code, _, said = run(st, "rights", "-PersonMayRead", PERSON)
-    assert code == 0 and "PERSON who can read values, named by ADMIN: " + PERSON in said, said
+    assert code == 0 and "PERSON who can read values, named by ADMIN: " + PERSON in flat(said), said
     code, done, said = run.apply(st, "rights", run.file("rights", "plan"))
     assert code == 0 and json.loads(Path(run.file("rights", "receipt")[1]).read_text())["persons"] == [PERSON], said
 
@@ -566,7 +566,7 @@ def test_a_run_of_an_old_job_or_a_changed_role_stops_the_next_change(run):
         st = state()
         change(st)
         code, same, said = run.apply(st, "rights", run.file("rights", "plan"))
-        assert code != 0 and same["writes"] == [] and "from the reviewed plan" in said
+        assert code != 0 and same["writes"] == [] and "from the reviewed plan" in flat(said)
 
 
 def flat(said):
@@ -606,7 +606,7 @@ def test_every_version_comes_back_or_the_way_back_is_not_called_good(run):
     code, gone, said = run.apply(st, "delete")
     assert code == 0, said
     code, back, said = run.apply({**gone, "older_on": True}, "delete", back=True)
-    assert code != 0 and len(back["writes"]) == 1 and "does not match" in said
+    assert code != 0 and len(back["writes"]) == 1 and "does not match" in flat(said)
 
 
 def test_the_script_names_exactly_this_check():

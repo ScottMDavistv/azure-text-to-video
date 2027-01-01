@@ -55,7 +55,6 @@ def lib(studio, monkeypatch):  # noqa: F811
     st = studio
     st.films = films(st.s, monkeypatch)
     monkeypatch.setenv(seg.SETTING, "1")
-    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
     installed(st.table)
     import film_segment_routes as fsr
     monkeypatch.setattr(fsr, "datetime", st.s.time)
@@ -323,7 +322,6 @@ def test_a_lost_setting_overlooks_no_mark(lib, monkeypatch, state, setting):
     assert binned(st).status_code == 200
     at = (seg.PARTITION, seg.Bin.key(st.quote_id, 1))
     st.table.rows[at] = {**st.table.rows[at], "doc": json.dumps({**json.loads(st.table.rows[at]["doc"]), "state": state})}
-    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
     monkeypatch.delenv(seg.SETTING) if setting is None else monkeypatch.setenv(seg.SETTING, setting)
     assert code(get(st)) == (404, "segments_off")
     assert code(st.s.redo(st.quote_id, {2: "synthetic again"})) == (422, "redo_base_unavailable")                      # no new plan
@@ -332,7 +330,6 @@ def test_a_lost_setting_overlooks_no_mark(lib, monkeypatch, state, setting):
 
 def test_off_and_never_used_two_rows_are_asked_for_and_none_is_written(lib, monkeypatch):
     st = lib
-    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
     monkeypatch.delenv(seg.SETTING)
     asked, real = [], type(st.table).get_entity
 
@@ -349,7 +346,6 @@ def test_when_nobody_knows_whether_marks_count_there_is_no_new_plan(lib, monkeyp
     st = lib
     q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
     hold = st.s.preview(q).json()
-    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
     monkeypatch.delenv(seg.SETTING)
 
     def down(self):
@@ -520,7 +516,7 @@ class Says:
 @pytest.mark.parametrize("answer", ["TableNotFound", "AccountNotFound", "", None])
 def test_only_the_tables_own_word_for_a_missing_row_says_that_there_is_none(lib, answer, setting):
     """Review V12, round 3, HIGH 4: a missing table answers 404 as well."""
-    env = {"STUDIO_VERSIONS_TABLE": "synthetic", **({seg.SETTING: setting} if setting else {})}
+    env = {**syn.VERSIONS_TABLE, **({seg.SETTING: setting} if setting else {})}
     table = Says(lib.table, answer)
     with pytest.raises(seg.SegmentUncertain):
         seg.marks_count(env, lambda: table, PROJECT)
@@ -532,14 +528,14 @@ def test_azures_own_answers_are_told_apart(lib):
     from azure.data.tables import TableErrorCode
     for word, known in ((TableErrorCode.RESOURCE_NOT_FOUND, True), (TableErrorCode.ENTITY_NOT_FOUND, True), (TableErrorCode.TABLE_NOT_FOUND, False)):
         assert seg.no_such_row(type("E", (), {"error_code": word})()) is known
-    env = {"STUDIO_VERSIONS_TABLE": "synthetic"}
+    env = syn.VERSIONS_TABLE
     for word in ("ResourceNotFound", "EntityNotFound"):
         assert seg.marks_count(env, lambda: Says(lib.table, word), PROJECT) is False
 
 
 @pytest.mark.parametrize("setting", ["1", "closed", None])
 def test_an_empty_or_another_table_is_no_proof_and_gets_no_mark(lib, setting):
-    env = {"STUDIO_VERSIONS_TABLE": "another", **({seg.SETTING: setting} if setting else {})}
+    env = {**syn.VERSIONS_TABLE, **({seg.SETTING: setting} if setting else {})}
     empty = type(lib.table)()
     for table, project in ((empty, PROJECT), (lib.table, "00000000-0000-4000-8000-0000000000ff")):
         with pytest.raises(seg.SegmentUncertain):
@@ -547,3 +543,31 @@ def test_an_empty_or_another_table_is_no_proof_and_gets_no_mark(lib, setting):
     with pytest.raises(seg.SegmentUncertain):
         seg.Bin(empty).activate(PROJECT, "o")
     assert not empty.rows
+
+
+@pytest.mark.parametrize("setting", ["1", "closed", None])
+@pytest.mark.parametrize("change", [{"STUDIO_VERSIONS_TABLE": "FilmVersionsOld"}, {"STUDIO_VERSIONS_TABLE_ACCOUNT": "another"}, {"STUDIO_VERSIONS_TABLE_ID": None}, {"STUDIO_VERSIONS_TABLE_ID": ""},
+                                    {"STUDIO_VERSIONS_TABLE_ID": "FilmVersions"}, {"STUDIO_VERSIONS_TABLE_ID": syn.VERSIONS_TABLE["STUDIO_VERSIONS_TABLE_ID"] + "Old"},
+                                    {"STUDIO_VERSIONS_TABLE": None}, {"STUDIO_VERSIONS_TABLE_ACCOUNT": None}])
+def test_a_table_with_the_projects_rows_that_is_not_the_approved_one_proves_nothing(lib, monkeypatch, change, setting):
+    """Review V12a, HIGH 4. The table has this project's budget row, and the library's own row is not in it. That is exactly how a copy
+    or an older table looks. It may allow no new use of a saved clip, take no mark, and say nothing about one."""
+    st = lib
+    assert ("film-versions-v1", "budget:" + PROJECT) in st.table.rows and (seg.PARTITION, seg.LIBRARY) not in st.table.rows
+    q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
+    hold, posts = st.s.preview(q).json(), st.s.fal.posts
+    for k, v in {seg.SETTING: setting, **change}.items():
+        monkeypatch.delenv(k, raising=False) if v is None else monkeypatch.setenv(k, v)
+    with pytest.raises(seg.SegmentUncertain):
+        seg.marks_count(os.environ, lambda: pytest.fail("a wrong table is not even asked"), PROJECT)
+    assert st.s.redo(st.quote_id, {2: "synthetic again"}).status_code == 503                 # no new plan with a saved clip
+    assert st.s.build(q, hold).status_code == 503 and st.s.fal.posts == posts               # and no approval of an old one
+    assert not [k for k in st.table.rows if k[0] == seg.PARTITION]
+
+
+def test_the_page_of_the_library_works_with_the_approved_table_only(studio, monkeypatch):  # noqa: F811
+    import film_segment_routes as fsr
+    fsr._bin()
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "FilmVersionsOld")
+    with pytest.raises(seg.SegmentUncertain):
+        fsr._bin()

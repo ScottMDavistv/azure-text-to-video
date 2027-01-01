@@ -3,7 +3,7 @@
 STUDIO_SEGMENT_LIBRARY: "1" is on. Anything else, also missing, is off: no page and no change. Whether marks of the bin count does not
 hang on this setting. The first mark ever writes one lasting row, ``library``, and every plan that wants a saved clip reads that row
 first (review V12). So a setting that is lost, or an API of 5.5 that never had it, cannot overlook a mark. While the row was never
-written, that read and one more, which proves that it was the right table, are all that differs from 5.4.4. A program of 5.4.4 does not know the row: it must be proven stopped before
+written, that read and one more are all that differs from 5.4.4. Both count only in the exact table that the install approved (``right_table``). A program of 5.4.4 does not know the row: it must be proven stopped before
 the library is switched on, and must not come back while a clip is in the bin (``deploy/r55/README.md``).
 
 A clip is one shot as Fal made it, saved by the joining job at the one path and under the one ETag that the ledger's receipt
@@ -40,7 +40,7 @@ from hashlib import sha256
 
 from ledger_client import COMMITTED, REFUSED
 
-SETTING, FAL_DAYS = "STUDIO_SEGMENT_LIBRARY", "STUDIO_FAL_EXPIRY_DAYS"
+SETTING, FAL_DAYS, TABLE_ID = "STUDIO_SEGMENT_LIBRARY", "STUDIO_FAL_EXPIRY_DAYS", "STUDIO_VERSIONS_TABLE_ID"
 PARTITION = "film-segments-v1"
 USED, BINNED, BACK, DELETING, DELETED = "used", "binned", "back", "deleting", "deleted"
 OUT = frozenset({BINNED, DELETING, DELETED})       # not to be used for anything new
@@ -70,13 +70,25 @@ def on(env):
     return env.get(SETTING) == "1"
 
 
+_TABLE = re.compile(r"/subscriptions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.Storage/storageAccounts/"
+                    r"(?P<account>[a-z0-9]{3,24})/tableServices/default/tables/(?P<table>[A-Za-z][A-Za-z0-9]{2,62})")
+
+
+def right_table(env):
+    """The table that this program opens (``film_versions.open_table``) is exactly the one that the install approved: ``TABLE_ID`` is its
+    whole Azure name, from the sealed plan. A table with the project's rows may still be a copy or an old one (review V12a). Without
+    that name, or with another one: nobody knows, which is never "no clip was ever in the bin"."""
+    named = _TABLE.fullmatch(env.get(TABLE_ID, ""))
+    if named is None or (named["account"], named["table"]) != (env.get("STUDIO_VERSIONS_TABLE_ACCOUNT"), env.get("STUDIO_VERSIONS_TABLE")):
+        raise SegmentUncertain("segments_unavailable")
+
+
 def marks_count(env, table, project):
     """Was a clip ever put into the bin here? The lasting row says so, whatever this program's setting is. Asked for every plan that
-    wants a saved clip. ``table``: a function. SegmentUncertain: nobody knows. "Never" needs the answer of the right table: its setting
-    is there, and the table holds this project's own budget row of the voice services. Every install writes that row, because it begins
-    with their Stop. An empty or another table does not have it, and is no proof."""
-    if not env.get("STUDIO_VERSIONS_TABLE"):
-        raise SegmentUncertain("segments_unavailable")
+    wants a saved clip. ``table``: a function. SegmentUncertain: nobody knows. Any answer, yes or no, needs the approved table
+    (``right_table``). "Never" also needs this project's own budget row of the voice services in it. Every install writes that row,
+    because it begins with their Stop."""
+    right_table(env)
     rows = Bin(table())
     if rows.active():
         return True

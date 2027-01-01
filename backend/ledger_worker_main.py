@@ -58,6 +58,9 @@ RELEASE_TRIES = 4
 RELEASE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 
 
+WORK_THREAD = "ledger-preflight"          # fal_key_jobs looks for it: while one is alive, a key may still be in use
+
+
 class PreflightTimeout(Exception):
     pass
 
@@ -74,7 +77,7 @@ def _bounded(fn, seconds, cap=PREFLIGHT_MAX_SECONDS):
             box["value"] = fn()
         except BaseException as exc:          # noqa: BLE001 - handed to the caller
             box["error"] = exc
-    t = threading.Thread(target=run, daemon=True, name="ledger-preflight")
+    t = threading.Thread(target=run, daemon=True, name=WORK_THREAD)
     t.start()
     t.join(seconds if cap is None else min(seconds, cap))
     if t.is_alive():
