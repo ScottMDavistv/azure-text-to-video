@@ -1000,6 +1000,9 @@ async def _r184_approve(project_id, quote_id, request):
         set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
         import reference_images
+        import film_segments
+        import film_version_routes
+        film_segments.reserve(os.environ, lambda: film_version_routes._versions_table(), quote)      # 5.5 (R220): from here on the bin cannot take a clip of this plan
         pictures = any(s.references for s in quote.shots)
         try:
             with (_saved_videos() if quote.film is not None else nullcontext() as container,
