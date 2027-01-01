@@ -10,6 +10,8 @@ What it may do is fixed in three places that do not depend on each other:
     POST /v1/open   {permit}                 -> {key}      a public key made for this permit, in memory only
     POST /v1/save   {permit, packet}         -> {state}    saved | refused | unclear
     POST /v1/tidy   {}                       -> {off}      switches off what the ledger names; safe at any time
+    GET  /v1/who                             -> {may}      for the rollout's check: what this caller may ask for. It asks neither
+                                                           the ledger nor the vault, so it can change nothing
     GET  /healthz
 
 Two things let a caller in, and both are needed: its own managed identity, checked here for every address (fal_key_callers),
@@ -246,6 +248,11 @@ def make_server(service, callers, address=("127.0.0.1", 8080)):
             self._reply(code, {"code": "invalid_request"})
 
         def do_GET(self):
+            if self.path == "/v1/who":
+                try:
+                    return self._reply(200, {"may": callers.check(self.path, self.headers.get_all("Authorization") or [])})
+                except NotACaller:
+                    return self._reply(403, {"code": "forbidden"})
             self._reply(*((200, {"ok": True}) if self.path == "/healthz" else (404, {"code": "not_found"})))
 
         def do_POST(self):
