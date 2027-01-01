@@ -61,6 +61,7 @@ LANE_LEASE = timedelta(minutes=10)
 # owner confirmation was refused as stale for that reason). 10 minutes from iat = about 5 minutes from issue.
 # Replay stays impossible: every owner token is single use (uti) and bound to its confirmation hash.
 OWNER_TOKEN_MAX_AGE = timedelta(minutes=10)
+COMMIT_CLOCK_SKEW = timedelta(seconds=5)         # 5.5 (R248): how far the storage's clock may be behind the writer's
 FUTURE_SKEW = timedelta(seconds=60)
 QUIET_WINDOW = timedelta(minutes=60)
 QUIET_READ_GAP = timedelta(minutes=5)
@@ -1600,14 +1601,14 @@ class Ledger:
                 raise LedgerRefused("price_unavailable")
             # The margin makes a late write rare; this row makes it harmless. It is written in the same transaction and never
             # again, so the storage's own time of it is when the approval really happened (``_committed_in_time``).
-            ops.append(self._new("basis:" + approval_id, validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends),
+            ops.append(self._new("basis:" + approval_id, decidedAt=_iso(now), validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends),
                                  selection=json.dumps({shape: [pick["card"]["digest"], str(pick["bound"])] for shape, pick in picks.items()}, sort_keys=True)))
         self._finish(acct, ops, **changes)
         return result                                    # R249: the writer service logs the one event of an approval
 
     def _committed_in_time(self, item):
         """R248: whether the approval of this shot was durably written while its price, card and quote were still valid, by the
-        storage's own clock, and for exactly this shot's card and maximum. A late approval is never sent: its hold stays, as for
+        storage's own clock (not before the writer decided it, and before the first moment at which one of them ended), and for exactly this shot's card and maximum. A late approval is never sent: its hold stays, as for
         any open plan, until ADMIN stops it or its cutoff ends it. Whatever is missing or malformed counts as late, and the log
         says which of the two it was."""
         if not item.get("priceCard"):
@@ -1617,9 +1618,10 @@ class Ledger:
         try:
             if isinstance(at, datetime) and at.tzinfo is not None and at.utcoffset() is not None \
                     and json.loads(row["selection"]).get(item["shape"]) == [item["priceCard"], item["maxChargeNano"]]:
-                if at <= _utc(row["validUntil"]):
+                if _utc(row["decidedAt"]) - COMMIT_CLOCK_SKEW <= at < _utc(row["validUntil"]):
                     return True
-                why = "approval_stored_late"
+                if at >= _utc(row["validUntil"]):
+                    why = "approval_stored_late"             # a time from before the decision is not the time of this approval: unknown
         except (ValueError, TypeError, KeyError, AttributeError):
             pass
         _diag("writer_command", command="approve", stage="commit_time", outcome="held", reason=why, approval_id=item["approval"])
