@@ -831,7 +831,12 @@ def _safe_quote(project_id, quote):
                 if sha256(data).hexdigest() != r.image:                 # the stored picture is named by its own bytes
                     raise cs.SafetyRefused("safety_unavailable")
                 return data
-            return cs.quote_items(quote, picture)
+            def shrink(data):
+                try:
+                    return reference_images.smaller(data)
+                except reference_images.ReferenceRefused:
+                    raise cs.SafetyRefused("safety_unavailable") from None
+            return cs.quote_items(quote, picture, shrink)
     safe(project_id, items)
 
 

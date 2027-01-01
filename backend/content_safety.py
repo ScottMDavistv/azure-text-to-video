@@ -140,16 +140,19 @@ class Client:
 
 # ------------------------------------------------------------------------------- one thing to check
 class Item:
-    """``field``: a fixed word for where it stands; ``number``: the shot or line, or None. ``data``: a text or a picture's bytes."""
+    """``field``: a fixed word for where it stands; ``number``: the shot or line, or None. ``data``: a text or a picture's bytes.
+    ``shrink``: gives a smaller copy of a picture that is too large for Azure. The decision always belongs to the original bytes."""
 
-    def __init__(self, field, number, data, language=None):
+    def __init__(self, field, number, data, language=None, shrink=None):
         self.field, self.number, self.data, self.language = field, number, data, language
         self.kind = "text" if type(data) is str else "image"
-        if self.kind == "image" and not (type(data) is bytes and 0 < len(data) <= MAX_IMAGE):
-            # Azure takes no larger one, and nothing here opens or shrinks a picture: no new use of Pillow
+        sent = data
+        if self.kind == "image" and shrink is not None and type(data) is bytes and len(data) > MAX_IMAGE:
+            sent = shrink(data)
+        if self.kind == "image" and not (type(sent) is bytes and 0 < len(sent) <= MAX_IMAGE):       # nothing in this file opens a picture
             raise SafetyRefused("picture_too_large_to_check", [{"field": field, "number": number, "language": language, "category": None, "level": None}])
         self.sha = sha256(data.encode() if self.kind == "text" else data).hexdigest()
-        self.parts = pieces(data) if self.kind == "text" else [data]
+        self.parts = pieces(data) if self.kind == "text" else [sent]
 
     def cost(self, conf):
         return -(-len(self.parts) * conf[self.kind] // 1000)
@@ -410,7 +413,7 @@ def check(items, *, project, store, client, conf, ask=True, passed=()):
 
 
 # ------------------------------------------------------------------------------- what is checked before paid work
-def quote_items(quote, picture):
+def quote_items(quote, picture, shrink=None):
     """Everything of a video plan that goes to Fal: the shared look, every new prompt, both together as the model reads
     them, and every picture's exact bytes. ``picture(reference)`` gives those bytes."""
     brief, out = (quote.shared_brief or "").strip(), []
@@ -422,7 +425,7 @@ def quote_items(quote, picture):
         out.append(Item("shot", place, prompt))
         if brief:
             out.append(Item("shot", place, brief + "\n" + prompt))
-        out.extend(Item("picture", place, picture(r)) for r in shot.references or ())
+        out.extend(Item("picture", place, picture(r), shrink=shrink) for r in shot.references or ())
     return out
 
 

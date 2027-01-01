@@ -143,6 +143,23 @@ def test_long_texts_are_read_whole_and_nothing_hides_on_an_edge():
             cs.pieces(bad)
 
 
+def test_a_large_picture_is_sent_smaller_but_decided_by_its_own_bytes():
+    import os
+
+    from PIL import Image
+
+    import reference_images as ri
+    out = io.BytesIO()
+    Image.frombytes("RGB", (2048, 2048), os.urandom(2048 * 2048 * 3)).save(out, "JPEG", quality=95, subsampling=0)      # the worst there is: pure noise
+    big = out.getvalue()
+    item = cs.Item("picture", 1, big, shrink=ri.smaller)
+    assert len(big) > cs.MAX_IMAGE >= len(item.parts[0]) and item.data == big and item.sha == cs.sha256(big).hexdigest()
+    with Image.open(io.BytesIO(item.parts[0])) as im:
+        assert im.size == (1280, 1280) and im.format == "JPEG"
+    small = b"\xff\xd8\xffsmall"
+    assert cs.Item("picture", 1, small, shrink=None).parts == cs.Item("picture", 1, small, shrink=lambda d: 1 / 0).parts == [small]      # a small one is sent as it is
+
+
 def test_a_picture_over_azures_limit_is_named_and_never_opened_here():
     assert cs.Item("picture", 2, b"x" * cs.MAX_IMAGE).parts == [b"x" * cs.MAX_IMAGE]
     why, where = refused(lambda: cs.Item("picture", 2, b"x" * (cs.MAX_IMAGE + 1)))
@@ -244,3 +261,26 @@ def test_without_an_answer_the_run_ends_unspoken_and_the_next_one_may_go_on(voic
         raise cs.SafetyRefused("content_unchecked")
     report = st.run(services=st.azure.services, safety=nobody)[1]
     assert (report["state"], report["reason"]) == ("approved", "content_unchecked") and "speech" not in st.azure
+
+
+def test_the_approval_path_checks_a_large_reference_picture_in_a_smaller_copy(world, monkeypatch):
+    """Stored picture over 4 MB: Azure gets the copy, the decision belongs to the stored bytes, and the store is only read."""
+    import base64
+    import os
+    from contextlib import nullcontext
+
+    from PIL import Image
+
+    import reference_images as ri
+    out = io.BytesIO()
+    Image.frombytes("RGB", (2048, 2048), os.urandom(2048 * 2048 * 3)).save(out, "JPEG", quality=95, subsampling=0)
+    big, azure = out.getvalue(), Azure()
+    name, asked = cs.sha256(big).hexdigest(), []
+    container = NS(get_blob_client=lambda key: asked.append(key) or NS(download_blob=lambda **kw: NS(readall=lambda: big)))
+    monkeypatch.setattr(lv, "_reference_container", lambda: nullcontext(container))
+    monkeypatch.setattr(lv, "_safety", lambda project: (world.store, cs.Client(world.conf, lambda: "t", azure), world.conf))
+    shot = NS(prompt="a red kite", references=[NS(image=name)])
+    lv._safe_quote("p", NS(shared_brief="", film_slots=[NS(shot=1)], shots=[shot]))
+    sent = [base64.b64decode(json.loads(body)["image"]["content"]) for url, body in azure.calls if "image:" in url]
+    assert asked == [ri.blob_key("p", name)] and len(sent) == 1 and len(sent[0]) <= cs.MAX_IMAGE < len(big)
+    assert world.store._levels("p", "image", name) == SAFE and world.store._levels("p", "image", cs.sha256(sent[0]).hexdigest()) is None
