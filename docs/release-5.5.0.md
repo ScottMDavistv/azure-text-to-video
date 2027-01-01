@@ -41,7 +41,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - **Saved clips (R220).** Every rendered shot can be listed, downloaded, put into a bin and taken back at any time. **Nothing is deleted in 5.5** (ADMIN, Jan 1, 2027); clips in the bin go on using storage. While the content check is on, a single clip cannot be downloaded, because it has no check of its own (ADMIN, January 1, 2027); finished videos can.
 - **A list of leftover shot texts (R251).** It only reads; nothing is deleted.
 - **The project list comes on the first visit (R161).**
-- **The voice job (R221)** works through its queue one start at a time. It looks for work every minute instead of every five (ADMIN, Jan 1, 2027). In a fault it is expected to cost at most about $10 a day; ADMIN's limit is $11. Azure has no technical limit for this, and the worst case is $77.76 a day.
+- **The voice job (R221)** works through its queue one start at a time. After the install it still looks for work every five minutes. It looks every minute only after a rollout plan of its own (plan 4), which follows at least a day of watching (ADMIN, Jan 1, 2027). In a fault, looking every minute is expected to cost at most about $10 a day; ADMIN's limit is $11. Azure has no technical limit for this, and the worst case is $77.76 a day. ADMIN takes it back to five minutes with one click; it never goes back by itself.
 - *Open: the lasting record of Fal's requests and bills (R246), needed by about March 20, 2027.*
 
 ## 4. Fal keys
