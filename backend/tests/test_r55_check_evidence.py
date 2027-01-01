@@ -127,7 +127,7 @@ def test_a_language_that_nobody_can_hear_needs_its_whole_record_and_the_scene_is
     assert look(world, "a" * 64, language="ar", script="s" * 64)[0] == cs.UNCHECKED
     cs.check(items, project="p", passed=[("s" * 64, "ar", "en")], **clients(world, Azure()))
     assert look(world, "b" * 64, language="ar", script="s" * 64, scene=b"scene") == (cs.PASSED, [(b"scene", None)])        # the original sound goes on under the voice
-    assert look(world, "c" * 64, language="ar", script="s" * 64, scene=b"scene", said=BAD)[0] == cs.REFUSED
+    assert look(world, "c" * 64, language="ar", script="s" * 64, scene=b"another scene", said=BAD)[0] == cs.REFUSED
     assert look(world, "d" * 64, language="ar", script="t" * 64)[0] == cs.UNCHECKED
     with pytest.raises(cs.SafetyRefused):
         cs.check([cs.Item("line", 1, BAD, "ar")], project="p", **clients(world, Azure()))
@@ -540,3 +540,93 @@ def test_nothing_is_copied_out_of_a_voice_over_that_did_not_pass(on, monkeypatch
     with pytest.raises(cs.SafetyRefused, match="content_not_checked"):
         fvr._one(project_of(on), OWNER_H["Authorization"], {"from": vid(9), "quote_id": on.quote_id, "logo": None, "voice": None, "words": None})
     assert called == [vid(9)]
+
+
+class Counted:
+    """Azure, with what it does at each call: a number is a status, None a lost answer, "ok" a clean one."""
+
+    def __init__(self, *does):
+        self.does, self.asked = list(does), []
+
+    def __call__(self, url, **kw):
+        self.asked.append(kw["body"])
+        do = self.does.pop(0) if self.does else "ok"
+        if do is None:
+            raise OSError("lost")
+        return (do, b"") if do != "ok" else (200, json.dumps({"categoriesAnalysis": [{"category": c, "severity": 0} for c in cs.CATEGORIES]}).encode())
+
+
+def once(world, azure, *words):
+    cs.check([cs.Item("shot", n, w) for n, w in enumerate(words, 1)], project="p", store=world.store, client=cs.Client(world.conf, lambda: "t", azure), conf=world.conf)
+
+
+@pytest.mark.parametrize("lost", [None, 500, 502, 504, 408])
+def test_a_lost_answer_is_asked_for_once_more_and_never_a_third_time(world, lost):  # noqa: F811
+    azure = Counted(lost, lost)
+    for asked in (1, 2, 2, 2):
+        before = world.store.spent()
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked"
+        assert len(azure.asked) == asked
+    assert world.store.spent() == before                     # what is not asked costs nothing
+    once(world, azure, "a boat")                             # another text is not touched by it
+
+
+@pytest.mark.parametrize("busy", [429, 503, 403])
+def test_a_clear_refusal_of_azure_does_not_count(world, busy):  # noqa: F811
+    azure = Counted(*[busy] * 5, None, busy, None)
+    for _ in range(8):
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked"
+    assert len(azure.asked) == 8                             # five busy, one lost, one busy, one lost: two that count
+    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and len(azure.asked) == 8
+
+
+def test_an_answer_on_record_is_not_paid_again_after_an_interruption(world, monkeypatch):  # noqa: F811
+    azure = Counted()
+    with monkeypatch.context() as m:
+        def dies(*a, **k):
+            raise cs.SafetyRefused("safety_unavailable")
+        m.setattr(cs.Store, "keep", dies)
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "safety_unavailable"
+    spent = world.store.spent()
+    once(world, azure, "a kite")
+    assert len(azure.asked) == 1 and world.store.spent() == spent
+
+
+def test_only_the_part_without_an_answer_is_asked_again(world):  # noqa: F811
+    long = " ".join(f"word{n}" for n in range(3000))
+    item = cs.Item("look", None, long)
+    assert len(item.parts) > 2
+    azure = Counted("ok", None)
+    assert refused(lambda: once(world, azure, long))[0] == "content_unchecked" and len(azure.asked) == len(item.parts)
+    once(world, azure, long)
+    assert len(azure.asked) == len(item.parts) + 1
+
+
+def test_two_checks_at_once_send_at_most_two_and_a_dead_one_stays_counted(world):  # noqa: F811
+    part = cs.Item("shot", 1, "a kite").marks[0]
+    assert world.store.begin_asking("p", [part]) == {part}   # this one dies before its answer
+    assert world.store.begin_asking("p", [part]) == {part}
+    assert world.store.begin_asking("p", [part]) == set()
+    azure = Counted()
+    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and azure.asked == []
+
+
+def test_more_parts_than_one_write_can_hold(world):  # noqa: F811
+    parts = [("image", cs.sha256(str(n).encode()).hexdigest()) for n in range(200)]
+    assert world.store.begin_asking("p", parts) == set(parts) and len(world.store.asked_before("p", parts)[1]) == 200
+
+
+def test_listening_follows_the_same_rule(world):  # noqa: F811
+    def go(sha, listen):
+        return cs.look_at(sha, [(0, b"frame")], b"voice", 9, "en", project="p", listen=listen, **clients(world, Azure()))
+    asked = []
+
+    def lost(*a):
+        asked.append(a)
+        raise cs.NoAnswer
+    for n in "abc":
+        assert go(n * 64, lost) == cs.UNCHECKED
+    assert len(asked) == 2
+    assert cs.look_at("d" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lambda *a: asked.append(a) or "a kite", **clients(world, Azure())) == cs.PASSED
+    assert cs.look_at("e" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lost, **clients(world, Azure())) == cs.PASSED      # heard already
+    assert len(asked) == 3
