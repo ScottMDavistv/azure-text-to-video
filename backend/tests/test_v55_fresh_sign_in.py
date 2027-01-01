@@ -142,3 +142,91 @@ def test_signature_audience_client_scope_and_configuration_are_checked_first(con
             verify(token)
     with pytest.raises(NotFresh, match="not_configured"):
         verify(signed(), client_id="")
+
+
+def test_without_a_record_of_the_start_the_age_still_counts():
+    assert check(started_at=None, auth_time=at(-MAX_AGE) + 1)
+    refused("sign_in_too_old", started_at=None, auth_time=at(-MAX_AGE - timedelta(seconds=1)))
+    refused("second_factor_not_reported", started_at=None, amr=...)
+    with pytest.raises(TypeError):
+        check_fresh_sign_in(claims(), owner_object_id=OWNER, now=NOW)      # leaving it out is never silent
+
+
+# ---------------------------------------------------------------- the shape agreed for R259
+USER, PROJECT = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+
+
+@pytest.fixture
+def api(configured, monkeypatch):
+    """The real owner check of the API and the real token check, over a table and signing keys in memory."""
+    from contextlib import contextmanager
+    import fresh_sign_in
+    import long_video_routes as lv
+    import project_oidc
+    from project_models import ProjectRole, ProjectStatus
+    state = {"role": ProjectRole.OWNER}
+    table = MagicMock()
+    table.get_entity.return_value = {"active": True, "userId": USER}
+
+    @contextmanager
+    def tables():
+        yield table, None
+    monkeypatch.setattr(lv, "_ledger_tables", tables)
+    monkeypatch.setattr(lv, "get_project", lambda t, p: MagicMock(project_id=p, status=ProjectStatus.ACTIVE))
+    monkeypatch.setattr(lv, "get_membership_role", lambda t, p, u: state["role"] if u == USER else None)
+    monkeypatch.setattr(project_oidc.CACHE, "get", lambda url, kid: KEY.public_key())
+    monkeypatch.setenv("ENABLE_PROJECT_ROUTES", "true")
+    monkeypatch.setenv("ENABLE_AUTHENTICATED_VIDEO_JOBS", "true")
+    state["table"], state["module"] = table, fresh_sign_in
+    return state
+
+
+def ask(token, more=()):
+    from starlette.datastructures import Headers
+    from fresh_sign_in import proven
+    return proven(PROJECT, Headers(raw=[(b"authorization", b"Bearer " + token.encode()), *more]))
+
+
+def not_proven(code, *args, **kw):
+    with pytest.raises(NotFresh) as caught:
+        ask(*args, **kw)
+    assert caught.value.code == code and caught.value.__cause__ is None
+    return caught.value
+
+
+def studio(**changes):
+    from fresh_sign_in import STUDIO_CLIENT
+    return signed(**{"azp": STUDIO_CLIENT, **changes})
+
+
+def test_proven_gives_the_owners_user_id(api):
+    assert ask(studio()) == USER
+
+
+def test_proven_refuses_everything_else_without_a_word_of_the_token(api):
+    from project_models import ProjectRole
+    now = int(datetime.now(timezone.utc).timestamp())
+    for code, token in [("sign_in_too_old", studio(auth_time=now - 301)), ("sign_in_time_missing", studio(auth_time=None)),
+                        ("second_factor_missing", studio(amr=["pwd"])), ("second_factor_not_reported", studio(amr=None)),
+                        ("sign_in_unclear", signed()), ("sign_in_unreadable", "a.b.c")]:
+        error = not_proven(code, token)
+        assert token not in repr(error) and OWNER not in repr(error)
+    not_proven("sign_in_unreadable", studio(), more=[(b"authorization", b"Bearer x")])
+    api["role"] = ProjectRole.ADMIN
+    not_proven("sign_in_wrong_account", studio())
+    api["role"] = ProjectRole.OWNER
+    api["table"].get_entity.side_effect = RuntimeError("storage away")
+    not_proven("sign_in_unclear", studio())
+
+
+def test_a_missing_header_refuses(api):
+    from fresh_sign_in import proven
+    for headers in ({}, {"authorization": None}, {"authorization": "Basic x"}):
+        with pytest.raises(NotFresh, match="unreadable"):
+            proven(PROJECT, headers)
+
+
+def test_the_pinned_client_is_the_one_the_gateway_pins():
+    from fresh_sign_in import STUDIO_CLIENT
+    from studio_owner_gateway import pins
+    assert STUDIO_CLIENT == pins.STUDIO_SPA_CLIENT_ID
