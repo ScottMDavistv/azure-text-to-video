@@ -12,7 +12,8 @@ Release 5.5: the rollout. What it does is only in the sealed plan; how it does i
 A change that never arrived is never sent a second time. What is left then needs a new plan, sealed from a new look.
 
 It needs PowerShell 7 and the Azure CLI, signed in as ADMIN. Both stops of the ledger and the Stop of the voice services must be set
-before; it proves them and never presses or lifts one. No render, no Fal request, no paid service call, no key, no right, no deletion.
+before; it proves them and never presses or lifts one. No render, no Fal request, no key, no right, no deletion. No paid service call, but
+one harmless sentence for Azure's content check in plan 5.
 Everything it writes is in the folder "rollout-<plan>" next to the plan. Exit 0: done. Exit 2: stopped, nothing is repeated by itself.
 #>
 param([Parameter(Mandatory)][string]$Plan, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$PlanSha256, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$EngineSha256,

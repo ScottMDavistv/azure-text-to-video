@@ -15,6 +15,7 @@ import seal_plan as sp  # noqa: E402
 import voice_job_schedule as vs  # noqa: E402
 
 PLANS = sorted((ROOT / "deploy/r55/plans").glob("*.json"))
+MP4 = ROOT / "deploy/r55/plans/1-mp4.json"
 JOB = {"properties": {"provisioningState": "Succeeded",
                       "configuration": {"triggerType": "Event", "replicaRetryLimit": 0, "replicaTimeout": 900, "secrets": None, "scheduleTriggerConfig": None, "eventTriggerConfig": {
                           "parallelism": 1, "replicaCompletionCount": 1, "scale": {"maxExecutions": 1, "minExecutions": 0, "pollingInterval": 300, "rules": [
@@ -33,13 +34,15 @@ def values(plan):
         out[name] = image(name.lower()) if name.endswith(("_IS", "_IMAGE")) and name != "API_REVISION_IS" else f"https://{name.lower().replace('_', '-')}.example" if name.endswith("_URL") else "v-" + name.lower()
     out["START"] = {}
     for k, p in plan["parts"].items():
-        doc = json.loads(json.dumps(JOB)) if p["kind"] == "jobs" else {"activeRevisions": [p["name"] + "--old"], "properties": {"provisioningState": "Succeeded", "template": {"revisionSuffix": "old", "containers": [{"name": "c", "env": []}]}, "configuration": {
+        doc = json.loads(json.dumps(JOB)) if p["kind"] == "jobs" else {"activeRevisions": [p["name"] + "--old"] + ([p["name"] + "--r1", p["name"] + "--r2", p["name"] + "--r3"] if "stop_older" in text and k == "api" else []), "properties": {"provisioningState": "Succeeded", "template": {"revisionSuffix": "old", "containers": [{"name": "c", "env": []}]}, "configuration": {
             "activeRevisionsMode": "Multiple" if k == "api" else "Single", "ingress": {"traffic": [{"revisionName": p["name"] + "--old", "weight": 100}]}}}}
         doc["name"] = p["name"]
         doc["properties"]["template"]["containers"][0]["image"] = out[p["image_now"].strip("@")]
         if k == "voice" and '"voice-every-minute"' in text:                          # this plan begins after the switch of R221
             doc["properties"]["template"]["containers"][0]["env"].append({"name": vs.SWITCH, "value": "1"})
         out["START"][k] = doc
+    if "SAFETY_SINCE" in out:
+        out.update(SAFETY_SINCE="2027-01-12T20:00:00+00:00", SAFETY_ADDRESS="https://synthetic.cognitiveservices.azure.com", SAFETY_PRICES_READ="2027-01-12", SAFETY_TEXT_MICRO="380000", SAFETY_IMAGE_MICRO="750000", SAFETY_SOUND_MICRO="1000000")
     if "API_REVISION_IS" in out:
         out["API_REVISION_IS"] = "ca-textvideo-api-v44-pilot--old"
     return out
@@ -98,7 +101,7 @@ def test_only_known_switches_are_in_the_plans():
     (lambda v: v.pop("API_IMAGE"), "API_IMAGE has no value"), (lambda v: v.update(API_IMAGE="registry.example/api:latest"), "full digest"), (lambda v: v.update(OTHER="x"), "nothing in this plan uses OTHER"),
     (lambda v: v.update(FAL_KEY="x"), "does not belong"), (lambda v: v.update(API_IMAGE=v["API_IS"]), "would change nothing"), (lambda v: v.update(HD_SPEECH_MICRO=""), "has no value")])
 def test_a_plan_that_is_not_whole_is_not_sealed(change, why):
-    plan = json.loads(PLANS[0].read_text())
+    plan = json.loads(MP4.read_text())
     v = values(plan)
     change(v)
     with pytest.raises(sp.NotWhole, match=why):
@@ -106,7 +109,7 @@ def test_a_plan_that_is_not_whole_is_not_sealed(change, why):
 
 
 def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path, capsys):
-    plan = json.loads(PLANS[0].read_text())
+    plan = json.loads(MP4.read_text())
     v = values(plan)
     got = json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", leave_out=["studio-wakes-the-api"]))
     assert "studio-wakes-the-api" not in [s["id"] for g in got["stages"] for s in g["steps"]]
@@ -114,7 +117,7 @@ def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path,
         sp.seal(plan, v, root=ROOT / "deploy/r55", leave_out=["studio-wakes-the-apy"])
     (tmp_path / "start.json").write_text(json.dumps(v.pop("START")))
     (tmp_path / "v.json").write_text(json.dumps(v))
-    args = [str(PLANS[0]), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json")]
+    args = [str(MP4), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json")]
     assert sp.main(args) == 0 and sha256((tmp_path / "out.json").read_bytes()).hexdigest() in capsys.readouterr().out
     assert sp.main(args) == 2 and "there already" in capsys.readouterr().out               # a sealed plan is never written over
 
@@ -140,7 +143,7 @@ def put(v, part, **env):
 
 
 def test_the_whole_start_is_sealed_and_a_wrong_one_refused():
-    plan = json.loads(PLANS[0].read_text())
+    plan = json.loads(MP4.read_text())
     v = values(plan)
     got = sealed(plan, v)
     assert all(p["start"] == v["START"][k] for k, p in got["parts"].items())
@@ -177,7 +180,7 @@ def test_needs_name_earlier_steps_and_no_switch_goes_without_its_programs(path):
 
 
 def test_a_step_that_others_need_is_left_out_only_when_the_start_shows_it():
-    plan = json.loads(PLANS[0].read_text())
+    plan = json.loads(MP4.read_text())
     v = values(plan)
     with pytest.raises(sp.NotWhole, match="voice is left out, other steps need it"):
         sealed(plan, v, leave_out=["voice"])
@@ -199,4 +202,66 @@ def test_the_library_is_switched_on_only_over_an_api_of_5_5_that_is_alone():
     sealed(plan, v)
     v["START"]["api"]["activeRevisions"].append("ca-textvideo-api-v44-pilot--older")
     with pytest.raises(sp.NotWhole, match="other active revisions"):
+        sealed(plan, v)
+
+
+# ------------------------------------------------------------------ the content check
+SAFETY = ROOT / "deploy/r55/plans/5-content-check.json"
+
+
+def test_the_content_check_comes_first_into_the_job_then_into_the_api_with_the_same_words():
+    s = steps("5-content-check")
+    assert list(s) == ["voice-safety", "api-safety", "api-safety-visitors", "api-safety-old-off", "api-release", "api-release-visitors", "api-release-old-off"]
+    assert s["voice-safety"]["env"] == s["api-safety"]["env"] and s["voice-safety"]["before"] == ["services", "safety"] and len(s["voice-safety"]["env"]) == 8
+    assert set(s["api-release"]["env"]) == {"STUDIO_SAFETY_OVERRIDE", "STUDIO_SAFETY_ADMIN"} and not set(s["api-release"]["env"]) & set(s["api-safety"]["env"])
+    plan = json.loads(SAFETY.read_text())
+    v = values(plan)
+    got = sealed(plan, {k: x for k, x in v.items() if k != "ADMIN_ACCOUNT"}, leave_out=["api-release", "api-release-visitors", "api-release-old-off"])       # the release stays off
+    import content_safety as cs
+    conf = cs.settings(got["stages"][0]["steps"][0]["env"])
+    assert len(got["stages"]) == 1 and conf["daily"] == 3_000_000 and conf["override"] is False and "STUDIO_SAFETY_ADMIN" not in json.dumps(got["stages"])
+
+
+def put_in(v, step, plan):
+    """The start as it is after this step."""
+    text = json.dumps(step["env"])
+    for k, x in v.items():
+        if type(x) is str:
+            text = text.replace(f"@@{k}@@", x)
+    put(v, step["part"], **json.loads(text))
+
+
+def test_what_is_left_becomes_a_new_plan_from_what_is_installed():
+    """Later, or after a stop: the steps that are done are left out, and their own settings may be there, exactly as they brought them."""
+    plan, s = json.loads(SAFETY.read_text()), steps("5-content-check")
+    done = ["voice-safety", "api-safety", "api-safety-visitors", "api-safety-old-off"]
+    v = values(plan)
+    with pytest.raises(sp.NotWhole, match="is left out, other steps need it"):
+        sealed(plan, v, leave_out=done)
+    v = values(plan)
+    for k in done[:2]:
+        put_in(v, s[k], plan)
+    api = v["START"]["api"]
+    api["properties"]["configuration"]["ingress"]["traffic"] = [{"revisionName": "ca-textvideo-api-v44-pilot--r55-550-safety", "weight": 100}]
+    api["activeRevisions"] = ["ca-textvideo-api-v44-pilot--r55-550-safety"]
+    got = sealed(plan, v, leave_out=done)
+    assert got["done_before"] == ["api-safety-old-off"] and [x["id"] for x in got["stages"][0]["steps"]] == ["api-release", "api-release-visitors", "api-release-old-off"]
+    for e in api["properties"]["template"]["containers"][0]["env"]:
+        if e["name"] == "STUDIO_SAFETY_DAILY_MICRO":
+            e["value"] = "9000000"                                                       # there, but not as the step brought it
+    with pytest.raises(sp.NotWhole, match="must be off at the start: STUDIO_SAFETY_DAILY_MICRO"):
+        sealed(plan, v, leave_out=done)
+
+
+def test_older_revisions_are_switched_off_one_by_one_and_never_the_visited_one():
+    plan = json.loads((ROOT / "deploy/r55/plans/0-older-revisions.json").read_text())
+    v = values(plan)
+    got = [s for g in sealed(plan, v)["stages"] for s in g["steps"]]
+    name = "ca-textvideo-api-v44-pilot"
+    assert [(s["id"], s["stop_revision"], s["quiet_seconds"]) for s in got] == [("api-older-off-1", name + "--r1", 1), ("api-older-off-2", name + "--r2", 1), ("api-older-off-3", name + "--r3", 300)]
+    v["START"]["api"]["activeRevisions"] = [name + "--old"]
+    with pytest.raises(sp.NotWhole, match="no older active revision"):
+        sealed(plan, v)
+    v["START"]["api"]["properties"]["configuration"]["ingress"]["traffic"] = [{"latestRevision": True, "weight": 100}]
+    with pytest.raises(sp.NotWhole, match="not clear which revision"):
         sealed(plan, v)

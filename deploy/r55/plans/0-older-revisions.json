@@ -1,0 +1,140 @@
+{
+ "release": "5.5.0, before the first part: older revisions of the API",
+ "subscription": "@@SUBSCRIPTION@@",
+ "api_version": "2024-03-01",
+ "log_workspace": "@@LOG_WORKSPACE@@",
+ "ledger_probe": "ledger",
+ "ledger_fresh_seconds": 300,
+ "gates": [
+  "services"
+ ],
+ "guards": {
+  "the registry": {
+   "path": "/subscriptions/@@SUBSCRIPTION@@/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca?api-version=2023-07-01",
+   "equals": {
+    "properties.publicNetworkAccess": "Disabled",
+    "properties.networkRuleBypassOptions": "None",
+    "properties.adminUserEnabled": false,
+    "properties.anonymousPullEnabled": false
+   }
+  }
+ },
+ "parts": {
+  "voice": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-vr-prod-finishing",
+   "image_now": "@@VOICE_IS@@"
+  },
+  "api": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-api-v44-pilot",
+   "image_now": "@@API_IS@@"
+  },
+  "studio": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-studio-v44-pilot",
+   "image_now": "@@STUDIO_IS@@"
+  },
+  "writer": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-vr-prod-ledger-writer",
+   "image_now": "@@WRITER_IS@@"
+  },
+  "reader": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-collector",
+   "image_now": "@@READER_IS@@"
+  },
+  "settlement": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-settlement",
+   "image_now": "@@SETTLEMENT_IS@@"
+  },
+  "clip": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-adopter",
+   "image_now": "@@CLIP_IS@@"
+  },
+  "render": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-lane-long",
+   "image_now": "@@RENDER_IS@@"
+  }
+ },
+ "probes": {
+  "ledger": {
+   "part": "settlement",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/ledger.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "client": "@@SETTLEMENT_CLIENT@@",
+    "account": "@@ACCOUNT@@",
+    "plan": "none",
+    "admissionStopped": true,
+    "dispatchStopped": true,
+    "baselineSet": true,
+    "exposureNano": "0",
+    "unmatchedNano": "0",
+    "openBillAnomalies": 0,
+    "openConflicts": 0
+   },
+   "keep": [
+    "activation",
+    "activationSha256",
+    "collectorEpoch",
+    "stopVersion",
+    "postedNano"
+   ]
+  },
+  "services": {
+   "part": "voice",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/services.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "stopped": true,
+    "reserved": 0,
+    "running": 0,
+    "waiting": 0,
+    "uncertain": 0,
+    "messages": 0
+   },
+   "keep": [
+    "stops"
+   ]
+  }
+ },
+ "off_at_start": {},
+ "stages": [
+  {
+   "name": "older revisions of the API that nobody visits any more are switched off; nothing is deleted",
+   "steps": [
+    {
+     "id": "api-older-off",
+     "part": "api",
+     "stop_older": true,
+     "quiet_seconds": 300
+    }
+   ]
+  }
+ ]
+}

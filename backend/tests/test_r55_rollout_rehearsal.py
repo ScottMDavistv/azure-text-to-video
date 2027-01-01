@@ -40,6 +40,8 @@ class Real(World):
             doc = app(p["name"]) if p["kind"] == "containerApps" else job(p["name"])
             box = doc["properties"]["template"]["containers"][0]
             box["image"] = p["image_now"]
+            for r in p["start"].get("activeRevisions", []):                           # older ones that are still active
+                doc["revisions"] = {r.split("--")[1]: {"active": True, "template": json.loads(json.dumps(doc["properties"]["template"]))}, **{x: y for x, y in doc["revisions"].items() if x != r.split("--")[1]}} if r.split("--")[1] not in doc["revisions"] else doc["revisions"]
             box["resources"] = {"cpu": 2.0, "memory": "4Gi"}
             if k in SINGLE:
                 doc["properties"]["configuration"]["activeRevisionsMode"] = "Single"
