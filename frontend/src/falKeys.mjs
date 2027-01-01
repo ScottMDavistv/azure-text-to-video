@@ -16,6 +16,8 @@ export const WORDS = {
   key_lasts_too_long: 'A render key may last 30 days at most. Make a new one with an earlier end date.',
   key_ends_too_soon: 'This key ends too soon. Make a new one that lasts longer.',
   key_already_in_use: 'This key is already in use here. Make a new one in Fal.',
+  key_other_end_date: 'Fal shows another end date for this key than the one you gave. It was not taken into use. Paste it again with the date that Fal shows.',
+  key_checks_itself: 'The billing key in use has ended or was refused by Fal. Give the end date that Fal shows for the new one, and paste it again.',
   key_rights_unknown: 'The approved rights for this key could not be read. Nothing was saved.',
   keys_not_started: 'The Fal keys page is not set up yet.',
   keys_started: 'The Fal keys page is already set up.',
@@ -78,14 +80,15 @@ export async function seal(key, publicKey, permit) {
 const HEX32 = /^[0-9a-f]{32}$/, HEX64 = /^[0-9a-f]{64}$/
 const time = v => typeof v === 'string' && Number.isFinite(Date.parse(v))
 const need = ok => { if (!ok) throw new Error('The Fal keys could not be read.') }
-const STATES = ['in_use', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
+const STATES = ['in_use', 'can_return', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
 
 export function readKeys(data) {
   need(data && typeof data.started === 'boolean' && Array.isArray(data.keys) && data.keys.length === (data.started ? 4 : 0))
   for (const [i, k] of data.keys.entries()) {
     need(k.purpose === PURPOSES[i] && HEX32.test(k.version) && time(k.expiresAt) && Number.isInteger(k.daysLeft) && STATES.includes(k.state)
       && typeof k.warn === 'boolean' && typeof k.oldStillOn === 'boolean' && (k.candidateVersion === null || HEX32.test(k.candidateVersion))
-      && (k.seenAt === null || time(k.seenAt)) && (k.savedBy === null || typeof k.savedBy === 'string'))
+      && (k.seenAt === null || time(k.seenAt)) && (k.savedBy === null || typeof k.savedBy === 'string')
+      && typeof k.checksItself === 'boolean' && (k.refusedWhy === null || typeof k.refusedWhy === 'string'))
   }
   const u = data.unclear
   need(u === null || (PURPOSES.includes(u.purpose) && time(u.since) && Number.isInteger(u.looks) && typeof u.mayEnd === 'boolean'))
@@ -105,7 +108,7 @@ export function createFalKeys({ request, project }) {
   const confirmOf = data => { need(HEX64.test(data.confirm)); return data.confirm }
   return {
     status: async signal => readKeys(await request(base, { signal, interactive: false })),
-    check: async (purpose, print, signal) => id((await post('/checks', { purpose, ...(print ? { fingerprint: print } : {}) }, signal)).checkId),
+    check: async (purpose, print, signal, endsOn) => id((await post('/checks', { purpose, ...(print ? { fingerprint: print } : {}), ...(endsOn ? { endsOn } : {}) }, signal)).checkId),
     result: async (check, signal) => readCheck(await request(base + '/checks/' + id(check), { signal, interactive: false })),
     preview: async (check, signal) => {
       const data = await post('/checks/' + id(check) + '/preview', {}, signal)
@@ -160,14 +163,14 @@ export function createPaste({ api, signIn }) {
   return {
     forget,
     held: () => key !== null,
-    async check(purpose, text, { signal, sleep } = {}) {
+    async check(purpose, text, { signal, sleep, endsOn } = {}) {
       forget()
       const wrong = formProblem(text)
       if (wrong) return { ok: false, text: wrong }
       key = text
       try {
         print = await fingerprint(text)
-        check = await api.check(purpose, print, signal)
+        check = await api.check(purpose, print, signal, endsOn)
         const got = await waitForCheck(api, check, { signal, sleep })
         if (got.state !== 'passed') {
           forget()
@@ -214,6 +217,8 @@ export function stateWords(k) {
   if (k.state === 'waiting_for_activation') return 'New key saved, not in use yet'
   if (k.state === 'waiting_for_first_run') return k.failedRuns ? 'New key saved. Its first run did not work; one more try follows' : 'New key saved. Waiting for its first good run'
   if (k.state === 'wrong_key') return 'STOP: the vault holds another key than the recorded one. The job does not use it'
+  if (k.state === 'can_return') return 'Off since the last key change. That change came to nothing, so you can turn this key on again'
+  if (k.checksItself && !['waiting_for_first_run', 'wrong_key'].includes(k.state)) return 'Ended, or refused by Fal. Replace it now'
   if (k.state === 'ended') return 'Ended. It cannot be used any more'
   if (k.state === 'recorded') return 'Written down. No job has confirmed it in the last 24 hours'
   if (k.state === 'proving') return 'In use. The old version goes after the first finished paid shot'

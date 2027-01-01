@@ -18,7 +18,7 @@ _API, _COLLECT, _ADOPT, _LONG = "Ledger.Api", "Ledger.Collect", "Ledger.AdoptLon
 _ASKED = {"purpose": "str", "entry": "str", "mark": "str", "vaultExpiresAt": "iso"}
 KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the answer)
     "key_start": ((_API,), True, {"operation_id": "str", "versions": "object"}, {}, {"started": "true"}),
-    "key_check_open": ((_API,), False, {"purpose": "str"}, {"key_id_fp": "sha256"}, {"checkId": "str"}),
+    "key_check_open": ((_API,), False, {"purpose": "str"}, {"key_id_fp": "sha256", "ends_on": "str"}, {"checkId": "str"}),
     "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
     "key_discard": ((_API,), True, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
     "key_close": ((_API,), True, {}, {}, {"state": "enum:closed"}),
@@ -27,6 +27,9 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "record_key_notice": ((ROLE_KEYS, _COLLECT), False, {"notice": "str"}, {}, {"said": "true"}),
     "record_key_check": ((_COLLECT,), False, {"check_id": "str", "found": "bool", "key_list_digest": "sha256"},
                          {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
+    "record_key_refused": ((_COLLECT,), False, {"version": "str"}, {}, {"noted": "true"}),
+    "record_key_self": ((_COLLECT,), False, {"use_id": "str", "found": "bool", "key_list_digest": "sha256"},
+                        {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
     "use_key_permit": ((ROLE_KEYS,), False, {"permit": "sha256", "key_id_fp": "sha256"}, {},
                        {"state": "enum:write|refused", "reason": "str?", "entry": "str?", "mark": "str?", "vaultExpiresAt": "iso?"}),
     "record_key_saved": ((ROLE_KEYS,), False, {"permit": "sha256", "version": "str"}, {}, {"saved": "true"}),
@@ -41,7 +44,7 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
     "key_start_values": ((_API,), {"versions": "object"}, {"values": "object", "confirm": "sha256"}, False),
     "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?", "unclear": "any"}, False),
     "key_check": ((_API,), {"check_id": "str"}, {"purpose": "str", "state": "enum:open|unanswered|superseded|passed|refused|used", "reason": "str?",
-                  "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool"}, False),
+                  "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool", "itself": "bool"}, False),
     "key_permit_values": ((_API,), {"check_id": "str"}, {"values": "object", "confirm": "sha256"}, False),
     "key_discard_values": ((_API,), {"purpose": "str", "version": "str"}, {"values": "object", "confirm": "sha256"}, False),
     "key_close_values": ((_API,), {}, {"values": "object", "confirm": "sha256"}, False),
@@ -51,11 +54,11 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
     "key_switch_off": ((ROLE_KEYS, _COLLECT), {}, {"versions": "any"}, False),
     "key_unclear": ((_COLLECT, _ADOPT, _LONG), {}, _ASKED, True),
     "key_version": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str", "use": "str"},
-                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool"}, False),
+                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool", "checksItself": "bool"}, False),
 }
 NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close")      # the writer passes the claims of ADMIN's own token
 KEY_REFUSALS = (
-    "keys_started", "keys_not_started", "key_check_stale", "key_permit_stale", "key_change_unfinished",
+    "keys_started", "keys_not_started", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished",
     "key_version_changed", "key_version_missing", "key_save_held", "key_save_open", "key_in_use", "sign_in_used", "sign_in_wrong_account",
     "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
     "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing")

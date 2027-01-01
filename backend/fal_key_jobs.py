@@ -27,6 +27,10 @@ class KeyVersionUnknown(RuntimeError):
     """The ledger did not name a version. The job must do nothing."""
 
 
+class KeyNotTold(KeyVersionUnknown):
+    """The ledger gave no clear answer about a loaded key. The job stops as well, but this says nothing about the key."""
+
+
 def switched_on(env):
     """Half set is not off: any other value than the two known ones stops the job."""
     value = env.get(SWITCH, "0")
@@ -65,7 +69,9 @@ def begin_use(client, purpose, version, key, *, proof):
     The proof run's number, or None for a key in use. Anything but a clear "right key" stops the job."""
     fp = sha256(key.partition(":")[0].encode()).hexdigest()
     o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof})
-    if o.kind != COMMITTED or o.result["state"] != "right_key" or (proof and not o.result["useId"]):
+    if o.kind != COMMITTED:                                          # two writers at once, or the ledger is away
+        raise KeyNotTold(purpose)
+    if o.result["state"] != "right_key" or (proof and not o.result["useId"]):
         raise KeyVersionUnknown(purpose)
     return o.result["useId"]
 
@@ -124,6 +130,31 @@ def answer_check(client, reader, account):
     o = client.command("record_key_check", {"check_id": asked.result["checkId"], **{
         k: got[k] for k in ("found", "key_list_digest", "team_fp", "key_id_fp", "effective") if got[k] is not None}})
     return o.result["state"] if o.kind == COMMITTED else "refused:" + str(o.code or o.kind)
+
+
+def check_itself(client, reader, account, seen):
+    """A new billing key while the old one is over: before this run reads anything else, Fal's list, read with the key itself,
+    has to show that it is the app's, with the approved rights and the date that ADMIN gave. The ledger judges. None: the run may
+    go on. Otherwise it ends here, and nothing of it reaches the ledger's money."""
+    from ledger_evidence_source import ReadFailed, key_policy_attestation
+    got = client.read("key_version", {"purpose": "billing", "use": "proof"})
+    if got.kind != COMMITTED:
+        return "later"
+    if got.result["checksItself"] is not True:
+        return None
+    try:
+        reader.begin()
+        try:
+            said = key_policy_attestation(_WholeList(reader), account=account, key_id_fp=got.result["keyIdFp"])
+        finally:
+            reader.end()
+    except ReadFailed:
+        if "billing" in seen["refused"] and seen["use"]:             # Fal's own no to this key
+            return tell_proof(client, seen["use"], False)
+        return seen["wrong"] or "key_list_unread"
+    o = client.command("record_key_self", {"use_id": seen["use"], **{
+        k: said[k] for k in ("found", "key_list_digest", "team_fp", "key_id_fp", "effective") if said[k] is not None}})
+    return None if o.kind == COMMITTED and o.result["state"] == "passed" else o.result["state"] if o.kind == COMMITTED else "later"
 
 
 def settle_unclear(client, list_versions):
@@ -215,7 +246,7 @@ def say_notices(client, out):
 def _watch(source, client, env, proof):
     """Notes what the run's own rows say about its reads: the balance (billing key) and the request list (requests key), and
     tells the ledger which keys were loaded, before the first of them is used."""
-    seen = {"billing": False, "requests": False, "use": None, "wrong": False, "refused": set()}
+    seen = {"billing": False, "requests": False, "use": None, "wrong": None, "refused": set()}
     plain, load, ask = source.rows, source.reader.read_keys, getattr(source.reader, "_request_once", None)
 
     def asked(method, url, body=None, key="billing"):
@@ -237,8 +268,8 @@ def _watch(source, client, env, proof):
                 if purpose == proof or _not_seen(client, purpose):
                     try:
                         use = begin_use(client, purpose, env[_SETTINGS[purpose][1]], key, proof=purpose == proof)
-                    except KeyVersionUnknown:
-                        seen["wrong"] = True
+                    except KeyVersionUnknown as no:
+                        seen["wrong"] = "not_confirmed" if isinstance(no, KeyNotTold) else "not_the_recorded_one"
                         raise
                     seen["use"] = use or seen["use"]
             seen["told"] = True
@@ -256,6 +287,13 @@ def _watch(source, client, env, proof):
     return seen
 
 
+def _afterwards(client, env, post, listing, out):
+    """Also after a run in which Fal refused the key: otherwise a change that is to help could never be finished."""
+    fields = {"unclear": after_work(client, env, listing), "tidy": _ask_to_tidy(client, env, post)}
+    say_notices(client, out)
+    return {k: v for k, v in fields.items() if v is not None}
+
+
 def balance_reader_main(env, *, connect, production, run, out, post=None, listing=None):
     """One run of the balance reader with the versions that the ledger names. With a new billing or requests key this is its
     proof run: one complete run, with both reads good, and the ledger makes it the one in use. ``run`` is the unchanged job."""
@@ -270,6 +308,11 @@ def balance_reader_main(env, *, connect, production, run, out, post=None, listin
         return 5
     prod = production(env)
     seen = _watch(prod["source"], client, env, proof) if prod["source"] is not None else {}
+    if proof == "billing" and seen:
+        no = check_itself(client, prod["source"].reader, prod["source"].account, seen)
+        if no is not None:
+            _report(out, "fal-keys", itself=no, **_afterwards(client, env, post, listing, out))
+            return 2
     text = io.StringIO()
     code = run(env=env, connect=lambda _env: client, out=text, **prod)
     out.write(text.getvalue())
@@ -285,13 +328,14 @@ def balance_reader_main(env, *, connect, production, run, out, post=None, listin
     if seen.get("use") and (good or (read_failed and proof in seen["refused"])):
         fields["proof"] = tell_proof(client, seen["use"], good)
     if seen.get("wrong"):
-        fields["key"] = "not_the_recorded_one"
+        fields["key"] = seen["wrong"]
     source = prod["source"]
+    if proof != "billing" and "billing" in seen.get("refused", ()):   # from now on only a new billing key can help (ADMIN, Jan 1)
+        client.command("record_key_refused", {"version": env[_SETTINGS["billing"][1]]})
     if complete:
         fields["check"] = answer_check(client, source.reader, source.account)
-        fields["unclear"] = after_work(client, env, listing)
-        fields["tidy"] = _ask_to_tidy(client, env, post)
-        say_notices(client, out)
+    if complete or read_failed:                                      # none of this needs Fal
+        fields |= _afterwards(client, env, post, listing, out)
     fields = {k: v for k, v in fields.items() if v is not None}
     if fields:
         _report(out, "fal-keys", **fields)

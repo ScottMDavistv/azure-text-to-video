@@ -43,7 +43,8 @@ from test_r184_capacity_ledger import ACCOUNT                                   
 from test_r184_protocol_v3 import DEPLOY, H                                      # noqa: E402
 from test_v55_key_jobs import Fal                                                # noqa: E402
 from test_v55_key_path import Path as World                                      # noqa: E402
-from test_v55_key_versions import OWNER                                          # noqa: E402
+from test_v55_key_service import http as refused_by_vault                          # noqa: E402
+from test_v55_key_versions import OWNER, V                                       # noqa: E402
 
 
 class Live:
@@ -158,7 +159,7 @@ def jobs_run():
         env, _ = jobs.lane_env(lane, {"LEDGER_DEPLOYMENT_IMAGE_DIGEST": DEPLOY["imageDigest"], "LEDGER_DEPLOYMENT_REVISION": DEPLOY["revision"],
                                       "AZURE_CLIENT_ID": DEPLOY["clientId"]})
         if env:
-            ledger_worker_main.attest_open_check(lane, "long-video", lambda: vault_now(), env)
+            ledger_worker_main.attest_open_check(lane, "long-video", lambda: vault_now(env["STUDIO_FAL_RENDER_SECRET_VERSION"]), env)
         ch = w.acct().get("challengeId")
         if ch and w.ledger._get(f"att:{ch}:render") and not w.ledger._get(f"att:{ch}:policy"):
             row = w.ledger._get("challenge:" + ch)
@@ -173,8 +174,8 @@ def jobs_run():
             w.clock.held = None
 
 
-def vault_now():
-    return next(r["value"] for (name, _), r in reversed(p.secrets.held.items()) if name == ENTRIES["render"] and "value" in r)
+def vault_now(version):
+    return "r:the-first-one" if version == V["render"] else next(r["value"] for (name, _), r in reversed(p.secrets.held.items()) if name == ENTRIES["render"] and "value" in r)
 
 
 def make(purpose, **over):
@@ -267,6 +268,21 @@ try:
             p.service.tidy({})
         page.get_by_text("End it in Fal too,").wait_for(timeout=40_000)
 
+        # the vault refuses a new render key: the old one is off, and can be turned on again
+        fal_list.append({"key_id": "r", "mode": "custom", "permissions": w.rights("render"), "expires_at": w.render_end})
+        p.secrets.fail = refused_by_vault(403)
+        enter("render", make("render"))
+        until("This key is right")
+        page.get_by_role("button", name="Save and activate").click()
+        page.get_by_text("The vault refused the key").wait_for()
+        page.get_by_text("so you can turn this key on again").wait_for(timeout=40_000)
+        shot("5a-can-return")
+        p.secrets.fail = None
+        page.get_by_role("button", name="Turn it on again").click()
+        until("The old render key is on", 80)
+        assert w.ledger.read_activation(w.api)["vaultVersion"] == V["render"] and w.acct()["dispatchStopped"] is True
+        page.get_by_role("button", name="Turn it on again").wait_for(state="hidden", timeout=40_000)
+
         # the render key: one click, and it is on
         render = make("render")
         enter("render", render)
@@ -322,6 +338,21 @@ try:
         page.get_by_role("button", name="Sign in and end it").click()
         page.get_by_text("The unclear save is ended").wait_for()
         page.get_by_role("heading", name="One save is unclear").wait_for(state="hidden")
+
+        p.secrets.fail = None
+        # Fal refuses the billing key in use: a new one has to check itself
+        with lock:
+            assert p.client(ROLE_COLLECT).command("record_key_refused", {"version": new}).result == {"noted": True}
+        page.get_by_label("Which key").select_option("billing")
+        page.get_by_text("a new billing key has to check itself").wait_for(timeout=40_000)
+        enter("billing", make("billing"))
+        page.get_by_text("Give the end date that Fal shows").first.wait_for()
+        page.get_by_label("Ends in Fal on").fill((w.clock() + timedelta(days=28)).date().isoformat())
+        enter("billing", make("billing"))
+        page.get_by_text("This key is not checked yet").wait_for()
+        shot("8a-checks-itself")
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.get_by_text("Its first run now checks it").wait_for()
 
         page.set_viewport_size({"width": 400, "height": 900})
         shot("9-phone")
