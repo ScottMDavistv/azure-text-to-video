@@ -148,6 +148,10 @@ class Demo:
         if method == "POST" and path in ("/projects/demo-check-fine", "/projects/demo-check-down", "/projects/demo-check-violence"):
             self.films.says = path.rpartition("-")[2]                 # what the next look at a finished video finds
             return reply({"ok": True})
+        if (method, path) == ("POST", "/projects/demo-check-later"):       # the wait before a second attempt is over
+            import content_safety
+            content_safety.PATIENCE *= 0
+            return reply({"ok": True})
         if (method, path) == ("POST", "/projects/demo-sign-in-again"):
             self.films.fresh = 1                                       # good for one step
             return reply({"ok": True})
