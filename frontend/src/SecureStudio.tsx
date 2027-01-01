@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { acquireApiToken, acquireLedgerOwnerToken, getSignedInAccount } from './entraAuth'
+import { acquireApiToken, acquireLedgerOwnerToken, apiScopes, getSignedInAccount, ledgerOwnerScopes, signInAgain } from './entraAuth'
 import { STUDIO_OWNER_V43_ORIGIN } from './entraAuthCore'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import {
@@ -17,8 +17,10 @@ import { StudioAdmin } from './StudioAdmin'
 import StudioStart from './StudioStart'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
+import FalKeys from './FalKeys'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
-import { readProjects, rememberProjects, wakingWait } from './studioProjectCache.mjs'
+import { afterFirstRead } from './firstVisit.mjs'
+import { readProjects, rememberProjects } from './studioProjectCache.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -33,6 +35,7 @@ const longVideoExportEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_EXPORT ===
 const r184Ledger = import.meta.env.VITE_ENABLE_R184_LEDGER === 'true'
 // R184 P11: the owner's ledger setup page (needs the ledger flag too).
 const r184Setup = r184Ledger && import.meta.env.VITE_ENABLE_R184_SETUP === 'true'
+const falKeysPage = r184Setup && import.meta.env.VITE_ENABLE_FAL_KEYS === 'true'      // 5.5 (R205)
 // Release 5.4: Studio as pages, and versions of finished videos. Each has its own switch.
 const studioPages = r184Ledger && import.meta.env.VITE_ENABLE_STUDIO_PAGES === 'true'
 const filmVersions = studioPages && import.meta.env.VITE_ENABLE_FILM_VERSIONS === 'true'
@@ -86,6 +89,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [projectListRevision, setProjectListRevision] = useState(0)
   const [projectListRead, setProjectListRead] = useState(0)        // read again by itself while the server starts
   const [projectListWaking, setProjectListWaking] = useState(false)
+  const [projectListAsk, setProjectListAsk] = useState(false)      // 5.5 (R161): Microsoft wants a press before the first list
   const wakeTries = useRef(0)
   const manualProjectSelection = useRef(false)
   const restoredJob = useRef(false)
@@ -121,6 +125,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [adminView, setAdminView] = useState(false)
   const [draftProject, setDraftProject] = useState<string | null>(null)
   const [setupProject, setSetupProject] = useState<string | null>(null)
+  const [keysProject, setKeysProject] = useState<string | null>(null)
   const [accessRevision, setAccessRevision] = useState(0)
   const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
   const [selectedScene, setSelectedScene] = useState(0)
@@ -178,6 +183,12 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (after?.homeAccountId !== accountIdentity || !result?.accessToken) throw new Error('Authentication session changed')
       return result.accessToken
     },
+    // R208, R259: a new sign-in for one step; the window opens straight from the click, so nothing is awaited before it
+    freshTokenProvider: async () => {
+      const result = await signInAgain(apiScopes)
+      if (!accountIdentity || result.account?.homeAccountId !== accountIdentity || !result.accessToken) throw new Error('Authentication session changed')
+      return result.accessToken
+    },
     tokenProvider: async (interactive = true) => {
       const before = await getSignedInAccount()
       if (!accountIdentity || before?.homeAccountId !== accountIdentity) {
@@ -220,10 +231,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       }
     }).catch(cause => {
       if (task.signal.aborted) return
-      const wait = wakingWait(cause, wakeTries.current)                 // 5.5: a server that is starting is not an error
-      if (wait !== null) {
+      const { wait, waking, ask } = afterFirstRead(cause, wakeTries.current)     // 5.5: a server that is starting is not an error
+      if (wait !== undefined) {
         wakeTries.current++
-        setProjectListWaking(true)
+        setProjectListWaking(waking === true)
         again = window.setTimeout(() => setProjectListRead(n => n + 1), wait)
         return
       }
@@ -232,6 +243,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         rememberProjects(browserStore, accountIdentity, [], '')
         setProjects(null)
       }
+      setProjectListAsk(ask === true)
       setProjectListError(true)
     })
     return () => { task.abort(); window.clearTimeout(again) }
@@ -841,10 +853,36 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       const video = await real.file(id, language, signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
       return video
+    }, viewing: async (id: string, signal?: AbortSignal) => {
+      const video = await real.viewing(id, signal)
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
+      return video
+    } }
+  }, [api, projectId, validHistoryProject, accountIdentity])
+  // 5.5 (R220): the saved clips, with the same second look at the account before a file reaches the page
+  const segments = useMemo(() => {
+    if (!filmVersions || !projectId || !validHistoryProject) return null
+    const real = api.segments(projectId)
+    return { ...real, file: async (video: string, position: number, signal?: AbortSignal) => {
+      const clip = await real.file(video, position, signal)
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
+      return clip
     } }
   }, [api, projectId, validHistoryProject, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
+  const falKeys = useMemo(() => falKeysPage && projectId && validHistoryProject ? api.falKeys(projectId) : null, [api, projectId, validHistoryProject])
+  if (falKeys && canOpenLongVideo && keysProject === projectId) return (
+    <FalKeys key={accountIdentity + ':keys:' + projectId} api={falKeys} onClose={() => setKeysProject(null)}
+      openSetup={() => { setKeysProject(null); setSetupProject(projectId) }}
+      signIn={async () => (await signInAgain([...ledgerOwnerScopes])).accessToken}
+      setup={{
+        status: signal => api.ledgerSetupStatus(projectId, signal),
+        preview: (step: Parameters<typeof api.ledgerSetupPreview>[1], args: Record<string, unknown>, signal: AbortSignal) => api.ledgerSetupPreview(projectId, step, args, signal),
+        run: (step: Parameters<typeof api.ledgerSetupRun>[1], args: Record<string, unknown>, preview: Parameters<typeof api.ledgerSetupRun>[3], signal: AbortSignal) => api.ledgerSetupRun(projectId, step, args, preview, signal),
+        stop: signal => api.ledgerSetupStop(projectId, signal),
+      }} />
+  )
   if (r184Setup && canOpenLongVideo && setupProject === projectId) return (
     <LedgerSetup key={accountIdentity + ":setup:" + projectId} projectName={selectedProject?.name ?? projectId}
       onClose={() => setSetupProject(null)}
@@ -885,9 +923,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         return video
       } : undefined}
       oldPrompts={studioPages ? (quoteId, signal) => api.longVideoPrompts(projectId, quoteId, signal) : undefined}
-      pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
+      pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, segments: segments ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
         services: api.services(projectId), stopLedger: signal => api.ledgerSetupStop(projectId, signal), readLedger: signal => api.ledgerSetupStatus(projectId, signal),
-        openSetup: r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
+        openSetup: falKeys ? () => setKeysProject(projectId) : r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
       onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />
   )
 
@@ -912,7 +950,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   // 5.4.2: until a project is open, one plain page. The earlier test forms are only behind "Other tools".
   if (studioPages && projectPicker && !studioOneClip && !creationUncertain && otherTools !== projectId) return (
-    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError} waking={projectListWaking}
+    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError} ask={projectListAsk} waking={projectListWaking}
       retry={() => { wakeTries.current = 0; setProjectListError(false); setProjectListRevision(n => n + 1) }}
       open={id => {
         if (!projects?.some(project => project.id === id)) return

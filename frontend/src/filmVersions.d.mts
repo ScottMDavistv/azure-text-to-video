@@ -17,8 +17,8 @@ export type TooLong = { language: Language; count: number; lines: { line: number
 export type VersionMoney = { leftMicro: number; smallLeftMicro: number; dailyMicro: number; smallDailyMicro: number; storedShare: number }
 /** High-definition voices the server offers, female and male. null: none. */
 export type HdVoices = Partial<Record<Language, [string, string]>> | null
-export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string; hd: HdVoices; oneFile: boolean; safety: boolean; tones: Tones; filmMicro: number | null }
-export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean; hd?: HdVoices; oneFile?: boolean; safety?: boolean; tones?: Tones; filmMicro?: number | null }
+export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string; hd: HdVoices; oneFile: boolean; safety: boolean; segments: boolean; tones: Tones; filmMicro: number | null }
+export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean; hd?: HdVoices; oneFile?: boolean; safety?: boolean; segments?: boolean; tones?: Tones; filmMicro?: number | null }
 export type VersionPreview = { before: string; digest: string; maxMicro: number; tooLong: TooLong[]; money: VersionMoney }
 export type StoredLogo = { image: string; width: number; height: number }
 export type ScriptLine = { shot: number | null; text: string }

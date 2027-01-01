@@ -1,0 +1,65 @@
+"""R205, R206: the four Fal keys by purpose, and the only four vault entries the Fal keys page may touch.
+
+Names and text forms only, without any import of ours, so that the key service does not carry the ledger's code."""
+import re
+
+ROLE_KEYS = "Ledger.Keys"                         # the key service's own identity; nothing else has it
+PURPOSES = ("render", "billing", "requests", "clip")
+ENTRIES = {"render": "teams-fal-happy-render", "billing": "team-fal-billing-read",
+           "requests": "team-fal-requests-read", "clip": "fal-adopter-read"}
+VERSION_RE = re.compile(r"[0-9a-f]{32}")
+PERMIT_RE = re.compile(r"[0-9a-f]{64}")
+
+# What goes over the wire, in the words of ledger_wire_schema. The protocol file of 5.4.4 stays as it is: the client adds
+# these to its own copy, and the writer answers them only while its switch is on.
+_API, _COLLECT, _ADOPT, _LONG = "Ledger.Api", "Ledger.Collect", "Ledger.AdoptLong", "Ledger.DispatchLong"
+_ASKED = {"purpose": "str", "entry": "str", "mark": "str"}
+KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the answer)
+    "key_start": ((_API,), True, {"operation_id": "str", "versions": "object"}, {}, {"started": "true"}),
+    "key_check_open": ((_API,), False, {"purpose": "str"}, {"key_id_fp": "sha256"}, {"checkId": "str"}),
+    "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
+    "key_discard": ((_API,), False, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
+    "record_key_check": ((_COLLECT,), False, {"check_id": "str", "found": "bool", "key_list_digest": "sha256"},
+                         {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
+    "use_key_permit": ((ROLE_KEYS,), False, {"permit": "sha256", "key_id_fp": "sha256"}, {},
+                       {"state": "enum:write|refused", "reason": "str?", "entry": "str?", "mark": "str?", "vaultExpiresAt": "iso?"}),
+    "record_key_saved": ((ROLE_KEYS,), False, {"permit": "sha256", "version": "str"}, {}, {"saved": "true"}),
+    "record_key_unclear": ((ROLE_KEYS,), False, {"permit": "sha256"}, {"refused": "bool"}, {"state": "enum:unclear|refused"}),
+    "record_key_switched": ((ROLE_KEYS,), False, {"purpose": "str", "version": "str"}, {}, {"off": "true"}),
+    "settle_key_save": ((_COLLECT, _ADOPT, _LONG), False, {"mark": "str", "versions": "fresh_render"}, {}, {"state": "enum:saved|not_saved"}),
+    "record_key_proof": ((_COLLECT, _ADOPT), False, {"purpose": "str", "version": "str", "worked": "bool"}, {},
+                         {"state": "enum:active|proven|candidate|discarded"}),
+    "prove_render_key": ((_ADOPT,), False, {}, {}, {"state": "enum:active|waiting"}),
+}
+KEY_READS = {      # name: (roles, arguments, the answer, whether null means "none")
+    "key_start_values": ((_API,), {"versions": "object"}, {"values": "object", "confirm": "sha256"}, False),
+    "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?"}, False),
+    "key_check": ((_API,), {"check_id": "str"}, {"purpose": "str", "state": "enum:open|unanswered|superseded|passed|refused|used", "reason": "str?",
+                  "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool"}, False),
+    "key_permit_values": ((_API,), {"check_id": "str"}, {"values": "object", "confirm": "sha256"}, False),
+    "key_open_check": ((_COLLECT,), {}, {"checkId": "str", "keyIdFp": "sha256"}, True),
+    "key_permit": ((ROLE_KEYS,), {"permit": "sha256"}, {"purpose": "str", "expiresAt": "iso"}, False),
+    "key_switch_off": ((ROLE_KEYS, _COLLECT), {}, {"versions": "any"}, False),
+    "key_unclear": ((_COLLECT, _ADOPT, _LONG), {}, _ASKED, True),
+    "key_version": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str", "use": "str"},
+                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "proven": "bool"}, False),
+}
+KEY_REFUSALS = (
+    "keys_started", "keys_not_started", "key_check_stale", "key_permit_stale", "key_change_unfinished",
+    "key_version_changed", "key_version_missing", "key_save_held", "key_in_use", "sign_in_used", "sign_in_wrong_account",
+    "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
+    "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing")
+
+
+def with_keys(contract):
+    """A loaded protocol file plus the above. Nothing that is already in it changes."""
+    new = {name: {"roles": sorted(roles), "owner": owner, "required": need, "optional": may, "executionId": False}
+           for name, (roles, owner, need, may, _) in KEY_COMMANDS.items()}
+    if set(new) & set(contract["commands"]) or set(KEY_READS) & set(contract["reads"]):
+        raise ValueError("a key command is already in the protocol")
+    return {**contract, "commands": {**contract["commands"], **new},
+            "resultTypes": {**contract["resultTypes"], **{n: row[4] for n, row in KEY_COMMANDS.items()}},
+            "reads": {**contract["reads"], **{n: {"roles": sorted(row[0]), "fields": sorted(row[2])} for n, row in KEY_READS.items()}},
+            "readTypes": {**contract["readTypes"], **{n: row[2] for n, row in KEY_READS.items()}},
+            "nullableReads": [*contract["nullableReads"], *(n for n, row in KEY_READS.items() if row[3])],
+            "refusals": {**contract["refusals"], "422": sorted({*contract["refusals"]["422"], *KEY_REFUSALS})}}

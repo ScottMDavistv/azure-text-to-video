@@ -1,7 +1,9 @@
 export const SAFETY_CODES: readonly string[]
 export function safetyText(cause: unknown): string | null
 export type Finding = { field: string; number: number | null; language: string | null; category: string; level: number }
-export type FilmCheck = { state: 'before' | 'checking' | 'passed' | 'released' | 'refused' | 'unchecked' | 'waiting'; findings: Finding[] }
+export type FilmCheck = { state: 'before' | 'checking' | 'passed' | 'released' | 'refused' | 'unchecked' | 'waiting'; findings: Finding[]; incomplete?: boolean; mayRelease?: { item: string; language: string | null }[] }
+export type Releasable = { place: string; items: { kind: 'text' | 'image'; item: string }[] }
+export function heldItems(cause: unknown): Releasable[]
 export function readFilmCheck(v: unknown, quoteId: string, versionId: string | null): FilmCheck
 export function mayBeSeen(check: FilmCheck | undefined): boolean
 export function checkText(check: FilmCheck | undefined): string | null

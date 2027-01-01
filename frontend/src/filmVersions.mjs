@@ -66,7 +66,7 @@ export function readVersionList(d) {
   if (hd !== null && (typeof hd !== 'object' || Array.isArray(hd) || !Object.entries(hd).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.length === 2 && v.every(n => typeof n === 'string' && HD_NAME.test(n))))) refuse()
   const tones = d.tones ?? {}
   if (typeof tones !== 'object' || !Object.entries(tones).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.every(t => Object.hasOwn(TONES, t)))) refuse()
-  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd, oneFile: d.one_file === true, safety: d.safety === true, tones, filmMicro: whole(d.prices?.film) ? d.prices.film : null }
+  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd, oneFile: d.one_file === true, safety: d.safety === true, segments: d.segments === true, tones, filmMicro: whole(d.prices?.film) ? d.prices.film : null }
 }
 
 /** What the owner is about to approve: the digest and the most it can cost, and lines that will probably not fit. */
@@ -107,6 +107,7 @@ export function readOldPrompts(d, projectId, quoteId) {
 
 // ---- words for people
 const REASON_TEXT = Object.freeze({
+  override_off: 'Releasing a held-back item is not turned on.', override_not_allowed: 'This cannot be released. Give a reason of 3 to 300 characters. What is rated high, sexual content from medium, and what could not be checked can never be released.', sign_in_again: 'Sign in again with your second factor, then press the button within five minutes.', viewing_over: 'The private viewing is over. Start it again.',
   content_held: 'The content check holds this video back, so nothing can be made from it.', content_not_checked: 'This video has not passed the content check yet. Open it on the Watch page to see where the check is.',
   services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',

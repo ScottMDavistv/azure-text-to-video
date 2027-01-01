@@ -1,0 +1,202 @@
+"""R205 to R212, R244: the API's addresses for the Fal keys page, with every request and answer held to the gateway's shapes.
+Behind them the real writer, client and key service of test_v55_key_path."""
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import fal_key_routes as routes
+import long_video_routes as lv
+from fal_capacity_ledger import ROLE_API, ROLE_COLLECT
+from fal_key_service.service import Refused
+from ledger_key_names import ENTRIES, KEY_REFUSALS, PURPOSES
+from studio_durable_gateway import app as gateway, fal_keys
+from test_v55_key_path import FP, KEY, Path, packet
+from test_v55_key_versions import V
+
+PROJECT = "00000000-0000-4000-8000-000000000002"
+
+
+class Answer:
+    def __init__(self, status, doc):
+        self.status_code, self.doc = status, doc
+
+    def json(self):
+        if isinstance(self.doc, Exception):
+            raise self.doc
+        return self.doc
+
+
+@pytest.fixture
+def s(monkeypatch):
+    p = Path(monkeypatch)
+    monkeypatch.setenv("STUDIO_FAL_KEYS", "1")
+    monkeypatch.setenv("FAL_KEY_SERVICE_URL", "https://keys.internal.example")
+    monkeypatch.setattr(lv, "_setup_gate", lambda: None)
+    monkeypatch.setattr(lv, "_setup_client", lambda: p.client(ROLE_API))
+    owners = []
+
+    def owner(project, authorization, seen=None):
+        owners.append(authorization)
+        if authorization != "Bearer owner":
+            raise lv._problem(403, "project_owner_required")
+    monkeypatch.setattr(lv, "_setup_owner", owner)
+
+    def post(url, *, json, timeout, allow_redirects):
+        assert allow_redirects is False
+        if p.fault:
+            raise p.fault
+        try:
+            return Answer(200, getattr(p.service, url.rsplit("/", 1)[1])(json))
+        except Refused as refused:
+            return Answer(422, {"code": refused.code})
+    p.fault = None
+    monkeypatch.setattr("requests.post", post)
+    app = FastAPI()
+    app.include_router(routes.router)
+    http = TestClient(app)
+
+    def call(method, path, body=None, *, token=None, who="owner"):
+        full = f"/projects/{PROJECT}/fal-keys{path}"
+        spec = gateway._mutation(method, full, keys=True) if method == "POST" else next(r for r in fal_keys.READS if r.pattern.fullmatch(full))
+        assert spec is not None
+        if method == "POST":
+            assert fal_keys.payload_ok(spec.name, body), body
+        r = http.request(method, full, json=body, headers={"Authorization": "Bearer " + who, **({"X-Ledger-Owner-Token": token} if token else {})})
+        assert "no-store" in r.headers["cache-control"]
+        doc = r.json()
+        if r.status_code == 200:
+            doc = fal_keys.read(spec.name, doc) if method == "GET" else fal_keys.receipt(spec.name, doc, body)
+        else:
+            assert set(doc) == {"detail"} and set(doc["detail"]) == {"code"}
+            if r.status_code == 422:
+                assert doc["detail"]["code"] in gateway.LV_REASON_CODES | {"invalid_request"}
+        return r.status_code, doc if r.status_code == 200 else doc["detail"]["code"]
+    return SimpleNamespace(p=p, call=call, http=http, owners=owners)
+
+
+def check(s, purpose="billing"):
+    status, doc = s.call("POST", "/checks", {"purpose": purpose, "fingerprint": FP})
+    assert status == 200 and s.call("GET", "/checks/" + doc["checkId"])[1]["state"] == "open"
+    eff = s.p.w.fal(purpose)
+    s.p.client(ROLE_COLLECT).command("record_key_check", {"check_id": doc["checkId"], "found": True, "key_list_digest": "a" * 64,
+                                                          "team_fp": s.p.w.ledger.account, "key_id_fp": FP, "effective": eff})
+    return doc["checkId"]
+
+
+def permit(s, cid, **claims):
+    shown = s.call("POST", f"/checks/{cid}/preview", {})[1]
+    values = s.p.client(ROLE_API).read("key_permit_values", {"check_id": cid}).result["values"]
+    token = s.p.owner("keyPermit", ["keycheck:" + cid], values, **claims)
+    assert token["X-Ledger-Confirm"] == shown["confirm"]
+    return s.call("POST", f"/checks/{cid}/permit", {"confirm": shown["confirm"]}, token=token["X-Ledger-Owner-Token"])
+
+
+@pytest.mark.parametrize("purpose", PURPOSES)
+def test_a_key_goes_from_the_page_into_the_vault(s, purpose):
+    cid = check(s, purpose)
+    got = s.call("GET", "/checks/" + cid)[1]
+    assert got["state"] == "passed" and got["purpose"] == purpose and got["permissions"]
+    status, one = permit(s, cid)
+    assert status == 200
+    assert s.call("POST", "/save", {"permit": one["permit"], "packet": packet(one["key"], one["permit"])}) == (200, {"state": "saved"})
+    assert [n for n, _ in s.p.secrets.held] == [ENTRIES[purpose]]
+    shown = {k["purpose"]: k for k in s.call("GET", "")[1]["keys"]}[purpose]
+    assert shown["state"] == ("waiting_for_activation" if purpose == "render" else "waiting_for_first_run")
+    assert shown["version"] == V[purpose] and shown["candidateVersion"] and shown["byOwner"] is True
+    assert s.call("POST", "/discard", {"purpose": purpose, "version": shown["candidateVersion"]}) == (200, {"state": "discarded"})
+    assert next(iter(s.p.secrets.held.values()))["enabled"] is False          # the service switched it off at once
+    assert s.call("POST", "/save", {"permit": one["permit"], "packet": "A" * 512}) == (422, "key_permit_stale")
+
+
+def test_the_key_in_use_can_be_checked_on_request(s):
+    status, doc = s.call("POST", "/checks", {"purpose": "render"})
+    asked = s.p.client(ROLE_COLLECT).read("key_open_check").result
+    assert status == 200 and asked["keyIdFp"] == s.p.w.ledger.read_activation(s.p.w.api)["keyIdFp"]
+    s.p.client(ROLE_COLLECT).command("record_key_check", {"check_id": doc["checkId"], "found": True, "key_list_digest": "a" * 64,
+        "team_fp": s.p.w.ledger.account, "key_id_fp": asked["keyIdFp"], "effective": s.p.w.fal("render")})
+    assert s.call("GET", "/checks/" + doc["checkId"])[1]["recheck"] is True
+    assert s.call("POST", f"/checks/{doc['checkId']}/preview", {}) == (422, "key_check_stale")       # it never leads to a save
+    render = s.call("GET", "")[1]["keys"][0]
+    assert render["checkedAt"] and render["program"]["rulesInForce"] is True and render["program"]["image"].startswith("sha256:")
+    assert s.p.secrets.held == {} and s.p.w.ledger.read_activation(s.p.w.api)["state"] == "active"
+
+
+def test_only_the_owner_and_only_with_a_new_sign_in(s):
+    for method, path, body in [("GET", "", None), ("POST", "/checks", {"purpose": "billing", "fingerprint": FP}), ("POST", "/save", {"permit": "0" * 64, "packet": "A" * 512})]:
+        assert s.call(method, path, body, who="somebody") == (403, "project_owner_required")
+    cid = check(s)
+    confirm = s.call("POST", f"/checks/{cid}/preview", {})[1]["confirm"]
+    assert s.call("POST", f"/checks/{cid}/permit", {"confirm": confirm}) == (422, "invalid_request")
+    values = s.p.client(ROLE_API).read("key_permit_values", {"check_id": cid}).result["values"]
+    for code, claims in [("sign_in_time_missing", {"auth_time": None}), ("second_factor_missing", {"amr": ["pwd"]}), ("sign_in_not_new", {"auth_time": int(time.time()) - 900})]:
+        token = s.p.owner("keyPermit", ["keycheck:" + cid], values, **claims)["X-Ledger-Owner-Token"]
+        assert s.call("POST", f"/checks/{cid}/permit", {"confirm": confirm}, token=token) == (422, code)
+
+
+def test_a_lost_answer_of_the_key_service_is_said_as_it_is(s):
+    one = permit(s, check(s))[1]
+    s.p.fault = TimeoutError(KEY)
+    assert s.call("POST", "/save", {"permit": one["permit"], "packet": packet(one["key"], one["permit"])}) == (422, "key_outcome_unknown")
+    s.p.fault = None
+    other = check(s, "clip")
+    s.p.fault = OSError()
+    assert permit(s, other, auth_time=int(time.time()) + 2) == (422, "key_service_unavailable")
+
+
+def test_the_page_is_set_up_once_from_what_is_in_use(s, monkeypatch):
+    w, full = s.p.w, s.p.w.versions()
+    for p in PURPOSES:
+        del w.table.rows[(w.ledger.pk, "keyslot:" + p)]
+    assert s.call("GET", "")[1]["started"] is False
+    assert s.call("POST", "/start/preview", {}) == (422, "keys_not_started")                     # the install has not said which
+    named = {p: {k: v for k, v in full[p].items() if k != "keyIdFp"} for p in PURPOSES}
+    monkeypatch.setenv("STUDIO_FAL_KEYS_START", json.dumps({**named, "render": {**named["render"], "version": "f" * 32}}))
+    assert s.call("POST", "/start/preview", {}) == (422, "activation_mismatch")
+    monkeypatch.setenv("STUDIO_FAL_KEYS_START", json.dumps(named))
+    status, shown = s.call("POST", "/start/preview", {})
+    assert status == 200 and [k["expiresAt"] for k in shown["keys"]] == [full[p]["expiresAt"] for p in PURPOSES]
+    token = s.p.owner("keyStart", ["keyslots"], {"versions": full})
+    assert token["X-Ledger-Confirm"] == shown["confirm"]                                          # the right four keys, worked out by the ledger
+    assert s.call("POST", "/start", {"confirm": shown["confirm"]}) == (422, "invalid_request")
+    assert s.call("POST", "/start", {"confirm": "0" * 64}, token=token["X-Ledger-Owner-Token"]) == (409, "confirm_mismatch")
+    assert s.call("POST", "/start", {"confirm": shown["confirm"]}, token=token["X-Ledger-Owner-Token"]) == (200, {"started": True})
+    assert [k["version"] for k in s.call("GET", "")[1]["keys"]] == [V[p] for p in PURPOSES]
+    assert s.call("POST", "/start/preview", {}) == (422, "keys_started")
+
+
+def test_switched_off_there_is_nothing(s, monkeypatch):
+    for value in ("0", "", "true"):
+        monkeypatch.setenv("STUDIO_FAL_KEYS", value)
+        s.owners.clear()
+        for method, path, body in [("GET", "", None), ("POST", "/checks", {"purpose": "billing"}), ("POST", "/save", {"permit": "0" * 64, "packet": "A" * 512})]:
+            assert s.call(method, path, body) == (404, "not_found")
+        assert s.owners == []
+    assert gateway._mutation("POST", f"/projects/{PROJECT}/fal-keys/save", long_video=True, ledger=True, setup=True, film=True) is None
+
+
+def test_a_key_in_the_clear_has_no_way_through_the_gateway():
+    for name in fal_keys.BODY_LIMITS:
+        for body in ({"key": KEY}, {"purpose": "billing", "fingerprint": KEY}, {"permit": "0" * 64, "packet": KEY}, {"purpose": "billing", "version": KEY}, {"confirm": KEY}):
+            assert not fal_keys.payload_ok(name, body), (name, body)
+    with pytest.raises(ValueError):
+        fal_keys.read("lv-keys", {"started": False, "keys": [], "idle": None, "sendingStopped": None, "endsFirst": None, "key": KEY})
+
+
+def test_the_words_agree_in_the_ledger_the_gateway_and_studio():
+    studio = (__import__("pathlib").Path(__file__).resolve().parents[2] / "frontend" / "src" / "falKeys.mjs").read_text()
+    page_only = {"key_save_held"}                             # never an answer to the page
+    assert set(KEY_REFUSALS) - page_only <= fal_keys.REASONS
+    assert all(f"{code}:" in studio for code in fal_keys.REASONS | set(fal_keys.REFUSED_KEY)), [c for c in fal_keys.REASONS | set(fal_keys.REFUSED_KEY) if f"{c}:" not in studio]
+
+
+def test_the_intake_gate_knows_exactly_these_addresses():
+    from intake_scope import SETUP_SCOPE, intake_scope_for
+    base = f"/projects/{PROJECT}/fal-keys"
+    for path in ("/checks", "/checks/" + "a" * 32 + "/preview", "/checks/" + "a" * 32 + "/permit", "/save", "/discard", "/start", "/start/preview"):
+        assert intake_scope_for("POST", base + path) == SETUP_SCOPE
+    for path in ("", "/other", "/checks/x/permit", "/save/x"):
+        assert intake_scope_for("POST", base + path) is None

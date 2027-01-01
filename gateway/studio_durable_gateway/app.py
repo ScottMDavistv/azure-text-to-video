@@ -19,7 +19,7 @@ import re
 import secrets
 
 from studio_owner_gateway import pins, routes
-from . import billing, timeline, versions
+from . import billing, fal_keys, segments, timeline, versions
 from studio_owner_gateway.app import SECURITY_HEADERS, OwnerGateway
 from studio_owner_gateway.config import OwnerBinding, canonical_uuid
 from studio_owner_gateway.tokens import (
@@ -309,11 +309,11 @@ SETUP_MUTATIONS = (
 STOPS = ((re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200), *versions.STOP)
 SETUP_ROUTES = frozenset({"lv-setup-stop", "lv-setup-preview", "lv-setup"})
 SETUP_RESULT_FIELDS = frozenset({"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId", "policyDigest"})
-NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"}) | versions.NO_BODY
+NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"}) | versions.NO_BODY | segments.NO_BODY
 # One per-route body cap, enforced by the handler and the adapter alike.
 BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-ledger-preview": 0, "lv-mint": 256 * 1024, "lv-redo": 256 * 1024, "lv-approve": 1024,
                "lv-setup-stop": 0, "lv-setup-preview": 16 * 1024, "lv-setup": 16 * 1024, "lv-image": 10 * 1024 * 1024}
-BODY_LIMITS.update(versions.BODY_LIMITS)
+BODY_LIMITS.update({**versions.BODY_LIMITS, **segments.BODY_LIMITS, **fal_keys.BODY_LIMITS})
 FILE_ROUTES = frozenset({"lv-image", versions.LOGO})
 IMAGE_TYPES = frozenset({b"image/png", b"image/jpeg", b"image/webp"})
 IMAGE_CHUNKS, IMAGE_TIMEOUT = 4096, 60
@@ -402,7 +402,7 @@ R184_APPROVE_STATES = frozenset({"approved", "approval_pending_confirmation"})
 R184_CANCEL_STATES = frozenset({"cancelled", "complete", "reconciled", "cancel_pending_confirmation"})
 # 12-21: the reason a long-video refusal (409/422) carries, passed to Studio only when it is one of these
 # fixed codes, so the owner sees "prices not ready" rather than a generic refusal. Nothing else is echoed.
-LV_REASON_ROUTES = versions.NAMES | frozenset({"lv-image", "lv-mint", "lv-redo", "lv-approve", "lv-cancel", "lv-ledger-preview", "lv-setup-preview",
+LV_REASON_ROUTES = versions.NAMES | segments.NAMES | fal_keys.NAMES | frozenset({"lv-image", "lv-mint", "lv-redo", "lv-approve", "lv-cancel", "lv-ledger-preview", "lv-setup-preview",
                               "lv-setup", "lv-setup-stop"})
 LV_REASON_CODES = frozenset({
     # capacity ledger (writer) refusals reachable from preview, approve and cancel
@@ -413,7 +413,7 @@ LV_REASON_CODES = frozenset({
     # API quote and plan refusals
     "redo_invalid", "redo_base_unavailable", "film_invalid",
     "image_invalid", "image_too_small", "image_missing", "reference_images_invalid", "reference_images_off",
-    "reference_image_changed", "sound_invalid", "policy_not_accepted", "policy_already_accepted", "format_not_enabled", "reference_images_off", *versions.REASONS,
+    "reference_image_changed", "sound_invalid", "policy_not_accepted", "policy_already_accepted", "format_not_enabled", "reference_images_off", *versions.REASONS, *segments.REASONS, *fal_keys.REASONS,
     "quote_binding_invalid", "invalid_quote_id", "quote_not_current", "quote_policy_or_snapshot_changed",
     "insufficient_budget", "insufficient_paid_seconds", "reservation_contention", "concurrency_limit",
     "duration_limit", "effective_prompt_too_long", "model_unavailable", "plan_shape_invalid", "plan_text_invalid",
@@ -425,14 +425,14 @@ LV_REASON_CODES = frozenset({
     "not_ready", "not_idle", "not_stopped", "challenge_stale", "activation_missing", "activation_exists",
     "activation_invalid", "activation_expired", "activation_mismatch", "activation_revoked", "evidence_incomplete",
     "operation_conflict", "conflict_unresolved", "bill_anomaly_unresolved", "keys_unverified", "keys_mismatch",
-    "content_refused", "content_unchecked", "safety_unavailable", "safety_limit_reached",                     # 5.5 (R257)
+    "content_refused", "content_unchecked", "picture_too_large_to_check", "safety_unavailable", "safety_limit_reached",                     # 5.5 (R257)
 })
 
 
 def _where(rows):
-    """5.5 (R257): which fields the content check is about. Fixed words and small numbers; the text itself never."""
+    """5.5 (R257, R259): which fields the content check is about. Fixed words and small numbers; the text itself never."""
     ok = type(rows) is list and 1 <= len(rows) <= 400 and all(
-        type(r) is dict and set(r) == {"field", "number", "language", "category", "level"} and r["field"] in ("look", "shot", "picture", "line", "description")
+        type(r) is dict and set(r) - {"item", "kind"} == {"field", "number", "language", "category", "level"} and (("item" in r) == ("kind" in r)) and ("item" not in r or (type(r["item"]) is str and re.fullmatch(r"[0-9a-f]{64}", r["item"]) and r["kind"] in ("text", "image") and r["level"] is not None)) and r["field"] in ("look", "shot", "picture", "line", "description")
         and (r["number"] is None or (type(r["number"]) is int and 1 <= r["number"] <= 999)) and (r["language"] is None or r["language"] in versions.LANGUAGES)
         and (r["category"], r["level"]) != (None, 0) and (r["category"] in ("sexual", "hate", "self_harm", "violence") and type(r["level"]) is int and r["level"] in (2, 4, 6)
                                                             or (r["category"] is None and r["level"] is None)) for r in rows)
@@ -453,7 +453,7 @@ def _lv_reason(response):
         return None
     # 5.4 part 3: which line or shot of the owner's own script it is about, as a small number only
     return {"code": code, **{k: detail[k] for k in ("line", "shot") if type(detail.get(k)) is int and 0 < detail[k] <= 999},
-            **(_where(detail.get("where")) if code in ("content_refused", "content_unchecked") else {})}
+            **(_where(detail.get("where")) if code in ("content_refused", "content_unchecked", "picture_too_large_to_check") else {})}
 
 
 def _body_limit(name):
@@ -483,7 +483,15 @@ class Mutation:
     status: int
 
 
-def _mutation(method, path, *, long_video=False, ledger=False, setup=False, film=False):
+def _mutation(method, path, *, long_video=False, ledger=False, setup=False, film=False, clips=False, keys=False):
+    if method == "POST" and clips:                              # 5.5 (R220)
+        for pattern, name, status in segments.MUTATIONS:
+            if match := pattern.fullmatch(path):
+                return Mutation(name, match["project"], match["job"], status)
+    if method == "POST" and keys:
+        for pattern, name, status in fal_keys.MUTATIONS:
+            if match := pattern.fullmatch(path):
+                return Mutation(name, match["project"], match.groupdict().get("job"), status)
     if method == "POST" and film:
         for pattern, name, status in versions.MUTATIONS:
             if match := pattern.fullmatch(path):
@@ -595,6 +603,10 @@ def _payload_ok(route, d, *, hosted=False, ledger=False):
     paid = hosted and _paid_plan(d)
     if route in versions.NAMES:
         return versions.payload_ok(route, d)
+    if route in segments.NAMES:
+        return segments.payload_ok(route, d)
+    if route in fal_keys.NAMES:
+        return fal_keys.payload_ok(route, d)
     if route == "lv-setup-preview":                   # R184 P11: the step's own arguments (the API checks them)
         return keys == {"args"} and type(d["args"]) is dict
     if route == "lv-setup":                           # plus the preview's confirm hash and the attempt ID (P11 kit H2)
@@ -703,10 +715,10 @@ class DurableUpstream(FixedUpstream):
     def mutate(self, method, path, bearer, body, owner_token=None, content_type=None):
         # ChatGPT 5.2.1 High: the adapter must accept exactly the shapes the
         # handler relays (long-video included) with the same no-body rule.
-        spec = _mutation(method, path, long_video=True, ledger=True, setup=True, film=True)
+        spec = _mutation(method, path, long_video=True, ledger=True, setup=True, film=True, clips=True, keys=True)
         if (spec is None or len(body) > _body_limit(spec.name)
                 or (bool(body) != (spec.name not in NO_BODY))
-                or (owner_token is not None and (spec.name not in ("lv-approve", "lv-setup")
+                or (owner_token is not None and (spec.name not in ("lv-approve", "lv-setup", *fal_keys.WITH_OWNER_TOKEN)
                                                  or not _owner_token_ok(owner_token)))
                 or (content_type is not None) != (spec.name in FILE_ROUTES)
                 or (content_type is not None and content_type not in IMAGE_TYPES)):
@@ -903,6 +915,10 @@ def _long_video_receipt(spec, doc, sent, *, ledger=False):
     """Only allowlisted data leaves the owner-only boundary, never echoed prompts."""
     if spec.name in versions.NAMES:
         return versions.receipt(spec.name, doc, sent)
+    if spec.name in segments.NAMES:
+        return segments.receipt(spec.name, spec.job, doc)
+    if spec.name in fal_keys.NAMES:
+        return fal_keys.receipt(spec.name, doc, sent)
     if spec.name in SETUP_ROUTES:
         return _setup_receipt(spec, doc)
     if ledger and spec.name in ("lv-ledger-preview", "lv-approve", "lv-cancel"):
@@ -1012,6 +1028,8 @@ class DurableOwnerGateway(OwnerGateway):
         self.r184_setup = self.r184_ledger and environ.get("STUDIO_ENABLE_R184_SETUP") == "true"
         self.export_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_EXPORT") == "true"
         self.film_versions = self.r184_ledger and environ.get("STUDIO_ENABLE_FILM_VERSIONS") == "true"      # 5.4 part 2
+        self.segments = self.film_versions and environ.get("STUDIO_ENABLE_SEGMENT_LIBRARY") == "true"               # 5.5 (R220)
+        self.fal_keys = self.r184_setup and environ.get("STUDIO_ENABLE_FAL_KEYS") == "true"                # 5.5 (R205)
         self.wake_at_start = environ.get("STUDIO_WAKE_API_AT_START") == "true"                                   # 5.5 (R238)
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
         self.billing_config = billing.settings(environ)
@@ -1028,15 +1046,19 @@ class DurableOwnerGateway(OwnerGateway):
             read_routes += (EXPORT_ROUTE,)
         if self.film_versions:
             read_routes += versions.READS
+        if self.segments:
+            read_routes += segments.READS
+        if self.fal_keys:
+            read_routes += fal_keys.READS
         return routes.match(method, path, query, read_routes=read_routes)
 
     def _video_limit(self, route):
-        return LONG_VIDEO_MAX_BYTES if route.name in (EXPORT_ROUTE.name, versions.FILE.name) else super()._video_limit(route)
+        return LONG_VIDEO_MAX_BYTES if route.name in (EXPORT_ROUTE.name, versions.FILE.name, versions.VIEWING.name, segments.FILE.name) else super()._video_limit(route)
 
     def _video_stream_policy(self, route):
         # ChatGPT ed6f317 Medium 4: the long-video export stops on disconnect and
         # within the same total time Studio allows for this read. One-clip: unchanged.
-        return LONG_VIDEO_STREAM_DEADLINE_S if route.name in (EXPORT_ROUTE.name, versions.FILE.name) else super()._video_stream_policy(route)
+        return LONG_VIDEO_STREAM_DEADLINE_S if route.name in (EXPORT_ROUTE.name, versions.FILE.name, versions.VIEWING.name, segments.FILE.name) else super()._video_stream_policy(route)
 
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:
@@ -1052,11 +1074,19 @@ class DurableOwnerGateway(OwnerGateway):
                 return route.name, 502, "upstream-unexpected"
             await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
             return route.name, 200, "forwarded"
-        if route.name in versions.NAMES:
+        if route.name in versions.NAMES | segments.NAMES:
             try:
-                answer = versions.read(route.name, await asyncio.to_thread(_response_object, response))
+                answer = (versions if route.name in versions.NAMES else segments).read(route.name, await asyncio.to_thread(_response_object, response))
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Video versions unavailable.")
+                return route.name, 502, "upstream-unexpected"
+            await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+            return route.name, 200, "forwarded"
+        if route.name in fal_keys.NAMES:
+            try:
+                answer = fal_keys.read(route.name, await asyncio.to_thread(_response_object, response))
+            except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+                await self._deny(send, 502, "Fal keys unavailable.")
                 return route.name, 502, "upstream-unexpected"
             await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
             return route.name, 200, "forwarded"
@@ -1299,8 +1329,8 @@ class DurableOwnerGateway(OwnerGateway):
             return await super()._handle(scope, receive, send, method)
         if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:
             return await super()._handle(scope, receive, send, method)
-        spec = _mutation(method, path, long_video=self.model_quotes_enabled, ledger=self.r184_ledger, film=self.film_versions,
-                         setup=self.r184_setup)
+        spec = _mutation(method, path, long_video=self.model_quotes_enabled, ledger=self.r184_ledger, film=self.film_versions, clips=self.segments,
+                         setup=self.r184_setup, keys=self.fal_keys)
         if spec is None:
             await self._deny(send, 405, "This Studio action is unavailable.")
             return "projects", 405, "method-refused"
@@ -1330,7 +1360,7 @@ class DurableOwnerGateway(OwnerGateway):
             await self._deny(send, 403, "Access denied.")
             return spec.name, 403, "scope-refused"
         owner_token = h.get(OWNER_TOKEN_HEADER)
-        if (self.r184_ledger and spec.name == "lv-approve") or spec.name == "lv-setup":
+        if (self.r184_ledger and spec.name == "lv-approve") or spec.name in ("lv-setup", *fal_keys.WITH_OWNER_TOKEN):
             if not _owner_token_ok(owner_token):
                 await self._deny(send, 422, "Owner confirmation sign-in is required.")
                 return spec.name, 422, "owner-token-refused"
@@ -1377,7 +1407,7 @@ class DurableOwnerGateway(OwnerGateway):
         if spec.name.startswith("lv-"):
             return await self._forward_mutation(send, spec, method, path, bearer, body, long_video_document=document,
                                                 owner_token=owner_token if (spec.name == "lv-approve" and self.r184_ledger)
-                                                or spec.name == "lv-setup" else None)
+                                                or spec.name in ("lv-setup", *fal_keys.WITH_OWNER_TOKEN) else None)
         return await self._forward_mutation(send, spec, method, path, bearer, body, paid_duration=paid_duration)
 
     async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid_duration=None, long_video_document=None,

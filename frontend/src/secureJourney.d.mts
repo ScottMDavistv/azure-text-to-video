@@ -48,6 +48,11 @@ export type FilmsApi = {
   approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
   describe(quoteId: string, signal?: AbortSignal): Promise<Version>
   check(quoteId: string, versionId: string | null, again: boolean, signal?: AbortSignal): Promise<import('./contentSafety.mjs').FilmCheck>
+  signInAgain(): Promise<string>
+  releaseItem(what: { kind: 'text' | 'image'; item: string; reason: string }, fresh: string, signal?: AbortSignal): Promise<void>
+  beginViewing(quoteId: string, versionId: string | null, item: string, fresh: string, signal?: AbortSignal): Promise<{ id: string; endsAt: string }>
+  viewing(id: string, signal?: AbortSignal): Promise<Blob>
+  releaseFilm(viewingId: string, item: string, reason: string, fresh: string, signal?: AbortSignal): Promise<void>
   words(id: string, signal?: AbortSignal): Promise<Words>
   captions(id: string, signal?: AbortSignal): Promise<Captions>
   stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>
@@ -64,6 +69,7 @@ export function createVideoApi(options: {
   requestTimeoutMs?: number
   studioOneClip?: boolean
   r184Ledger?: boolean
+  freshTokenProvider?: () => Promise<string>
   ownerTokenProvider?: (interactive?: boolean) => Promise<string>
   r184Setup?: boolean
 }): {
@@ -76,6 +82,7 @@ export function createVideoApi(options: {
   ledgerSetupStatus(projectId: string, signal?: AbortSignal): Promise<LedgerSetupStatus>
   ledgerSetupPreview(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, signal?: AbortSignal): Promise<SetupPreview>
   ledgerSetupRun(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal?: AbortSignal): Promise<SetupResult>
+  falKeys(projectId: string): import('./falKeys.mjs').FalKeysApi
   ledgerSetupStop(projectId: string, signal?: AbortSignal): Promise<'stopped' | 'stop_pending_confirmation'>
   longVideoLedgerApprove(projectId: string, quote: BoundQuote, preview: LedgerPreview, signal?: AbortSignal): Promise<'approved' | 'approval_pending_confirmation'>
   longVideoImage(projectId: string, file: File, signal?: AbortSignal): Promise<StoredImage>
@@ -83,6 +90,7 @@ export function createVideoApi(options: {
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
   longVideoPrompts(projectId: string, quoteId: string, signal?: AbortSignal): Promise<OldPrompt[]>
+  segments(projectId: string): import('./filmSegments.mjs').SegmentsApi
   films(projectId: string): FilmsApi
   services(projectId: string): ServicesApi
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>

@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
 import { checkText, createFilmChecks, mayBeSeen } from './contentSafety.mjs'
+import { StudioReleaseFilm } from './StudioRelease'
+import { StudioSegments } from './StudioSegments'
+import type { SegmentsApi } from './filmSegments.mjs'
 import type { FilmCheck, FilmChecks } from './contentSafety.mjs'
 import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, shownVersions, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
@@ -15,8 +18,8 @@ import { StudioOneFile } from './StudioOneFile'
 import { StudioVoice } from './StudioVoice'
 import './StudioPages.css'
 
-type Page = 'new' | 'videos' | 'watch' | 'redo' | 'voice' | 'logo' | 'money'
-const TITLES: Record<Page, string> = { new: 'New video', videos: 'My videos', watch: 'Watch a video', redo: 'Redo some shots', voice: 'Add a voice-over', logo: 'Add a logo', money: 'Money and key' }
+type Page = 'new' | 'videos' | 'clips' | 'watch' | 'redo' | 'voice' | 'logo' | 'money'
+const TITLES: Record<Page, string> = { new: 'New video', videos: 'My videos', clips: 'Saved clips', watch: 'Watch a video', redo: 'Redo some shots', voice: 'Add a voice-over', logo: 'Add a logo', money: 'Money and key' }
 const INNER: readonly Page[] = ['watch', 'redo', 'voice', 'logo']
 const usd = (cents: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100)
 const storage = () => window.localStorage
@@ -33,6 +36,7 @@ function saveFile(blob: Blob, name: string) {
 
 /** What this project has turned on beside the videos themselves. */
 export type StudioExtras = {
+  segments?: SegmentsApi             // 5.5 (R220): shown only when the server says that it is on
   owner: string                      // the signed-in account: what this browser remembers belongs to it alone
   stillSignedIn: () => Promise<boolean>
   films?: FilmsApi
@@ -147,8 +151,8 @@ export function StudioPages(parts: StudioExtras & {
   const held = useCallback((id: string) => hasFilms && versions.off !== true && (versions.versions === null || (safety && !mayBeSeen(checks.get(id)))), [hasFilms, versions, safety, checks])
   const describing = useRef<ReturnType<typeof createDescriptions> | null>(null)
   useEffect(() => {
-    if (ready && versions.versions) describing.current?.feed(ready.split(','), versions.versions, () => watch.current?.refresh())
-  }, [ready, versions.versions])
+    if (ready && versions.versions) describing.current?.feed(ready.split(',').filter(id => !held(id)), versions.versions, () => watch.current?.refresh())
+  }, [ready, versions.versions, held])
 
   useEffect(() => {
     const mine = createPlayer({ publish: setPlayer, describe: versionProblem })
@@ -217,7 +221,7 @@ export function StudioPages(parts: StudioExtras & {
   const building = following && (following.phase !== 'ready' || following.settling) && !(undecided(following.phase) && approval === 'idle')
   const ended = (buildView?.builds ?? []).filter(b => b.phase === 'failed' || b.phase === 'stopped')
   const menu = document.getElementById('studio-menu')
-  const shown = (p: Page) => films || (p !== 'voice' && p !== 'logo')
+  const shown = (p: Page) => p === 'clips' ? versions.segments === true && !!parts.segments : films || (p !== 'voice' && p !== 'logo')
   const later = (p: Page) => versions.off === true && (p === 'voice' || p === 'logo')
   const link = (p: Page) => <button key={p} type="button" className={'nav-item' + (page === p ? ' active' : '') + (INNER.includes(p) ? ' inner' : '')} aria-current={page === p ? 'page' : undefined}
     disabled={(INNER.includes(p) && !rows.length) || later(p)} onClick={() => go(p)}>{TITLES[p]}{later(p) && <span className="studio-later">Not available yet</span>}</button>
@@ -273,7 +277,8 @@ export function StudioPages(parts: StudioExtras & {
       {ended.length > 0 && <details className="studio-card"><summary>Builds that did not finish ({ended.length})</summary>
         <ul>{ended.map(b => <li key={b.id}>{dayTime(b.approvedAt ?? b.closedAt)}: {b.phase === 'stopped' ? 'stopped' : 'did not finish'}</li>)}</ul></details>}
     </>
-  } else if (page === 'money') body = <>{readLedger && stopLedger && services && <StudioServices readLedger={readLedger} stopLedger={stopLedger} services={services} builds={buildView?.builds ?? null} openSetup={openSetup} changed={parts.onRefresh} />}
+  } else if (page === 'clips') body = parts.segments ? <StudioSegments api={parts.segments} nameOf={nameOf} saveFile={saveFile} /> : null
+  else if (page === 'money') body = <>{readLedger && stopLedger && services && <StudioServices readLedger={readLedger} stopLedger={stopLedger} services={services} builds={buildView?.builds ?? null} openSetup={openSetup} changed={parts.onRefresh} />}
     <section className="studio-card">{parts.moneyPanel ?? <p>Reading…</p>}</section>{readKey && <KeyCard read={readKey} openSetup={openSetup} />}</>
   else if (!picked) body = nothing
   else if (page === 'watch') body = <>{picker}<Watch key={picked.id} checks={safety ? checks : null} checkAgain={id => checking.current?.again(id)} title={nameOf(picked.id, picked.at)} about={names.get(picked.id)?.about ?? ''} id={picked.id} at={picked.at} build={picked.build} versions={mine}
@@ -292,7 +297,7 @@ export function StudioPages(parts: StudioExtras & {
   }
   const intro = page === 'voice' || page === 'logo' ? 'The picture stays the same. No shot is rendered again.' : ''
   return <>
-    {menu && createPortal(<>{(['new', 'videos', ...INNER, 'money'] as Page[]).filter(shown).map(link)}
+    {menu && createPortal(<>{(['new', 'videos', 'clips', ...INNER, 'money'] as Page[]).filter(shown).map(link)}
       <button type="button" className="nav-item studio-other" disabled={locked} onClick={parts.onClose}>Other tools</button></>, menu)}
     <header className="studio-head"><h1>{TITLES[page]}</h1><p className="muted">{page === 'new' ? `Project: ${parts.projectName}. Your draft is kept while this screen is open.` : intro}</p></header>
     {waiting.length > 0 && page !== 'voice' && page !== 'logo' && <p role="status">Studio is checking whether your last voice-over or logo was approved. This is decided within about 15 minutes. Nothing is sent twice.</p>}
@@ -339,8 +344,9 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
   const captioned = !!version?.voice?.captions
   const whole = version && (allInOne(version) ? version : versions.find(v => v.one?.from === version.id && v.state === 'ready')) || null       // where the one file is
   const check = checks?.get(version?.id ?? id), closed = checks !== null && !mayBeSeen(check)
+  // no answer about the check (new work is paused, for example): the server alone decides when Play is pressed
   // of a voice-over, each language passes by itself: a finding in one does not hold the others back
-  const blocked = closed && !(check?.state === 'refused' && code !== null && !check.findings.some(r => r.language === code || r.language === null))
+  const blocked = closed && check?.state !== 'waiting' && !(check?.state === 'refused' && code !== null && !check.findings.some(r => r.language === code || r.language === null))
   const keyOf = (v: Version | null, c: Language | null) => v ? 'v:' + v.id + (c ? ':' + c : '') : id
   const key = keyOf(version, code)
   const start = (v: Version | null, c: Language | null) => load(keyOf(v, c), async signal => {
@@ -373,7 +379,10 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
             : blocked && canPlay ? <p>{check?.state === 'refused' ? 'Held back' : check?.state === 'unchecked' ? 'Could not be checked' : 'Being checked'}</p>
             : canPlay ? <button type="button" className="primary" onClick={() => start(version, code)}>Play</button> : <p>Playing is not turned on.</p>}</div>}
         {checks && checkText(check) && <p role="status">{checkText(check)}</p>}
-        {check?.state === 'unchecked' && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
+        {checks && version?.voice && (check?.state === 'passed' || check?.state === 'released') && (code === 'uk' || code === 'sv' || code === 'ar') && <p className="muted">{LANGUAGES[code]}: the words were checked before they were spoken. The sound itself could not be listened to again.</p>}
+        {check?.state === 'refused' && !!check.mayRelease?.length && films && <StudioReleaseFilm key={version?.id ?? id} films={films} quote={id} version={version?.id ?? null} files={check.mayRelease} onReleased={() => checkAgain(version?.id ?? id)} />}
+        {check?.state === 'refused' && check.incomplete && <p className="muted">A part of it could not be checked, so it cannot be released. Checking again renders nothing.</p>}
+        {(check?.state === 'unchecked' || check?.incomplete) && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
         {showing?.notice && <p role="alert">{showing.notice}</p>}
         {code && <div className="studio-choices">
           <label>Voice{' '}<select value={code} onChange={event => { const c = event.target.value as Language; setLanguage(c); if (!closed) start(version, c) }}>

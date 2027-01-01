@@ -698,3 +698,38 @@ A bill above an item's approved maximum is posted in full and sets both stops, a
 shape: nothing of it is approved or sent, also after Resume, until a newer card covers the billed amount.
 
 Order of switching on: writer and collector of 5.5 first, then `LEDGER_PRICE_EXACT=1`, then `LEDGER_PRICE_CARDS`.
+
+## 5.5: lasting coverage (R246), off unless the writer has `LEDGER_COVERAGE`
+
+Fal shows requests and bills for 90 days. The ledger keeps what it showed: one create-only row for each request (`seen:req:`),
+its end (`seenend:`), each bill (`seen:bill:`) and each tagged bill (`seen:tag:`), and for each of the three lists how far it is
+covered since the baseline without a gap (`cov:`). Switched off, `record_coverage` answers `unknown_command` and the read
+`coverage` answers `unknown_read`, as a 5.4.4 writer does, and no such row exists.
+
+| Setting | Value | Meaning |
+|---|---|---|
+| Writer `LEDGER_COVERAGE` | `record` | keeps the record, decides nothing |
+| | `enforce` | activation, Resume, the proof for a lost send and `ready` use the record |
+| Balance reader `LEDGER_COVERAGE` | `both` | sends the lists in the new form, and the old `recon` row as well |
+| | `only` | no longer reads every ID since the baseline on every run |
+| Writer `LEDGER_COVERAGE_RESIDUAL` | `accepted` | ADMIN accepts that a bill later than 89 days cannot be found at Fal |
+
+**`record_coverage`** (collector): `epoch`, `claim`, `gen`, `read`, `facts`; one part of one complete read of one list. `read` is
+`{feed, kind, start, end, part, parts, digest}`; a part holds at most 45 requests or 90 bills. It answers `{state, problem}`:
+`partial`, `complete` or `refused`. Coverage moves only with the last part, in the same transaction, and only if the list is
+exactly the announced one, holds every fact known from its time unchanged, every bill is already in the ledger, and it starts at
+least 2 hours before the end of what is covered. Otherwise `problem` is `gap`, `contradicted`, `conflict`, `bill_not_recorded` or
+`too_many_open`. A part sent again is answered without a write; a missing, changed or reordered part is refused.
+
+**`coverage`** (collector, Api): `{baselineAt, feeds, sweep, problem}`. It names the next read that is wanted. Every read reaches
+back to the oldest open request, the first send of the open plan and the newest fact known, so a list that wrongly comes back
+empty is a contradiction. `sweep` is an old piece to read again for late bills; all of the last 89 days are read again at
+least every 3 days, or nothing new is approved.
+
+With `enforce`, a problem makes `ready` false: an approval or a send is refused with the codes of today (`not_ready`,
+`insufficient_capacity`), and it goes on by itself once the lists are whole again. After a pause of more than 89 days the gap
+can never be closed from Fal; that is ADMIN's decision, never an assumption.
+
+**Order:** writer and balance reader of 5.5; writer `record`; reader `both`; when `coverage` shows no problem, writer `enforce`;
+then reader `only`. **Way back:** reader `both`, one finished run, then writer `record`. The rows stay. The first read must
+happen while the baseline is less than 89 days old (baseline about Dec 22, 2026: before about Mar 20, 2027).

@@ -39,11 +39,15 @@ STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel",
         f"/projects/{P}/film-services/stop"}                    # 5.4.2: voice-overs, translations, logos and looks
 # R184 P11 (12-22): the owner's ledger setup steps, admitted only by the ledger-setup scope.
 SETUP_SCOPE_NAME = "ledger-setup"
+CHECK = "b" * 32                                              # 5.5 (R205): a check of a pasted key
 VERSION_SCOPE_NAME, LOGO = "film-versions", "a" * 64         # 5.4 part 2: its own scope
 IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/treated", f"/projects/{P}/film-descriptions", f"/projects/{P}/film-scripts/parsed", f"/projects/{P}/film-scripts",
-               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions", f"/projects/{P}/film-services/start"}
+               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions", f"/projects/{P}/film-services/start",
+               f"/projects/{P}/film-checks", f"/projects/{P}/content-overrides", f"/projects/{P}/film-viewings", f"/projects/{P}/film-viewings/{Q}/release",
+               f"/projects/{P}/film-segments/{Q}/2/bin", f"/projects/{P}/film-segments/{Q}/2/back"}                   # 5.5
 SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
-IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview"}
+IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview",
+            *(f"/projects/{P}/fal-keys/{x}" for x in ("checks", f"checks/{CHECK}/preview", f"checks/{CHECK}/permit", "save", "discard", "start", "start/preview"))}       # 5.5 (R205)
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev
 # enrollment writes, with concrete IDs.
 ALL_WRITES = {
@@ -102,7 +106,7 @@ def test_route_inventory_matches_the_real_app():
     paths = main.app.openapi()["paths"]
     real = {(m.upper(), p) for p, ops in paths.items() for m in ops if m in ("post", "put", "patch", "delete")}
     concrete = {(m, re.sub(r"\{[a-z_]+\}", "{}", p)) for m, p in real}
-    ours = {(m, re.sub(rf"{P}|{Q}|{J}|{SETUP_STEP}|{LOGO}", "{}", p)) for m, p in ALL_WRITES if not p.startswith("/dev/")}
+    ours = {(m, re.sub(rf"{P}|{Q}|{J}|{SETUP_STEP}|{LOGO}|{CHECK}|(?<=/)2(?=/b)", "{}", p)) for m, p in ALL_WRITES if not p.startswith("/dev/")}
     assert ours == concrete, "a write route was added or removed: update this matrix"
 
 

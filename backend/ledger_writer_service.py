@@ -182,12 +182,13 @@ class WriterConfig:
     audience validated is ``token_audience``, the bare GUID."""
 
     def __init__(self, *, tenant, audience, role_oids, owner_oids, studio_client_id,
-                 account, environment, inventory):
+                 account, environment, inventory, more_roles=()):
         if not _guid(tenant):
             raise ValueError("tenant must be a canonical UUID")
         if not _api_uri(audience):
             raise ValueError("audience must be api://<application id>")
-        if set(role_oids) - set(ALL_ROLES):
+        self.roles = ALL_ROLES + tuple(more_roles)               # 5.5 (R206): the key service's, only with its switch
+        if set(role_oids) - set(self.roles):
             raise ValueError("unknown role in role_oids")
         self.tenant, self.audience, self.token_audience = tenant, audience, audience[6:]
         self.issuer = f"https://login.microsoftonline.com/{tenant}/v2.0"
@@ -204,8 +205,8 @@ class WriterConfig:
         self.account, self.environment, self.entry = account, environment, dict(mine[0])
 
     @classmethod
-    def from_env(cls):
-        return cls(tenant=os.environ["LEDGER_TENANT_ID"], audience=os.environ["LEDGER_AUDIENCE"],
+    def from_env(cls, more_roles=()):
+        return cls(more_roles=more_roles, tenant=os.environ["LEDGER_TENANT_ID"], audience=os.environ["LEDGER_AUDIENCE"],
                    role_oids=json.loads(os.environ["LEDGER_ROLE_OIDS"]),
                    owner_oids=json.loads(os.environ["LEDGER_OWNER_OIDS"]),
                    studio_client_id=os.environ["LEDGER_STUDIO_CLIENT_ID"],
@@ -241,7 +242,7 @@ def app_caller(token, cfg, jwks_client):
     if "scp" in claims:
         raise PermissionDenied("delegated token on the app header")
     roles = claims.get("roles")
-    if not isinstance(roles, list) or len(roles) != 1 or roles[0] not in ALL_ROLES:
+    if not isinstance(roles, list) or len(roles) != 1 or roles[0] not in cfg.roles:
         raise PermissionDenied("exactly one ledger role required")
     role = roles[0]
     if oid not in cfg.role_oids.get(role, frozenset()):
@@ -542,7 +543,7 @@ class Boundary:
 
 
 # ----------------------------------------------------------------------------- app
-def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
+def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=False):
     if (ledger.account, ledger.env) != (cfg.account, cfg.environment):
         raise ValueError("the ledger and the identity config name different accounts")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -606,6 +607,12 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
     @app.get("/healthz")
     def healthz():
         return reply(200, {"ok": True, "protocol": PROTOCOL_VERSION, "inventory": cfg.inventory_digest})
+
+    if key_versions:                            # 5.5 (R206 to R212); off: these names are unknown, as before
+        import sys
+        from ledger_key_writer import attach
+        attach(app, ledger, cfg, jwks_client, svc=sys.modules[__name__], bearer=bearer, this_ledger=this_ledger,
+               off_loop=off_loop, reply=reply)
 
     @app.post("/v1/commands/{name}")
     async def command(name: str, request: Request):

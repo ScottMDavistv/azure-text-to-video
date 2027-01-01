@@ -314,6 +314,9 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     if state is None:
         out.write(json.dumps({"job": "collector", "refused": "collector state not configured"}) + "\n")
         return 5
+    if env.get("LEDGER_COVERAGE") not in (None, "", "both", "only"):          # R246: a wrong value is refused, never "off"
+        out.write(json.dumps({"job": "collector", "refused": "LEDGER_COVERAGE"}) + "\n")
+        return 5
     claim = _Claim(state, owner or uuid.uuid4().hex, clock)
     try:                                               # step-3h4 Low: claim FIRST, before any writer contact
         current, etag = state.load()
@@ -569,10 +572,24 @@ def collector_attest_entry(env, args, *, connect=None, prod=None, out=sys.stdout
     return 0 if result.startswith("attested") else 2
 
 
+def _collector_with_key_versions():
+    import fal_key_jobs
+    from ledger_identity import LedgerConfigError, connect
+    try:
+        fal_key_jobs.switched_on(os.environ)
+        return fal_key_jobs.balance_reader_main(dict(os.environ), connect=connect, production=_production_collector,
+                                                run=collector_main, out=sys.stdout)
+    except (LedgerConfigError, fal_key_jobs.KeyVersionUnknown):
+        sys.stdout.write(json.dumps({"job": "collector", "refused": "key versions"}) + "\n")
+        return 3
+
+
 def main(argv=None):
     job = (argv or sys.argv[1:] or [""])[0]
     if job == "settlement":
         return settlement_main()
+    if job == "collector" and os.environ.get("LEDGER_KEY_VERSIONS", "0") != "0":          # 5.5 (R210); off: as before
+        return _collector_with_key_versions()
     if job == "collector":
         return collector_main(**_production_collector(os.environ))
     if job == "collector-attest":                    # v3 §10.3: owner-started, one challenge

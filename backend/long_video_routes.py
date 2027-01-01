@@ -583,13 +583,17 @@ def _redo_sound(base, body):
     return {"sound": asked}
 
 
+@contextmanager
 def _saved_videos():
-    """The private videos, read only. Without them no clip could be reused."""
+    """The private videos, read only. Without them no clip could be reused. 5.5 (R220): a clip in the bin is not there."""
+    import film_segments
+    import film_version_routes
     import long_video_hosted as hosted
     settings = hosted.export_settings()
     if settings is None:
         raise _problem(422, "redo_base_unavailable")
-    return hosted.open_export_container(settings[0])
+    with hosted.open_export_container(settings[0]) as container:
+        yield film_segments.without_binned(container, os.environ, lambda: film_version_routes._versions_table())
 
 
 def _replacements(body, places):
@@ -840,7 +844,12 @@ def _safe_quote(project_id, quote):
                 if sha256(data).hexdigest() != r.image:                 # the stored picture is named by its own bytes
                     raise cs.SafetyRefused("safety_unavailable")
                 return data
-            return cs.quote_items(quote, picture)
+            def shrink(data):
+                try:
+                    return reference_images.smaller(data)
+                except reference_images.ReferenceRefused:
+                    raise cs.SafetyRefused("safety_unavailable") from None
+            return cs.quote_items(quote, picture, shrink)
     safe(project_id, items)
 
 
@@ -851,7 +860,7 @@ def _r184_call(fn):
     try:
         return fn()
     except SafetyRefused as refused:
-        raise HTTPException(409 if str(refused) in ("content_held", "content_not_checked") else 422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
+        raise HTTPException(409 if str(refused) in ("content_held", "content_not_checked", "viewing_over") else 422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
     except StudioHeld as error:
         code = str(error)
         raise _problem({"confirm_mismatch": 409, "approval_exists": 409, "lane_fenced": 409,
@@ -975,8 +984,8 @@ async def _r184_cancel(project_id, quote_id, request):
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
-def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes):
-    """R184 owner download: (owner id, verified receipt). The owner is proved from the stored quote's
+def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes, held=False):
+    """R184 owner download: (owner id, verified receipt). ``held``: for the private look of R259 alone. The owner is proved from the stored quote's
     project before any ledger or Blob read, and again after the bytes were verified."""
     import ledger_studio
     from ledger_identity import LedgerConfigError
@@ -988,7 +997,8 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
         try:
             client, _ = _r184_deps()
             final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
-            may_be_seen(project_id, lambda: [final["sha256"]], quote.issued_at)
+            if not held:
+                may_be_seen(project_id, lambda: [final["sha256"]], quote.issued_at)
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None

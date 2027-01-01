@@ -23,11 +23,12 @@ import re
 import time
 from uuid import uuid4
 import r184_observability as diag
+from ledger_key_names import with_keys
 from urllib.parse import urlparse
 
 PROTOCOL_VERSION = 3
 _CONTRACT_PATH = os.path.join(os.path.dirname(__file__), "ledger_writer_protocol.json")
-CONTRACT = json.load(open(_CONTRACT_PATH))
+CONTRACT = with_keys(json.load(open(_CONTRACT_PATH)))      # 5.5: the writer knows the added names only with its switch
 COMMANDS = CONTRACT["commands"]
 LIMITS = CONTRACT["limits"]
 LANES = ("one-clip", "long-video")

@@ -49,6 +49,7 @@ def finishing(studio, patch, folder):
     import test_r54_part3 as three
     for k, v in {**three.RATES, **three.SERVICES, "STUDIO_FINISHING_PREVIEW_MICRO": "2000000", "STUDIO_FINISHING_DAILY_MICRO": "20000000"}.items():
         two.ENV[k] = v
+    patch.setenv("STUDIO_SEGMENT_LIBRARY", "1")                 # 5.5 (R220)
     films = two.Studio54(studio, patch, Path(folder), film=False)
 
     class Azure(three.Azure):
@@ -66,23 +67,31 @@ def content_check(films, patch):
     import content_safety as cs
     import long_video_routes as lv
     import test_r55_content_safety as made
-    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000"}
+    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000", "STUDIO_SAFETY_OVERRIDE": "1"}
     for k, v in env.items():
         patch.setenv(k, v)
     films.env.update(env)
     azure, conf = made.Azure(), cs.settings(env)
     store, client = cs.Store(films.table, clock=films.s.clock), cs.Client(conf, lambda: "synthetic", azure)
     patch.setattr(lv, "_safety", lambda project: (store, client, conf))
-    films.says = "fine"
+    films.says, films.fresh = "fine", 0
+    import fresh_sign_in
 
-    def inspect(project, sha, frames, sound, seconds, language):
+    def proven(project, headers):
+        if films.fresh < 1:
+            raise fresh_sign_in.NotFresh("sign_in_not_new")
+        films.fresh -= 1
+        return films.s.bearers[headers["authorization"]]
+    patch.setattr(fresh_sign_in, "proven", proven)
+
+    def inspect(project, sha, frames, sound, seconds, language, said):
         azure.broken = (503, b"") if films.says == "down" else None
         bad = made.BAD.encode() if films.says == "violence" else b""
         try:
-            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
+            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, script=said, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
         finally:
             azure.broken = None
-    films.also = {"inspect": inspect, "safety": lambda project, items: cs.check(items, project=project, store=store, client=client, conf=conf)}
+    films.also = {"inspect": inspect, "safety": lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed)}
 
 
 class Demo:
@@ -135,9 +144,12 @@ class Demo:
         if method == "POST" and path in ("/projects/demo-check-fine", "/projects/demo-check-down", "/projects/demo-check-violence"):
             self.films.says = path.rpartition("-")[2]                 # what the next look at a finished video finds
             return reply({"ok": True})
+        if (method, path) == ("POST", "/projects/demo-sign-in-again"):
+            self.films.fresh = 2                                       # a shot's prompt is checked alone and with the shared look
+            return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and "/content-overrides" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -154,22 +166,22 @@ class Demo:
     def relayed(self, method, path, body, got):
         """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
         from studio_durable_gateway import app as gateway
-        from studio_durable_gateway import versions
+        from studio_durable_gateway import segments, versions
         if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
             detail = got.json().get("detail")
             code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
-            return json.dumps({"detail": gateway.REFUSED, **({k: detail[k] for k in ("code", "line", "shot") if k in detail} if code else {})}).encode()
-        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path):
+            return json.dumps({"detail": gateway.REFUSED, **({k: detail[k] for k in ("code", "line", "shot") if k in detail} if code else {}), **(gateway._where(detail.get("where")) if code in ("content_refused", "content_unchecked") else {})}).encode()
+        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path) or versions.VIEWING.pattern.fullmatch(path) or segments.FILE.pattern.fullmatch(path):
             return got.content
         doc = got.json()
         if method == "GET":
             build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
-            film = next((r for r in (*versions.READS, versions.SERVICES) if r.pattern.fullmatch(path)), None)
-            doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
+            film = next((r for r in (*versions.READS, versions.SERVICES, *segments.READS) if r.pattern.fullmatch(path)), None)
+            doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else (segments if film.name in segments.NAMES else versions).read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
                    gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True, film=True)
+            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True, film=True, clips=True)
             picture = spec is not None and spec.name in gateway.FILE_ROUTES            # 5.4: the body is the picture itself
             sent = json.loads(body) if body and not picture else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):

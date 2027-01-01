@@ -4,10 +4,11 @@ import './StudioStart.css'
 const SLOW_MS = 8000
 
 /** 5.4.2: what Studio shows before a project is open. It starts nothing and has no form. */
-export default function StudioStart({ signedIn, projects, failed, waking = false, retry, open }: {
+export default function StudioStart({ signedIn, projects, failed, ask = false, waking = false, retry, open }: {
   signedIn: boolean
   projects: { id: string; name: string }[] | null
   failed: boolean
+  ask?: boolean                     // 5.5 (R161): not a failure; Microsoft wants one more press
   waking?: boolean
   retry: () => void
   open: (id: string) => void
@@ -18,6 +19,10 @@ export default function StudioStart({ signedIn, projects, failed, waking = false
       {!signedIn ? <>
         <h1 id="studio-start-title">Sign in to open Studio</h1>
         <p>Select <strong>Sign in with Microsoft</strong> at the top of the page.</p>
+      </> : failed && ask ? <>
+        <h1 id="studio-start-title">One more step</h1>
+        <p role="status">Microsoft asks you to confirm that Studio may read your projects. This is needed once.</p>
+        <button type="button" className="primary" onClick={retry}>Continue</button>
       </> : failed ? <>
         <h1 id="studio-start-title">Your projects could not be loaded</h1>
         <p role="alert">Nothing was changed. Your videos are not affected.</p>

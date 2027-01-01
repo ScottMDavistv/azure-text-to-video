@@ -60,7 +60,7 @@ def test_kinds_tones_texts_and_sizes(browser):
 
 
 def test_the_content_checks_words(browser):
-    assert set(browser["safety"]) <= gw.LV_REASON_CODES and set(browser["safety"]) <= gwv._ENDED
+    assert set(browser["safety"]) <= gw.LV_REASON_CODES and set(browser["safety"]) - {"picture_too_large_to_check"} <= gwv._ENDED          # a picture never ends a version
     for category, name in cs.SHOWN.items():
         row = {"field": "shot", "number": 1, "language": None, "category": name, "level": cs.REFUSED_FROM[category]}
         assert gw._where([row])

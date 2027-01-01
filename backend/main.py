@@ -51,6 +51,12 @@ from long_video_routes import router as long_video_router
 app.include_router(long_video_router)
 from film_version_routes import router as film_version_router
 app.include_router(film_version_router)
+from film_segment_routes import router as film_segment_router
+app.include_router(film_segment_router)
+from fal_key_routes import router as fal_key_router
+app.include_router(fal_key_router)
+from film_override_routes import router as film_override_router
+app.include_router(film_override_router)
 from long_video_routes import reference_router
 app.include_router(reference_router)
 

@@ -552,6 +552,7 @@ class Ledger:
             raise ValueError("coverage")
         self.coverage = coverage             # 5.5 (R246): None: as 5.4.4; "record": kept; "enforce": also decides
         self.residual_accepted = residual_accepted is True      # ADMIN's decision about bills later than Fal can show
+        self.read_keys_end = None          # 5.5 (R212): with key versions on, the end dates of the keys in use
         self.cards = cards                   # 5.5 (R248): ``price_cards``, or None: no card is asked for
 
     # ------------------------------------------------------------------ storage
@@ -3206,7 +3207,7 @@ class Ledger:
         return {"approvedRender": scope["approvedRender"] if scope else None,
                 "policyDigest": self._policy_digest(scope) or None, "acceptedAt": row["at"] if row else None,
                 "format54At": acct.get("format54At") or None,
-                "readKeysEndAt": acct.get("readKeysEndAt") or None}
+                "readKeysEndAt": (self.read_keys_end() if self.read_keys_end else acct.get("readKeysEndAt")) or None}
 
     def read_freeze(self, caller):
         self._role(caller, ROLE_COLLECT, ROLE_API)

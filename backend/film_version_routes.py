@@ -16,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 import content_safety as cs
 import film_logo as fl
+import film_segments
 import film_versions as fv
 import film_voice as voice
 import film_words
@@ -553,16 +554,21 @@ async def check_film(project_id: UUID, request: Request):
             made, files, source = datetime.fromisoformat(v["endedAt"]), _films_of(v), v["settings"]["one"]["from"] if v["kind"] == "one" else v["id"]
 
         def answer(state, findings=()):
-            return {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+            out = {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+            if state == "refused" and os.environ.get("STUDIO_SAFETY_OVERRIDE") == "1":          # R259: what ADMIN may look at and release
+                out["incomplete"] = any(s and s["state"] == safety.REFUSED and not safety.final(s) for s, _ in seen)
+                out["may_release"] = [{"item": f[2], "language": f[3]} for f in files if checks.may_be_released(pid, f[2])]
+            return out
         if made < safety.since(os.environ):
             return answer("before")
         seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
-        if held := [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]:
+        held = [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]
+        if held and not (doc["again"] and any(s and s["state"] == safety.REFUSED and not safety.final(s) for s, _ in seen)):
             return answer("refused", held)
-        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or s["state"] != safety.PASSED)]
+        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or not safety.final(s))]
         if not open_:
             return answer("released" if any(free for _, free in seen) else "passed")
-        unsure = any(s is not None for s, free in seen if not free and (s is None or s["state"] != safety.PASSED))
+        unsure = any(s is not None for s, free in seen if not free and (s is None or not safety.final(s)))
         settings = {"check": {"version": source, "files": [{"name": n, "size_bytes": size, "sha256": sha, "language": code} for n, size, sha, code in open_]}}
         for n in range(1, LOOKS_AT_MOST + 1):
             vid = str(uuid5(NAMESPACE_URL, f"film-check:{safety.POLICY}:{pid}:{doc['quote_id']}:{doc['version_id']}:{n}"))
@@ -659,6 +665,7 @@ async def list_versions(project_id: UUID, request: Request):
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
         out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner) if v["kind"] != "check"], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
         out |= {"safety": True} if cs.since(os.environ) is not None else {}
+        out |= {"segments": True} if film_segments.on(os.environ) else {}              # 5.5 (R220): Studio shows the page "Saved clips"
         return out | ({"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else {}) | ({"tones": {c: tones_on() for c in sorted(voice.TONED)}} if hd_on(limits) and tones_on() else {}) | ({"one_file": True} if one_file_on() else {}) \
             | ({"prices": {"film": fv.MAX_RUNS["film"] * limits.run}} if os.environ.get("STUDIO_FILM_PRICES") == "1" else {})     # 5.5 (R241): an estimate for the page; only a preview can be approved
     return JSONResponse(await _run(read), headers=_NO_STORE)
