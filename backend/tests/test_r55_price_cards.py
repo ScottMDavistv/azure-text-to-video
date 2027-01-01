@@ -638,11 +638,15 @@ def test_a_selection_that_changes_during_an_approval_holds_nothing(make, what, w
 @pytest.mark.parametrize("at, why", [
     (None, "approval_time_unknown"), ("2026-12-31T00:00:00Z", "approval_time_unknown"), (0, "approval_time_unknown"),
     (datetime(2020, 1, 1), "approval_time_unknown"), (datetime(2099, 1, 1, tzinfo=timezone.utc), "approval_stored_late"),
-    (datetime(2020, 1, 1, tzinfo=timezone.utc), None)])
+    (datetime(2020, 1, 1, tzinfo=timezone.utc), "approval_time_unknown"),      # from before the approval was decided: not its time
+    ("decided", None), ("decided - 5 s", None), ("decided - 6 s", "approval_time_unknown"), ("end - 1 us", None), ("end", "approval_stored_late")])
 def test_only_a_whole_time_with_its_zone_counts_and_the_log_says_which(make, monkeypatch, at, why):
     s, q = approved(make)
     item, key = s.w.row(f"item:{q['quote_id']}:000"), next(k for k in s.w.table.rows if k[1].startswith("basis:"))
-    said = []
+    said, row = [], s.w.table.rows[key]
+    decided, end = L._utc(row["decidedAt"]), L._utc(row["validUntil"])
+    at = {"decided": decided, "decided - 5 s": decided - timedelta(seconds=5), "decided - 6 s": decided - timedelta(seconds=6),
+          "end - 1 us": end - timedelta(microseconds=1), "end": end}.get(at, at)
     monkeypatch.setattr(L, "_diag", lambda event, **f: said.append(f))
     s.w.table.times[key] = at
     assert s.w.ledger._committed_in_time(item) is (why is None)
