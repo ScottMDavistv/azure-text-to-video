@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from urllib.parse import urlencode
 
-from fal_capacity_ledger import spec_digest, valid_price
+from fal_capacity_ledger import COVERAGE_PART, spec_digest, valid_price
 from ledger_inventory import SYNTHETIC_PREFIX
 from ledger_worker import valid_fal_key
 
@@ -62,6 +62,7 @@ FEED_MAX_RANGE = timedelta(days=89)
 RATE_LIMIT_WAIT = 6                          # seconds before the single retry of a Fal 429          # Fal caps a billing-events / requests date range at 90 days
 UNFINISHED_LOOKBACK = timedelta(hours=24)
 TAG_KEY = "vr-op"
+COVERAGE_SWEEP_EVERY = 10                    # runs between two old pieces that are read again (R246)
 BUDGET_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_DIGITS = 30                       # a number with more significant digits is not accepted
@@ -367,12 +368,15 @@ class FalEvidenceSource:
         self.shapes = shapes
         self.diagnostics = {}
         self.context = None          # protocol v3: the writer's ``freeze`` read, set by the runner per tick
+        self.coverage = None         # 5.5 (R246): the writer's ``coverage`` read, set by the runner per tick; None: off
+        self.coverage_only = False   # the writer decides by it: the list of every ID since the baseline is not read any more
+        self.coverage_reads = []     # what this tick read for it: [(feed, kind, start, end, facts)]
         self.tag_floor = None        # 5.3: the writer's ``tag_floor`` read, set by the runner per tick
 
     # ------------------------------------------------------------------ one tick
     def rows(self, epoch, next_generation, deadline=None):
         now = self.clock()
-        self.diagnostics = {}
+        self.diagnostics, self.coverage_reads = {}, []
         self._plan_tick(now, next_generation)
         try:
             self.reader.begin(deadline)
@@ -390,11 +394,12 @@ class FalEvidenceSource:
             out = [self._obs(epoch, next_generation, now, ok=currency == "USD" and balance_nano is not None,
                              fp=fp, balance_nano=balance_nano, currency=currency, prices=prices)]
             window = self._tag_window(now, next_generation)
-            out += self._bills(now - window, now)
+            out += self._bills(min([now - window] + self._coverage_from("bill", now)), now)
             out += self._tags(now - window, now)
             out.append(self._quiet(now))
             if self.context is not None:
                 out += self._v3_rows(epoch, next_generation, now)
+                out += self._coverage(now, next_generation)
                 # the tick's last row: commits only if every earlier batch of this tick committed
                 out.append({"kind": "tick", "key": f"d-{int(epoch)}-g{int(next_generation)}", "epoch": int(epoch),
                             "gen": int(next_generation),
@@ -405,6 +410,7 @@ class FalEvidenceSource:
             self.diagnostics["fal429Retries"] = getattr(self.reader, "diagnostics_429", 0)
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
+                self.coverage_reads = []
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             return out
         finally:
@@ -434,6 +440,8 @@ class FalEvidenceSource:
                 bill.append(_utc(ctx[field]))
                 if field != "baselineAt":
                     req.append(_utc(ctx[field]))
+        bill += self._coverage_from("bill", now) + self._coverage_from("tag", now)
+        req += self._coverage_from("req", now)
         floor = now - FEED_MAX_RANGE
         self._bill_start = max(min(bill), floor)
         self._req_start = max(min(req), floor)
@@ -449,6 +457,58 @@ class FalEvidenceSource:
         if not ok:
             raise value
         return value
+
+    def _coverage_from(self, feed, now):
+        """[where the writer wants this list read from], or [] while coverage is off. Never further back than Fal answers."""
+        want = ((self.coverage or {}).get("feeds") or {}).get(feed)
+        return [max(_utc(want["from"]), now - FEED_MAX_RANGE)] if want else []
+
+    def _coverage(self, now, generation):
+        """R246: the three lists as facts, from this tick's own reads, and every ``COVERAGE_SWEEP_EVERY`` runs one old piece of
+        one list again. A list that cannot be read whole is left out, so its coverage does not move. Returns the evidence rows
+        of bills found in an old piece; the writer wants each bill in the ledger first."""
+        if not self.coverage:
+            return []
+        sweep, rows = self.coverage.get("sweep"), []
+        wanted = [(f, "recent", s, now) for f in COVERAGE_PART for s in self._coverage_from(f, now)]
+        # overdue after a pause: one piece every run, so the whole round takes about an hour and not half a day
+        if sweep and (generation % COVERAGE_SWEEP_EVERY == 2 or self.coverage.get("problem") == "not_read_again"):
+            wanted.append((sweep["feed"], "sweep", max(_utc(sweep["from"]), now - FEED_MAX_RANGE), _utc(sweep["to"])))
+        for feed, kind, start, end in wanted:
+            try:
+                self.coverage_reads.append((feed, kind, start, end, self._facts(feed, start, end, exact=kind == "sweep")))
+                if (feed, kind) == ("bill", "sweep"):
+                    rows += self._bills(start, end)
+            except (ReadFailed, KeyError, TypeError, ValueError):
+                self.diagnostics.setdefault("uncovered", []).append(f"{feed}:{kind}")
+        return rows
+
+    def _facts(self, feed, start, end, *, exact):
+        """One of Fal's lists as sorted facts inside [start, end), in the writer's form (``record_coverage``)."""
+        facts = {}
+        if feed == "req":
+            for r in self._request_items(start, end, exact=exact):
+                sent, ended, status = _ts(r.get("sent_at")), r.get("ended_at"), r.get("status_code")
+                if sent is None or (ended is not None and _ts(ended) is None):
+                    raise ReadFailed("request times")
+                if start <= sent[0] < end:
+                    fact = [sent[1], r["request_id"], r["request_id"], r["endpoint_id"], _ts(ended)[1] if ended is not None else "",
+                            str(status) if type(status) is int and ended is not None else ""]
+                    if facts.setdefault(r["request_id"], fact) != fact:
+                        raise ReadFailed("request listed twice")
+            return sorted(facts.values())
+        for e, (rid, endpoint, ts) in self._events("billed" if feed == "bill" else "tagged-billed", start, end):
+            if not UUID.fullmatch(rid):
+                raise ReadFailed("billed identity")
+            if feed == "bill":
+                key, value = self._bill_key(e, rid, endpoint, ts), str(self._amount(e.get("cost_estimate_nano_usd")))[:200]
+            else:
+                value = (e.get("tags") or {}).get(TAG_KEY)
+                if not value:
+                    continue
+                key = "tag-" + hashlib.sha256(json.dumps([rid, endpoint, ts, value]).encode()).hexdigest()[:40]
+            facts[key] = [ts, key, rid, endpoint, value, ""]
+        return sorted(facts.values())
 
     def _shared(self, start, end, first):
         return getattr(self, "_tick_now", None) is not None and end == self._tick_now and first is not None \
@@ -626,16 +686,19 @@ class FalEvidenceSource:
             return []                                                # nothing from a failed window
         rows, seen = [], set()
         for e, (rid, endpoint, ts) in events:
-            ident = json.dumps([rid, endpoint, ts] + [self._canon_field(e.get(f)) for f in
-                               ("quantity", "unit", "unit_price", "percent_discount", "cost_estimate_nano_usd")],
-                               separators=(",", ":"))
-            key = "bill-" + hashlib.sha256(ident.encode()).hexdigest()[:40]
+            key = self._bill_key(e, rid, endpoint, ts)
             if key in seen:
                 continue                                              # an exact copy
             seen.add(key)
             rows.append({"kind": "bill", "key": key, "request_id": rid, "accountFp": self.account, "env": self.env,
                          "endpoint_id": endpoint, "cost_estimate_nano_usd": self._amount(e.get("cost_estimate_nano_usd"))})
         return rows
+
+    def _bill_key(self, e, rid, endpoint, ts):
+        ident = json.dumps([rid, endpoint, ts] + [self._canon_field(e.get(f)) for f in
+                           ("quantity", "unit", "unit_price", "percent_discount", "cost_estimate_nano_usd")],
+                           separators=(",", ":"))
+        return "bill-" + hashlib.sha256(ident.encode()).hexdigest()[:40]
 
     @staticmethod
     def _canon_field(v):
@@ -827,7 +890,7 @@ class FalEvidenceSource:
                 rows.append(dict(kind="corr", key=f"c-{ctx['freezeId']}-{scan}-g{gen}", scopeKey=ctx["scopeKey"],
                                  freezeId=ctx["freezeId"], epoch=int(epoch), gen=int(gen), scanType=scan,
                                  readStatus=status, count=count, windowStart=start, windowEnd=_iso(now), **base))
-        if ctx.get("baselineAt"):
+        if ctx.get("baselineAt") and not (self.coverage and self.coverage_only):
             status, req_ids, bill_ids = "read", [], []
             try:
                 begin = _utc(ctx["baselineAt"])

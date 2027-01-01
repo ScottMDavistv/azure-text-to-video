@@ -1107,7 +1107,7 @@ def test_contract_fixture_matches_the_code():
     import ledger_writer_service as svc
     c = _contract()
     names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane", svc._shots: "shots",
-             svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows",
+             svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows", svc._facts: "coverage_facts",
              svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
     assert c["protocol"] == svc.PROTOCOL_VERSION
     assert set(c["commands"]) == set(svc.COMMANDS)

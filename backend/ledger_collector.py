@@ -93,6 +93,30 @@ def batches(rows, size=None, epoch=0, max_bytes=None):
     return out
 
 
+def cover(client, reads, *, epoch, claim, gen, before_call):
+    """R246: each complete read of one of Fal's lists, in parts. Returns {"feed:kind": how it ended}. Nothing here stops the run:
+    a list that is refused or not confirmed just stays uncovered, and the next run reads from there. The same part is sent
+    again only after an unclear answer; the writer answers a part it already has without writing."""
+    from fal_capacity_ledger import COVERAGE_PART, coverage_digest
+    ended = {}
+    for feed, kind, start, end, facts in reads:
+        size = COVERAGE_PART[feed]
+        chunks = [facts[i:i + size] for i in range(0, len(facts), size)] or [[]]
+        digest, how = coverage_digest([f[0] + ":" + f[1] for f in facts]), "unconfirmed"
+        for n, chunk in enumerate(chunks, 1):
+            read = {"feed": feed, "kind": kind, "start": start.isoformat(), "end": end.isoformat(), "part": n, "parts": len(chunks), "digest": digest}
+            for _ in range(MAX_TRIES_PER_BATCH):
+                before_call()                                  # raises if this run no longer owns the claim
+                o = client.command("record_coverage", {"epoch": epoch, "claim": claim, "gen": gen, "read": read, "facts": chunk})
+                if o.kind in (COMMITTED, REFUSED):
+                    break
+            how = o.result["problem"] or o.result["state"] if o.kind == COMMITTED else o.code if o.kind == REFUSED else "unconfirmed"
+            if o.kind != COMMITTED:
+                break
+        ended[f"{feed}:{kind}"] = how
+    return ended
+
+
 def publish(client, epoch, rows, *, claim, before_retry=None, size=None, max_bytes=None):
     recorded = 0
     for index, batch in enumerate(batches(list(rows), size, epoch, max_bytes)):   # all split before sending

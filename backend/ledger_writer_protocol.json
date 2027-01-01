@@ -462,6 +462,21 @@
     "Ledger.AdoptLong"
    ]
   },
+  "record_coverage": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "claim": "nano",
+    "epoch": "nano",
+    "facts": "coverage_facts",
+    "gen": "int",
+    "read": "object"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
   "record_cutover": {
    "executionId": false,
    "optional": {
@@ -865,6 +880,7 @@
  ],
  "nullableReads": [
   "activation",
+  "coverage",
   "fence",
   "freeze",
   "open_challenge",
@@ -1087,6 +1103,12 @@
    "purpose",
    "state"
   ],
+  "coverage": [
+   "baselineAt",
+   "feeds",
+   "problem",
+   "sweep"
+  ],
   "fence": [
    "approvalId",
    "outstanding",
@@ -1235,6 +1257,12 @@
    "renderDigest": "sha256",
    "snapshot": "object",
    "state": "enum:open|used|superseded|expired"
+  },
+  "coverage": {
+   "baselineAt": "iso",
+   "feeds": "object",
+   "problem": "str?",
+   "sweep": "object?"
   },
   "fence": {
    "approvalId": "str",
@@ -1481,6 +1509,18 @@
     "Ledger.Api",
     "Ledger.Collect",
     "Ledger.DispatchLong"
+   ]
+  },
+  "coverage": {
+   "fields": [
+    "baselineAt",
+    "feeds",
+    "problem",
+    "sweep"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect"
    ]
   },
   "fence": {
@@ -1835,6 +1875,10 @@
   "record_archive": {
    "archived": "true"
   },
+  "record_coverage": {
+   "problem": "str?",
+   "state": "enum:partial|complete|refused"
+  },
   "record_final": {
    "recorded": "true"
   },
@@ -1938,6 +1982,10 @@
   ],
   "record_archive": [
    "archived"
+  ],
+  "record_coverage": [
+   "problem",
+   "state"
   ],
   "record_final": [
    "recorded"
