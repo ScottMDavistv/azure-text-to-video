@@ -237,6 +237,51 @@ async def discard(project_id: UUID, request: Request):
     return await _run(project_id, request, run, keys=({"purpose", "version", "confirm"}, set()))
 
 
+_RECORD = {"id": 400, "name": 60, "status": 20, "startTime": 40, "endTime": 40}
+
+
+def _record(body):
+    """Azure's own words about one run, as ADMIN copied them: five short texts. What they mean is judged by the ledger alone."""
+    r = body["record"]
+    _need(type(r) is dict and set(r) == set(_RECORD) and all(type(v) is str and 0 < len(v) <= _RECORD[k] for k, v in r.items()))
+    return {"record": r}
+
+
+def _receipt(body):
+    _need(type(body["receipt"]) is str and SHA.fullmatch(body["receipt"]))
+    return {"receipt": body["receipt"]}
+
+
+@router.post("/{project_id}/fal-keys/runs/preview")
+async def run_end_preview(project_id: UUID, request: Request):
+    """R211: a run that died without a word keeps an old key on. What ADMIN confirms after looking at exactly that run in Azure."""
+    def run(client, body):
+        got = _told(client.read("key_run_end_values", _record(body)))
+        return {"execution": got["values"]["record"]["name"], "status": got["values"]["record"]["status"], "endedAt": got["values"]["record"]["endTime"], "confirm": got["confirm"]}
+    return await _run(project_id, request, run, keys=({"record"}, set()))
+
+
+@router.post("/{project_id}/fal-keys/runs/close")
+async def run_end(project_id: UUID, request: Request):
+    token = request.headers.get("x-ledger-owner-token")
+    return await _run(project_id, request, lambda client, body: _told(client.command("key_run_end", _record(body), owner_headers=_confirmed(body, token))),
+                      keys=({"record", "confirm"}, set()))
+
+
+@router.post("/{project_id}/fal-keys/handover/preview")
+async def handover_preview(project_id: UUID, request: Request):
+    """R211: the last step of the set-up, once: the install's receipt, which shows that every older run of the jobs had ended."""
+    return await _run(project_id, request, lambda client, body: {"confirm": _told(client.read("key_handover_values", _receipt(body)))["confirm"]},
+                      keys=({"receipt"}, set()))
+
+
+@router.post("/{project_id}/fal-keys/handover")
+async def handover(project_id: UUID, request: Request):
+    token = request.headers.get("x-ledger-owner-token")
+    return await _run(project_id, request, lambda client, body: _told(client.command("key_handover", _receipt(body), owner_headers=_confirmed(body, token))),
+                      keys=({"receipt", "confirm"}, set()))
+
+
 @router.post("/{project_id}/fal-keys/unclear/preview")
 async def close_preview(project_id: UUID, request: Request):
     """A save whose answer was lost and that no job has found: what ADMIN confirms after looking in Azure."""

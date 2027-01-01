@@ -71,7 +71,7 @@ $Reader = '4633458b-17de-408a-b874-0445c86b69e6'                # Azure's built-
 $Needs = [ordered]@{ 'STUDIO_FAL_RENDER_SECRET_VERSION' = 'STUDIO_FAL_RENDER_SECRET_NAME'; 'STUDIO_FAL_BILLING_SECRET_VERSION' = 'STUDIO_FAL_BILLING_SECRET_NAME'; 'STUDIO_FAL_REQUESTS_SECRET_VERSION' = 'STUDIO_FAL_REQUESTS_SECRET_NAME'
                      'STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION' = 'STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME'; 'STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION' = 'STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME' }
 $OldJobs = @('job-v501-prod-render', 'job-v501-prod-settlement', 'job-r51-api-probe')
-$CheckSha = 'c77804657bb1f6876e5c9c104c6874e1def7bd5c6c1399906f871a622c58846d'                                            # check.py, next to this file
+$CheckSha = '83112d7c502240931fc67f486220f968916a05be5b14d7aef7e917c8f23648d4'                                            # check.py, next to this file
 $Asked = [ordered]@{ 'job-r184-collector' = @('billing', 'requests'); 'job-r184-adopter' = @('clip'); 'job-r184-lane-long' = @('render') }
 $Stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
 $Guid = '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'

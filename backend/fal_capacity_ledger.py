@@ -1397,6 +1397,7 @@ class Ledger:
 
     bind_sends = False                                   # 5.5 (R211): ledger_key_writer.attach
 
+    _key_sending = None                        # 5.5 (R211): as below; which loaded key a send uses
     _key_stamp = None                          # 5.5 (R211): set only while the writer knows key versions
 
     def _key_may_return(self, acct, act):
@@ -1996,7 +1997,7 @@ class Ledger:
         stored = {"state": SENDING, "authorizationIssued": True}
         self._finish(acct, [
             self._upd(att, state=SENDING, sendingAt=_iso(self.clock()),
-                      **({"activationId": acct["activationId"], "vaultVersion": vault_version, "keyIdFp": key_id_fp} if pilot and self.bind_sends else {})),
+                      **({"activationId": acct["activationId"], "vaultVersion": vault_version, "keyIdFp": key_id_fp, **(self._key_sending(caller, vault_version, key_id_fp) if self._key_sending else {})} if pilot and self.bind_sends else {})),
             self._upd(item, sent=True),
             self._upd(lane, inflight=attempt_key),
             self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),
