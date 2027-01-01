@@ -408,6 +408,60 @@ def test_switched_off_the_times_are_those_of_5_4_4(make):
     assert s.fal.posts == 1
 
 
+# ------------------------------------------------------------------ second look, 8 and 9: a renewed card, and work from before cards
+def first(s):
+    (c,) = s.w.ledger.cards.values()
+    return {k: v for k, v in c.items() if k != "digest"}
+
+
+@pytest.mark.parametrize("usd", ["0.10", "0.12"])
+def test_a_card_renewed_beside_the_old_one_lets_a_video_finish_and_prices_the_next(make, usd):
+    s, q = approved(make)
+    old = first(s)
+    s.w.ledger.cards = cards(old, card(s.clock, usd=usd, checked=0))
+    mine, new = s.w.ledger._card("happywan-720p-5s", s.w.row(f"item:{q['quote_id']}:000")["priceCard"]), s.w.ledger._card("happywan-720p-5s")
+    assert mine is not None and mine["digest"] != new["digest"] and new["usdPerUnit"] == usd
+    assert until(s, q["quote_id"], ("ready", "failed", "stopped"), 240)["phase"] == "ready" and s.fal.posts == 2
+    s.minutes(10)
+    nxt = s.quote()
+    got = s.preview(nxt).json()
+    assert got["values"]["prices"]["happywan-720p-5s"]["card"] == new["digest"]
+
+
+def test_the_order_of_two_cards_does_not_matter_and_a_third_or_a_twin_is_refused(make):
+    clock = make(shots=2, seconds=5).clock
+    a, b, c = card(clock, checked=-3), card(clock, checked=-2), card(clock, checked=-1)
+    assert cards(a, b) == cards(b, a)
+    for bad in ((a, b, c), (a, c, b), (a, a), (a, {**a, "usdPerUnit": "0.11"})):
+        with pytest.raises(ValueError, match="doubled"):
+            cards(*bad)
+
+
+def test_when_its_own_card_has_ended_a_newer_one_does_not_take_its_place(make):
+    s, q = approved(make)
+    both = cards(first(s), card(s.clock, checked=0))
+    own = s.w.row(f"item:{q['quote_id']}:000")["priceCard"]
+    s.w.ledger.cards = {k: {**v, "expiresAt": s.clock().isoformat()} if v["digest"] == own else v for k, v in both.items()}
+    for _ in range(2):
+        s.collector()
+        s.lane()
+    assert s.fal.posts == 0 and s.w.row(f"item:{q['quote_id']}:000")["state"] == "paused_price"
+
+
+@pytest.mark.parametrize("usd, estimate, sent", [("0.15", 0.10, 2), ("0.15", 0.12, 0)])
+def test_work_from_before_cards_is_measured_by_fals_own_figures(make, usd, estimate, sent):
+    s = switched_on(make)
+    new = s.w.ledger.cards
+    s.w.ledger.cards = None
+    s.collector()
+    q = s.quote()
+    assert s.build(q, s.preview(q).json()).json()["state"] == "approved"
+    assert "priceCard" not in s.w.row(f"item:{q['quote_id']}:000") and new
+    s.w.ledger.cards, s.estimate = cards(card(s.clock, usd=usd)), estimate
+    s.minutes(20)
+    assert s.fal.posts == sent
+
+
 # ------------------------------------------------------------------ what the collector says
 @pytest.mark.parametrize("say", [False, True])
 @pytest.mark.parametrize("supported", [False, True])

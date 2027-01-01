@@ -706,6 +706,9 @@ A bill above an item's approved maximum is posted in full and sets both stops, a
 with and without a card, as soon as cards are or ever were in use (`priceCardsUsed` on the account): nothing of it is approved or
 sent, also after Resume and also without cards, until a newer card covers the billed amount.
 
-Change or remove cards only while no video is being built. One that is being built waits for its card until its cutoff.
+**Renewing a card:** put the new card beside the old one in `LEDGER_PRICE_CARDS` (at most two of one kind, checked at different
+times). New approvals take the newest valid one; a video being made keeps its own until that ends. Taking the old card out while
+a video is being made stops that video. Work approved before cards were switched on needs a valid card too, but its maximum is
+compared with Fal's own figures only, so a card above it does not stop it while Fal's price is not.
 
 Order of switching on: writer and collector of 5.5 first, then `LEDGER_PRICE_EXACT=1`, then `LEDGER_PRICE_CARDS`.
