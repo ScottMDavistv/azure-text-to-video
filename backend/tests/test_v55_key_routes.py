@@ -55,6 +55,8 @@ def s(monkeypatch):
             return Answer(422, {"code": refused.code})
     p.fault = None
     monkeypatch.setattr("requests.post", post)
+    woken = []
+    monkeypatch.setattr("requests.get", lambda url, **kw: woken.append(url))
     app = FastAPI()
     app.include_router(routes.router)
     http = TestClient(app)
@@ -75,7 +77,7 @@ def s(monkeypatch):
             if r.status_code == 422:
                 assert doc["detail"]["code"] in gateway.LV_REASON_CODES | {"invalid_request"}
         return r.status_code, doc if r.status_code == 200 else doc["detail"]["code"]
-    return SimpleNamespace(p=p, call=call, http=http, owners=owners)
+    return SimpleNamespace(p=p, call=call, http=http, owners=owners, woken=woken)
 
 
 def check(s, purpose="billing"):
@@ -145,6 +147,19 @@ def test_a_lost_answer_of_the_key_service_is_said_as_it_is(s):
     other = check(s, "clip")
     s.p.fault = OSError()
     assert permit(s, other, auth_time=int(time.time()) + 2) == (422, "key_service_unavailable")
+
+
+def test_the_key_service_is_woken_when_a_check_begins_and_nothing_depends_on_it(s, monkeypatch):
+    check(s)
+    assert s.woken == ["https://keys.internal.example/healthz"]
+    assert s.call("POST", "/checks", {"purpose": "billing", "fingerprint": FP}, who="somebody")[0] == 403 and len(s.woken) == 1      # only after a good answer
+
+    def away(url, **kw):
+        raise OSError(url)
+    monkeypatch.setattr("requests.get", away)
+    assert s.call("POST", "/checks", {"purpose": "clip", "fingerprint": FP})[0] == 200
+    monkeypatch.delenv("FAL_KEY_SERVICE_URL")
+    assert s.call("POST", "/checks", {"purpose": "clip"})[0] == 200
 
 
 def test_the_page_is_set_up_once_from_what_is_in_use(s, monkeypatch):

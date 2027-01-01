@@ -44,6 +44,16 @@ function Lists($App) {
     }
     return $o
 }
+# Every claim of all three lists, whole, in one fixed order: two texts are equal only if nothing at all differs.
+function Whole($L) {
+    return (@(foreach ($k in @('accessToken', 'idToken', 'saml2Token')) {
+        foreach ($c in @($L[$k])) {
+            $f = [ordered]@{}
+            foreach ($n in @($c.Keys | Sort-Object)) { $f[$n] = $(if ($c[$n] -is [array]) { ,@($c[$n] | Sort-Object) } else { $c[$n] }) }
+            "$k " + ($f | ConvertTo-Json -Depth 10 -Compress)
+        }
+    }) | Sort-Object) -join "`n"
+}
 function Names($L) { return (@($L['accessToken'] | ForEach-Object { $_['name'] }) | Sort-Object) -join ',' }
 
 $acct = Az-Json @('account', 'show')
@@ -61,8 +71,9 @@ foreach ($name in $Apps.Keys) {
             $want['accessToken'] += $(if ($have.Count) { $have[0] } else { @{ name = $c; source = $null; essential = $false; additionalProperties = @() } })
         }
     }
+    Write-Host "$name : ID-token claims $(@($now['idToken']).Count), SAML claims $(@($now['saml2Token']).Count), both stay as they are"
     Write-Host "$name : access-token claims now [$(Names $now)], wanted [$(Names $want)]"
-    if ((Names $now) -ceq (Names $want)) { Write-Host '  already so'; continue }
+    if ((Whole $now) -ceq (Whole $want)) { Write-Host '  already so'; continue }
     if (-not ($Apply -or $Undo)) { continue }
     $f = [System.IO.Path]::GetTempFileName()
     try {
@@ -70,7 +81,7 @@ foreach ($name in $Apps.Keys) {
         Az-Json @('rest', '--method', 'patch', '--url', "https://graph.microsoft.com/v1.0/applications/$($app['id'])", '--headers', 'Content-Type=application/json', '--body', "@$f") | Out-Null
     } finally { Remove-Item $f -ErrorAction SilentlyContinue }
     $after = Lists (Read-App $Apps[$name])
-    if ((Names $after) -cne (Names $want)) { throw "$name : read-back does not match; stop and report, do not repeat" }
+    if ((Whole $after) -cne (Whole $want)) { throw "$name : read-back does not match; stop and report, do not repeat" }
     Write-Host '  changed and read back'
 }
 Write-Host 'DONE'

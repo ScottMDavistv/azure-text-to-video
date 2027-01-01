@@ -408,3 +408,28 @@ def test_the_four_old_entries_are_unknown_here():
     source = open(KeyVersions.start.__code__.co_filename).read()
     assert not {"fal-render", "fal-billing-read", "fal-requests-read", "team-fal-render"} & set(ENTRIES.values())
     assert all(f'"{name}"' not in source for name in ("fal-render", "fal-billing-read", "fal-requests-read", "team-fal-render"))
+
+
+def test_after_a_replacement_the_scope_still_names_the_old_key_and_no_new_baseline_can_be_made(w):
+    """For the way back and for later releases: a baseline compares Fal's key list with the key IDs in the recorded scope. Today that
+    does no harm, because neither a second scope nor a second baseline exists. Whoever adds one must compare with the keys in use."""
+    import json as _json
+    from fal_capacity_ledger import LedgerRefused
+    w.saved("billing")
+    w.k.record_proof(w.collector, purpose="billing", version=NEW, worked=True)
+    assert w.slot("billing")["active"]["keyIdFp"] == H("new")
+    scope = w.ledger._scope()
+    assert FP["billing"] in {k["keyIdFp"] for k in scope["readKeys"]} and H("new") not in _json.dumps(scope)
+    listed = {"readStatus": "read", "epoch": 1, "teamFp": ACCOUNT, "accountFp": ACCOUNT,
+        "env": w.ledger.env, "keys": _json.dumps([{"keyIdFp": H("new") if k["role"] == "billing" else k["keyIdFp"], "permissions": k["effectivePermissions"]} for k in scope["readKeys"]])}
+    real = w.ledger._get
+    w.ledger._get = lambda key: listed if key == "ev:keys:k-f-g1" else real(key)
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger._keys_verified(scope, "f", 1, 1)
+    assert str(e.value) == "keys_mismatch"
+    with pytest.raises(LedgerRefused) as e:
+        w.baseline("any")
+    assert str(e.value) == "baseline_already_set"
+    with pytest.raises(LedgerRefused) as e:
+        w.scope()
+    assert str(e.value) == "scope_exists"
