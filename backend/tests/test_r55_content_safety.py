@@ -143,16 +143,11 @@ def test_long_texts_are_read_whole_and_nothing_hides_on_an_edge():
             cs.pieces(bad)
 
 
-def test_a_large_picture_is_sent_smaller_but_decided_by_its_own_bytes():
-    import os
-
-    from PIL import Image
-    out = io.BytesIO()
-    Image.frombytes("RGB", (1500, 1200), os.urandom(1500 * 1200 * 3)).save(out, "PNG")
-    item = cs.Item("picture", 1, out.getvalue())
-    assert len(item.data) > cs.MAX_IMAGE >= len(item.parts[0]) and item.sha == __import__("hashlib").sha256(out.getvalue()).hexdigest()
-    with pytest.raises(cs.SafetyRefused):
-        cs.Item("picture", 1, b"x" * (cs.MAX_IMAGE + 1))
+def test_a_picture_over_azures_limit_is_named_and_never_opened_here():
+    assert cs.Item("picture", 2, b"x" * cs.MAX_IMAGE).parts == [b"x" * cs.MAX_IMAGE]
+    why, where = refused(lambda: cs.Item("picture", 2, b"x" * (cs.MAX_IMAGE + 1)))
+    assert why == "picture_too_large_to_check" and where[0]["number"] == 2 and gw._where(where) == {"where": where}
+    assert "PIL" not in open(cs.__file__).read()
 
 
 @pytest.mark.parametrize("change", [{"STUDIO_SAFETY_HOST": "https://evil.example"}, {"STUDIO_SAFETY_DAILY_MICRO": "0"}, {"STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND": ""}, {"STUDIO_SAFETY_PRICES_READ": "x"},

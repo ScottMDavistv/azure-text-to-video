@@ -26,6 +26,7 @@ import finishing_media as fm
 import finishing_services as fs
 import finishing_sound as sound
 import finishing_together as one
+import finishing_turn as turn
 from content_safety import SafetyRefused
 
 SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS_TABLE", "STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER",
@@ -471,6 +472,7 @@ def validate_settings(env):
         safety(env)                                                 # off, or whole
     except SafetyRefused:
         raise ValueError("the content check's settings are not whole") from None
+    turn.on(env)                                                    # 5.5 (R221): on, off, or a refusal to start
     limits = fv.Limits(env)
     if limits.project is None:
         raise ValueError("missing setting STUDIO_FINISHING_PROJECT")
@@ -525,7 +527,7 @@ def main(*, env=None, deps=None, out=sys.stdout):
         return 3
     try:
         queue, store, containers = deps if deps is not None else _production(env)
-        return every_message(queue, store, limits, say, ends=ends, **containers)
+        return turn.one_at_a_time(env, store.t, say, lambda: every_message(queue, store, limits, say, ends=ends, **containers))
     except Exception as exc:                                        # its type only: the message stays and comes back
         say({"held": type(exc).__name__})
         return 5

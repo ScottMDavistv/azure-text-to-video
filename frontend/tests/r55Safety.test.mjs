@@ -90,3 +90,6 @@ test('seconds in a row are said once', () => {
   const t = checkText({ state: 'refused', findings: [frame(1), frame(2), frame(2), frame(3), frame(9), frame(3, { category: 'hate', level: 2 })] })
   assert.match(t, /^Held back by the content check\. Picture from 0:00 to 0:02: violence, medium\. Picture at 0:08: violence, medium\. Picture at 0:02: hate, low\. It cannot/)
 })
+test('a picture too large to be checked says which one and what to do', () => {
+  assert.match(safetyText(refusal('picture_too_large_to_check', [row({ field: 'picture', number: 2, category: null, level: null })])), /^Shot 2, a reference image: too large.*smaller picture/)
+})

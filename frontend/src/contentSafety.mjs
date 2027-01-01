@@ -2,7 +2,7 @@
 import { LANGUAGES } from './filmVersions.mjs'
 
 const CATEGORY = { sexual: 'sexual content', hate: 'hate', self_harm: 'self-harm', violence: 'violence' }, LEVEL = { 2: 'low', 4: 'medium', 6: 'high' }
-export const SAFETY_CODES = Object.freeze(['content_refused', 'content_unchecked', 'safety_unavailable', 'safety_limit_reached'])
+export const SAFETY_CODES = Object.freeze(['content_refused', 'content_unchecked', 'picture_too_large_to_check', 'safety_unavailable', 'safety_limit_reached'])
 const at = n => `${Math.floor((n - 1) / 60)}:${String((n - 1) % 60).padStart(2, '0')}`
 const place = r => r?.field === 'frame' ? (Number.isInteger(r.number) ? r.to > r.number ? `Picture from ${at(r.number)} to ${at(r.to)}` : `Picture at ${at(r.number)}` : 'A picture') : r?.field === 'sound' ? (r.language ? `Sound, ${LANGUAGES[r.language]}` : 'Sound') : r?.field === 'look' ? 'Look and style' : r?.field === 'shot' ? `Shot ${r.number}, the prompt` : r?.field === 'picture' ? `Shot ${r.number}, a reference image`
   : r?.field === 'description' ? 'Your description' : r?.field === 'line' ? `${LANGUAGES[r.language] ?? 'The script'}${Number.isInteger(r.number) ? `, line ${r.number}` : ''}` : null
@@ -54,6 +54,7 @@ export function safetyText(cause) {
       return `Not allowed by the content check. ${what()}${more} Change it, then try again. Nothing was made or charged.`
     case 'content_unchecked':
       return `Could not be checked, so nothing was made or charged. ${named.map(([at]) => at).join('; ')}${named.length ? '.' : ''}${more} This does not mean that anything is wrong with it. Try again in a minute.`
+    case 'picture_too_large_to_check': return `${named.map(([at]) => at).join('; ') || 'A reference image'}: too large to be checked (more than 4 MB after Studio prepared it). Use a smaller picture, about 1280 pixels wide. Nothing was made or charged.`
     case 'safety_unavailable': return 'The content check is not available, so nothing was made or charged. Try again later. If it stays, tell the administrator.'
     case 'safety_limit_reached': return 'Today’s limit for content checks is used up, so nothing was made or charged. It starts again at midnight UTC.'
     default: return null

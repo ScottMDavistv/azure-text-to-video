@@ -145,32 +145,14 @@ class Item:
     def __init__(self, field, number, data, language=None):
         self.field, self.number, self.data, self.language = field, number, data, language
         self.kind = "text" if type(data) is str else "image"
+        if self.kind == "image" and not (type(data) is bytes and 0 < len(data) <= MAX_IMAGE):
+            # Azure takes no larger one, and nothing here opens or shrinks a picture: no new use of Pillow
+            raise SafetyRefused("picture_too_large_to_check", [{"field": field, "number": number, "language": language, "category": None, "level": None}])
         self.sha = sha256(data.encode() if self.kind == "text" else data).hexdigest()
-        self.parts = pieces(data) if self.kind == "text" else [_small(data)]
+        self.parts = pieces(data) if self.kind == "text" else [data]
 
     def cost(self, conf):
         return -(-len(self.parts) * conf[self.kind] // 1000)
-
-
-def _small(data):
-    """What is sent to Azure: the picture itself, or the same picture smaller when it is over Azure's limit. The decision
-    always belongs to the original bytes."""
-    if type(data) is bytes and 0 < len(data) <= MAX_IMAGE:
-        return data
-    from io import BytesIO
-
-    from PIL import Image
-    try:
-        with Image.open(BytesIO(data)) as im:
-            im = im.convert("RGB")
-            im.thumbnail((1600, 1600))
-            out = BytesIO()
-            im.save(out, "JPEG", quality=88)
-    except Exception:                                           # Pillow raises many types
-        raise SafetyRefused("safety_unavailable") from None
-    if not 0 < out.tell() <= MAX_IMAGE:
-        raise SafetyRefused("safety_unavailable")
-    return out.getvalue()
 
 
 def _said(reason):
