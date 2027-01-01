@@ -20,8 +20,9 @@ from fal_key_service.service import Refused
 from ledger_key_names import ENTRIES, KEY_REFUSALS, PURPOSES
 from studio_durable_gateway import app as gateway, fal_keys
 from test_v55_key_path import FP, KEY, Path, packet
-from test_v55_key_versions import OWNER, V
+from test_v55_key_versions import JOBS, OWNER, RUN, V
 
+RECORD = {"id": JOBS["clip"] + "/executions/" + RUN["clip"], "name": RUN["clip"], "status": "Failed", "startTime": "2027-01-01T10:00:00+00:00", "endTime": "2027-01-01T11:00:00+00:00"}
 PROJECT = "00000000-0000-4000-8000-000000000002"
 
 
@@ -160,7 +161,9 @@ def test_another_owner_of_a_project_is_not_admin(s, monkeypatch):
     everything = [("GET", "", None), ("GET", "/checks/" + "a" * 32, None), ("POST", "/checks", {"purpose": "billing", "fingerprint": FP}), ("POST", "/save", {"permit": "0" * 64, "packet": "A" * 512}),
                   ("POST", "/checks/" + "a" * 32 + "/preview", {}), ("POST", "/checks/" + "a" * 32 + "/permit", {"confirm": "0" * 64}), ("POST", "/start/preview", {}), ("POST", "/start", {"confirm": "0" * 64}),
                   ("POST", "/discard/preview", {"purpose": "billing", "version": "f" * 32}), ("POST", "/discard", {"purpose": "billing", "version": "f" * 32, "confirm": "0" * 64}),
-                  ("POST", "/unclear/preview", {}), ("POST", "/unclear/close", {"confirm": "0" * 64})]
+                  ("POST", "/unclear/preview", {}), ("POST", "/unclear/close", {"confirm": "0" * 64}),
+                  ("POST", "/runs/preview", {"record": RECORD}), ("POST", "/runs/close", {"record": RECORD, "confirm": "0" * 64}),
+                  ("POST", "/handover/preview", {"receipt": "0" * 64}), ("POST", "/handover", {"receipt": "0" * 64, "confirm": "0" * 64})]
     assert len(everything) == len(fal_keys.MUTATIONS) + len(fal_keys.READS)
     for admin, who in ((OWNER, "00000000-0000-4000-8000-0000000000ee"), (OWNER, None), ("", OWNER), ("not-an-id", "not-an-id")):
         monkeypatch.setenv("STUDIO_FAL_KEYS_ADMIN", admin)
@@ -185,6 +188,40 @@ def test_admin_ends_a_save_that_nobody_found(s):
     assert token["X-Ledger-Confirm"] == asked["confirm"]
     assert s.call("POST", "/unclear/close", {"confirm": asked["confirm"]}, token=token["X-Ledger-Owner-Token"]) == (200, {"state": "closed"})
     assert s.call("GET", "")[1]["unclear"] is None
+
+
+def test_admin_ends_a_dead_run_of_which_azure_says_that_it_is_over(s):
+    from datetime import timedelta
+    w = s.p.w
+    w.use("clip", version=V["clip"], fp=w.slot("clip")["active"]["keyIdFp"], proof=False)
+    w.saved("clip", fp="d" * 64, version="d" * 32)
+    w.archived("item:x:000", uid := w.use("clip", version="d" * 32, fp="d" * 64))
+    assert w.k.record_proof(w.adopter, use_id=uid, worked=True, item="item:x:000")["state"] == "active"
+    shown = lambda: s.call("GET", "")[1]["keys"][3]                              # noqa: E731
+    assert [(h["job"], h["execution"]) for h in shown()["heldBy"]] == [(JOBS["clip"], RUN["clip"])]
+    now = w.clock()
+    rec = {**RECORD, "startTime": (now - timedelta(minutes=2)).isoformat(), "endTime": now.isoformat()}
+    assert s.call("POST", "/runs/preview", {"record": {**rec, "status": "Running"}}) == (422, "key_run_not_over")
+    asked = s.call("POST", "/runs/preview", {"record": rec})[1]
+    assert (asked["execution"], asked["status"]) == (RUN["clip"], "Failed")
+    values = s.p.client(ROLE_API).read("key_run_end_values", {"record": rec}).result["values"]
+    token = lambda **c: s.p.owner("keyRunEnd", ["keyrunend:" + RUN["clip"]], values, **c)["X-Ledger-Owner-Token"]      # noqa: E731
+    body = {"record": rec, "confirm": asked["confirm"]}
+    assert s.call("POST", "/runs/close", body) == (422, "invalid_request") and s.call("POST", "/runs/close", body, token=token(amr=["pwd"])) == (422, "second_factor_missing")
+    assert s.call("POST", "/runs/close", body, token=token(auth_time=int(time.time()) + 2)) == (200, {"state": "over"})
+    assert shown()["heldBy"] == [] and s.call("POST", "/runs/preview", {"record": rec}) == (422, "key_run_other")
+
+
+def test_admin_confirms_the_installs_receipt_once(s):
+    w = s.p.w
+    del w.table.rows[next(k for k in w.table.rows if k[1] == "keyhandover")]
+    assert s.call("GET", "")[1]["handedOver"] is False
+    assert s.call("POST", f"/checks/{check(s)}/preview", {}) == (422, "keys_not_handed_over")
+    confirm = s.call("POST", "/handover/preview", {"receipt": "a" * 64})[1]["confirm"]
+    token = s.p.owner("keyHandover", ["keyhandover"], {"receipt": "a" * 64, "jobs": JOBS}, auth_time=int(time.time()) + 2)["X-Ledger-Owner-Token"]
+    assert s.call("POST", "/handover", {"receipt": "b" * 64, "confirm": confirm}, token=token) == (409, "confirm_mismatch")
+    assert s.call("POST", "/handover", {"receipt": "a" * 64, "confirm": confirm}, token=token) == (200, {"done": True})
+    assert s.call("GET", "")[1]["handedOver"] is True and s.call("POST", "/handover/preview", {"receipt": "a" * 64}) == (422, "keys_handed_over")
 
 
 def test_a_lost_answer_of_the_key_service_is_said_as_it_is(s):

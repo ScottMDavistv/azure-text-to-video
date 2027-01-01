@@ -44,7 +44,7 @@ from test_r184_protocol_v3 import DEPLOY, H                                     
 from test_v55_key_jobs import Fal                                                # noqa: E402
 from test_v55_key_path import Path as World                                      # noqa: E402
 from test_v55_key_service import http as refused_by_vault                          # noqa: E402
-from test_v55_key_versions import OWNER, V                                       # noqa: E402
+from test_v55_key_versions import OWNER, RUN, V                                       # noqa: E402
 
 
 class Live:
@@ -65,6 +65,7 @@ w = p.w
 w.clock = w.ledger.clock = Live()
 for purpose, v in (first := w.versions()).items():                                  # before the page is set up
     del w.table.rows[(w.ledger.pk, "keyslot:" + purpose)]
+del w.table.rows[(w.ledger.pk, "keyhandover")]
 patch.setenv("STUDIO_FAL_KEYS_START", json.dumps({x: {"version": v["version"], "expiresAt": v["expiresAt"]} for x, v in first.items()}))
 lock = threading.RLock()
 fal_list = []                                                                     # what Fal's own list shows
@@ -240,6 +241,17 @@ try:
             w.adopt()
         page.get_by_text("Written down. Not confirmed yet").first.wait_for(state="hidden", timeout=40_000)
 
+        # the last step of the set-up, once: the install's receipt
+        page.get_by_role("heading", name="Last step of the set-up").wait_for(timeout=40_000)
+        assert page.get_by_label("New key from Fal").is_disabled()
+        page.get_by_label("The receipt’s SHA-256").fill("a" * 64)
+        page.get_by_role("button", name="Go on").click()
+        page.get_by_role("button", name="Sign in and confirm the receipt").wait_for()
+        shot("1b-receipt")
+        page.get_by_role("button", name="Sign in and confirm the receipt").click()
+        page.get_by_text("The set-up is finished.").wait_for()
+        page.get_by_role("heading", name="Last step of the set-up").wait_for(state="hidden")
+
         # mistakes, each before anything is saved
         sent = len(seen)
         enter("billing", "https://fal.ai/dashboard/keys")
@@ -271,7 +283,7 @@ try:
         with lock:
             reader, fp = p.client(ROLE_COLLECT), sha256(billing.partition(":")[0].encode()).hexdigest()
             w.take_over()
-            use = reader.command("key_use_begin", {"purpose": "billing", "version": new, "key_id_fp": fp, "proof": True, "vault_end": (w.clock() + timedelta(days=20)).isoformat()}).result["useId"]
+            use = reader.command("key_use_begin", {"purpose": "billing", "version": new, "key_id_fp": fp, "proof": True, "execution": RUN["billing"], "vault_end": (w.clock() + timedelta(days=20)).isoformat()}).result["useId"]
             w.clock.held = w.clock.t
             w.full_run(claimed=True)
             w.clock.held = None
@@ -314,6 +326,29 @@ try:
         # R244: a check on request
         page.get_by_role("button", name="Check the clip key now").click()
         until("The clip key")
+
+        # a run that died without a word keeps an old key on; Azure's own record and a new sign-in end it
+        with lock:
+            slot = w.slot("requests")
+            fps = {"old": slot["active"]["keyIdFp"], "new": H("one more")}
+            w.use("requests", version=slot["active"]["version"], fp=fps["old"], proof=False)
+            w.ledger._finish(w.acct(), [w.k._put(w.ledger._get("keyslot:requests"), retiring=slot["active"], active={**slot["active"], "version": "9" * 32, "keyIdFp": fps["new"]})])
+        page.get_by_role("heading", name="An old key waits for a run to end").wait_for(timeout=40_000)
+        assert page.get_by_text(RUN["requests"]).first.is_visible() and page.get_by_text("az containerapp job execution show").is_visible()
+        held = w.k.read_status(w.api)["keys"][2]["heldBy"][0]
+        said = {"id": held["job"] + "/executions/" + held["execution"], "name": held["execution"], "status": "Running", "startTime": held["since"], "endTime": held["since"]}
+        page.get_by_label("Azure’s answer").fill(json.dumps(said))
+        page.get_by_role("button", name="Check Azure’s answer").click()
+        page.get_by_text("Azure says that this run is not over").wait_for()
+        page.get_by_label("Azure’s answer").fill(json.dumps({**said, "status": "Failed"}))
+        page.get_by_role("button", name="Check Azure’s answer").click()
+        page.get_by_role("button", name="I have looked in Azure. This run is over").wait_for()
+        shot("5b-a-run-that-died")
+        page.get_by_role("button", name="I have looked in Azure. This run is over").click()
+        page.get_by_text("That run is over.").wait_for()
+        page.get_by_role("heading", name="An old key waits for a run to end").wait_for(state="hidden")
+        with lock:
+            w.ledger._finish(w.acct(), [w.k._put(w.ledger._get("keyslot:requests"), retiring=None, active=slot["active"])])
 
         # a saved key that is not wanted after all: two clicks, and "discarded" is not yet "switched off"
         p.service.tidy, tidy = lambda body=None: {"off": 0}, p.service.tidy

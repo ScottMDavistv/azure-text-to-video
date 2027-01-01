@@ -10,7 +10,8 @@ from studio_owner_gateway import routes
 ID, HEX32 = routes.UUID_RE, r"[0-9a-f]{32}"
 _BASE = rf"/projects/(?P<project>{ID})/fal-keys"
 PERMIT, START, DISCARD, CLOSE = "lv-keys-permit", "lv-keys-start", "lv-keys-discard", "lv-keys-close"
-WITH_OWNER_TOKEN = (PERMIT, START, DISCARD, CLOSE)
+RUN_END, HANDOVER = "lv-keys-run-end", "lv-keys-handover"
+WITH_OWNER_TOKEN = (PERMIT, START, DISCARD, CLOSE, RUN_END, HANDOVER)
 MUTATIONS = (
     (re.compile(_BASE + r"/checks\Z"), "lv-keys-check", 200),
     (re.compile(_BASE + rf"/checks/(?P<job>{HEX32})/preview\Z"), "lv-keys-preview", 200),
@@ -20,6 +21,10 @@ MUTATIONS = (
     (re.compile(_BASE + r"/discard\Z"), DISCARD, 200),
     (re.compile(_BASE + r"/unclear/preview\Z"), "lv-keys-close-preview", 200),
     (re.compile(_BASE + r"/unclear/close\Z"), CLOSE, 200),
+    (re.compile(_BASE + r"/runs/preview\Z"), "lv-keys-run-end-preview", 200),
+    (re.compile(_BASE + r"/runs/close\Z"), RUN_END, 200),
+    (re.compile(_BASE + r"/handover/preview\Z"), "lv-keys-handover-preview", 200),
+    (re.compile(_BASE + r"/handover\Z"), HANDOVER, 200),
     (re.compile(_BASE + r"/start/preview\Z"), "lv-keys-start-preview", 200),
     (re.compile(_BASE + r"/start\Z"), START, 200),
 )
@@ -31,13 +36,19 @@ PURPOSES = ("render", "billing", "requests", "clip")
 REFUSED_KEY = ("key_not_from_account", "key_wrong_rights", "key_without_end_date", "key_lasts_too_long", "key_ends_too_soon", "key_already_in_use",
                "key_rights_unknown", "key_other_end_date")
 REASONS = frozenset({
-    "keys_not_started", "keys_started", "keys_not_adopted", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use", "key_save_open",
+    "keys_not_started", "keys_started", "keys_not_adopted", "keys_not_handed_over", "keys_handed_over", "key_job_unknown", "key_run_record", "key_run_other", "key_run_not_over", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use", "key_save_open",
     "key_unreadable", "key_not_the_checked_one", "vault_refused", "key_service_unavailable", "key_outcome_unknown",
     "sign_in_used", "sign_in_wrong_account", "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable",
     "sign_in_not_new", "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing"})
 STATES = ("in_use", "not_confirmed", "activated", "can_return", "recorded", "ended", "wrong_key", "proving", "waiting_for_activation", "waiting_for_first_run")
-_KEY = {"purpose", "version", "program", "expiresAt", "usableUntil", "daysLeft", "warn", "state", "failedRuns", "oldStillOn", "candidateVersion", "endOldInFalSince",
+_KEY = {"purpose", "version", "program", "expiresAt", "usableUntil", "daysLeft", "warn", "state", "failedRuns", "oldStillOn", "heldBy", "candidateVersion", "endOldInFalSince",
         "replacedAt", "savedBy", "seenAt", "checkedAt", "checksItself", "refusedWhy"}
+
+
+ENDED = ("Succeeded", "Failed", "Stopped")
+_RUN = r"[a-z][a-z0-9-]{1,59}"
+_JOB = rf"/subscriptions/{ID}/resourceGroups/[A-Za-z0-9._()-]{{1,90}}/providers/Microsoft\.App/jobs/[a-z][a-z0-9-]{{0,31}}"
+_RECORD = {"id": r"[A-Za-z0-9/._()-]{1,400}", "name": _RUN, "status": r"[A-Za-z]{1,20}", "startTime": r"[0-9T:.Z+-]{1,40}", "endTime": r"[0-9T:.Z+-]{1,40}"}
 
 
 def _need(ok):
@@ -69,6 +80,12 @@ def payload_ok(route, d):
     if route in (DISCARD, "lv-keys-discard-preview"):
         more = {"confirm"} if route == DISCARD else set()
         return set(d) == {"purpose", "version"} | more and d["purpose"] in PURPOSES and _is(HEX32, d["version"]) and _is(r"[0-9a-f]{64}", d.get("confirm", "0" * 64))
+    if route in (RUN_END, "lv-keys-run-end-preview"):
+        r, more = d.get("record"), {"confirm"} if route == RUN_END else set()
+        return set(d) == {"record"} | more and type(r) is dict and set(r) == set(_RECORD) and all(_is(_RECORD[k], r[k]) for k in _RECORD) and _is(r"[0-9a-f]{64}", d.get("confirm", "0" * 64))
+    if route in (HANDOVER, "lv-keys-handover-preview"):
+        more = {"confirm"} if route == HANDOVER else set()
+        return set(d) == {"receipt"} | more and _is(r"[0-9a-f]{64}", d["receipt"]) and _is(r"[0-9a-f]{64}", d.get("confirm", "0" * 64))
     if route in WITH_OWNER_TOKEN:
         return set(d) == {"confirm"} and _is(r"[0-9a-f]{64}", d["confirm"])
     return route == "lv-keys-save" and set(d) == {"permit", "packet"} and _is(r"[0-9a-f]{64}", d["permit"]) and _is(r"[A-Za-z0-9+/]{512}", d["packet"])
@@ -79,20 +96,25 @@ def _program(p):
             and _is(ID, p["identity"]) and type(p["rulesInForce"]) is bool)
 
 
+def _held(h):
+    return type(h) is dict and set(h) == {"job", "execution", "since"} and _is(_JOB, h["job"]) and _is(_RUN, h["execution"]) and _time(h["since"])
+
+
 def _key(k):
     _need(type(k) is dict and set(k) == _KEY and k["purpose"] in PURPOSES and _is(HEX32, k["version"]) and _maybe(_program, k["program"])
           and _time(k["expiresAt"]) and _time(k["usableUntil"]) and type(k["daysLeft"]) is int and 0 <= k["daysLeft"] <= 4000 and k["state"] in STATES
           and type(k["failedRuns"]) is int and 0 <= k["failedRuns"] <= 9 and all(type(k[x]) is bool for x in ("warn", "oldStillOn", "checksItself")) and _maybe(lambda v: v in REFUSED_KEY, k["refusedWhy"])
           and _maybe(lambda v: _is(r"(?:ADMIN|unknown) \([0-9a-f]{4}\)", v), k["savedBy"])
+          and type(k["heldBy"]) is list and len(k["heldBy"]) <= 10 and all(map(_held, k["heldBy"]))
           and _maybe(lambda v: _is(HEX32, v), k["candidateVersion"]) and all(_maybe(_time, k[x]) for x in ("endOldInFalSince", "replacedAt", "seenAt", "checkedAt")))
     return k
 
 
 def read(route, doc):
     if route == "lv-keys":
-        _need(type(doc) is dict and set(doc) == {"started", "keys", "idle", "sendingStopped", "endsFirst", "unclear"} and type(doc["started"]) is bool
+        _need(type(doc) is dict and set(doc) == {"started", "keys", "idle", "sendingStopped", "endsFirst", "unclear", "handedOver"} and type(doc["started"]) is bool
               and type(doc["keys"]) is list and len(doc["keys"]) == (4 if doc["started"] else 0) and _maybe(_time, doc["endsFirst"])
-              and all(_maybe(lambda v: type(v) is bool, doc[x]) for x in ("idle", "sendingStopped")))
+              and all(_maybe(lambda v: type(v) is bool, doc[x]) for x in ("idle", "sendingStopped", "handedOver")))
         u = doc["unclear"]
         _need(u is None or (type(u) is dict and set(u) == {"purpose", "since", "looks", "mayEnd"} and u["purpose"] in PURPOSES and _time(u["since"])
                             and type(u["looks"]) is int and 0 <= u["looks"] <= 100_000 and type(u["mayEnd"]) is bool))
@@ -125,6 +147,14 @@ def receipt(route, doc, sent):
         _need(set(doc) == {"confirm"} and _is(r"[0-9a-f]{64}", doc["confirm"]))
     elif route == "lv-keys-close-preview":
         _need(set(doc) == {"purpose", "since", "confirm"} and doc["purpose"] in PURPOSES and _time(doc["since"]) and _is(r"[0-9a-f]{64}", doc["confirm"]))
+    elif route == "lv-keys-run-end-preview":
+        _need(set(doc) == {"execution", "status", "endedAt", "confirm"} and doc["execution"] == sent["record"]["name"] and doc["status"] in ENDED and _time(doc["endedAt"]) and _is(r"[0-9a-f]{64}", doc["confirm"]))
+    elif route == RUN_END:
+        _need(doc == {"state": "over"})
+    elif route == "lv-keys-handover-preview":
+        _need(set(doc) == {"confirm"} and _is(r"[0-9a-f]{64}", doc["confirm"]))
+    elif route == HANDOVER:
+        _need(set(doc) == {"done"} and doc["done"] is True)
     elif route == CLOSE:
         _need(doc == {"state": "closed"})
     elif route == "lv-keys-save":

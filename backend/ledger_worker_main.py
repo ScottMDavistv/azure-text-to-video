@@ -457,10 +457,10 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
         from studio_vault_credentials import read_render_key
         read_fal_key = lambda: read_render_key(env=env)            # noqa: E731
     uses = []
-    if env.get("LEDGER_KEY_VERSIONS", "0") != "0" and may_send:
-        read_fal_key = fal_key_jobs.lane_key(client, env, read_fal_key, uses)
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0":
+        read_fal_key = fal_key_jobs.lane_key(client, env, read_fal_key, uses, attest=not may_send)
     try:
-        return _lane_main(client, lane, env, may_send, source, read_fal_key, post, out)
+        return _lane_main(fal_key_jobs.lane_client(client, uses) if env.get("LEDGER_KEY_VERSIONS", "0") != "0" else client, lane, env, may_send, source, read_fal_key, post, out)
     finally:
         if uses:
             fal_key_jobs.end_uses(client, uses)

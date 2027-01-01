@@ -57,7 +57,7 @@ try:
         client = connect(os.environ)
         for purpose in rest:
             got = client.read("key_worked", {"purpose": purpose})
-            out[purpose] = {k: got.result[k] for k in ("version", "confirmed", "execution", "workedAt")} if got.kind == "committed" else {"confirmed": False, "why": str(got.code or got.kind)}
+            out[purpose] = dict(got.result) if got.kind == "committed" else {"confirmed": False, "why": str(got.code or got.kind)}
             out[purpose + "Confirmed"], out[purpose + "Worked"] = out[purpose]["confirmed"], bool(out[purpose].get("workedAt"))
         out["pass"] = bool(rest) and all(out[p]["confirmed"] is True for p in rest)
     elif mode == "service-used":

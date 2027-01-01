@@ -22,8 +22,11 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
     "key_discard": ((_API,), True, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
     "key_close": ((_API,), True, {}, {}, {"state": "enum:closed"}),
-    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool"}, {"vault_end": "str", "execution": "str"},
+    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool", "execution": "str"}, {"vault_end": "str"},
                       {"state": "enum:right_key|wrong_key", "useId": "str?"}),
+    "key_use_lane": ((_LONG,), False, {"use_id": "str"}, {}, {"bound": "true"}),
+    "key_run_end": ((_API,), True, {"record": "object"}, {}, {"state": "enum:over"}),
+    "key_handover": ((_API,), True, {"receipt": "sha256"}, {}, {"done": "true"}),
     "key_use_end": ((_COLLECT, _ADOPT, _LONG), False, {"use_ids": "fresh_render"}, {}, {"ended": "true"}),
     "key_record_archive": ((_ADOPT,), False, {"use_id": "str", "bind_id": "sha256", "blob_key": "str", "blob_etag": "str", "size_bytes": "int", "sha256": "sha256"}, {}, {"archived": "true"}),
     "record_key_notice": ((ROLE_KEYS, _COLLECT), False, {"notice": "str"}, {}, {"said": "true"}),
@@ -46,12 +49,14 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
 }
 KEY_READS = {      # name: (roles, arguments, the answer, whether null means "none")
     "key_start_values": ((_API,), {"versions": "object"}, {"values": "object", "confirm": "sha256"}, False),
-    "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?", "unclear": "any"}, False),
+    "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?", "unclear": "any", "handedOver": "bool?"}, False),
     "key_check": ((_API,), {"check_id": "str"}, {"purpose": "str", "state": "enum:open|unanswered|superseded|passed|refused|used", "reason": "str?",
                   "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool", "itself": "bool"}, False),
     "key_permit_values": ((_API,), {"check_id": "str"}, {"values": "object", "confirm": "sha256"}, False),
     "key_discard_values": ((_API,), {"purpose": "str", "version": "str"}, {"values": "object", "confirm": "sha256"}, False),
     "key_close_values": ((_API,), {}, {"values": "object", "confirm": "sha256"}, False),
+    "key_run_end_values": ((_API,), {"record": "object"}, {"values": "object", "confirm": "sha256"}, False),
+    "key_handover_values": ((_API,), {"receipt": "sha256"}, {"values": "object", "confirm": "sha256"}, False),
     "key_notices": ((ROLE_KEYS, _COLLECT), {}, {"notices": "any"}, False),
     "key_open_check": ((_COLLECT,), {}, {"checkId": "str", "keyIdFp": "sha256"}, True),
     "key_permit": ((ROLE_KEYS,), {"permit": "sha256"}, {"purpose": "str", "expiresAt": "iso"}, False),
@@ -59,12 +64,14 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
     "key_unclear": ((_COLLECT, _ADOPT, _LONG), {}, _ASKED, True),
     "key_version": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str", "use": "str"},
                     {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool", "checksItself": "bool"}, False),
-    "key_worked": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str"}, {"version": "str", "confirmed": "bool", "execution": "str?", "workedAt": "iso?"}, False),
+    "key_worked": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str"}, {"version": "str", "keyIdFp": "sha256", "confirmed": "bool", "seenExecution": "str?", "workedAt": "iso?",
+                   "evidence": "str?", "use": "str?", "execution": "str?", "job": "str?", "identity": "str?"}, False),
     "key_stop_state": ((_COLLECT,), {}, {"asOf": "iso", "admissionStopped": "bool", "dispatchStopped": "bool", "stopVersion": "int", "planOpen": "bool", "idle": "bool", "keyFence": "str"}, False),
 }
-NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close")      # the writer passes the claims of ADMIN's own token
+NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close", "key_run_end", "key_handover")      # the writer passes the claims of ADMIN's own token
+WITH_LANE = ("key_use_lane",)                     # the caller names the lane that it holds, as for every send
 KEY_REFUSALS = (
-    "keys_started", "keys_not_started", "keys_not_adopted", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished",
+    "keys_started", "keys_not_started", "keys_not_adopted", "keys_not_handed_over", "keys_handed_over", "key_job_unknown", "key_run_record", "key_run_other", "key_run_not_over", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished",
     "key_version_changed", "key_version_missing", "key_save_held", "key_save_open", "key_in_use", "sign_in_used", "sign_in_wrong_account",
     "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
     "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing")
@@ -77,7 +84,7 @@ def notice_line(notice):
 
 def with_keys(contract):
     """A loaded protocol file plus the above. Nothing that is already in it changes."""
-    new = {name: {"roles": sorted(roles), "owner": owner, "required": need, "optional": may, "executionId": False}
+    new = {name: {"roles": sorted(roles), "owner": owner, "required": need, "optional": may, "executionId": name in WITH_LANE}
            for name, (roles, owner, need, may, _) in KEY_COMMANDS.items()}
     if set(new) & set(contract["commands"]) or set(KEY_READS) & set(contract["reads"]):
         raise ValueError("a key command is already in the protocol")

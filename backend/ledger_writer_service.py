@@ -603,10 +603,10 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=F
     def healthz():
         return reply(200, {"ok": True, "protocol": PROTOCOL_VERSION, "inventory": cfg.inventory_digest})
 
-    if key_versions:                            # 5.5 (R206 to R212); off: these names are unknown, as before
+    if key_versions:                            # the three approved jobs (LEDGER_KEY_JOBS). 5.5 (R206 to R212); off: these names are unknown, as before
         import sys
         from ledger_key_writer import attach
-        attach(app, ledger, cfg, jwks_client, svc=sys.modules[__name__], bearer=bearer, this_ledger=this_ledger,
+        attach(app, ledger, cfg, jwks_client, jobs=key_versions, svc=sys.modules[__name__], bearer=bearer, this_ledger=this_ledger,
                off_loop=off_loop, reply=reply)
 
     @app.post("/v1/commands/{name}")
