@@ -304,13 +304,18 @@ def estimate(script, shots, language, longer=1.0):
 # Pictures: measured with FFmpeg on 2 CPU. Both are measured again at the install with the real voices.
 _A_SENTENCE, _A_SPOKEN_SECOND = 1.5, 0.5
 _A_LANGUAGE, _LOGO, _ONE_FILE = 0.25, 1.4, 0.03            # for each second of film; measured Dec 31, 2026: 0.20, 1.25, 0.01
+_PROOF, _A_CHECK, _A_NOTE = 20, 0.15, 0.2                  # the accounts read before the first payment; a text checked, eight at a time; the notes around a sentence
 
 
-def run_seconds(script, languages, seconds, logo):
-    """How long one run probably takes that speaks every language, makes their films and the one file."""
-    said = [(s, PACE[c]) for c in languages for x in script["lines"] for s in sentences(x["text"][c])]
-    speech = sum(_A_SENTENCE + _A_SPOKEN_SECOND * len(s) / pace for s, pace in said)
-    return 30 + speech + seconds * (len(languages) * (_A_LANGUAGE + _ONE_FILE) + _LOGO * logo)
+def run_seconds(script, languages, seconds, logo, *, longer=lambda code: 1.0, safety=False):
+    """How long one run probably takes that speaks every language, makes their films and the one file. ``longer``: how much slower
+    a language's tone speaks. ``safety``: the lines that are also translated into English and checked before the first word.
+    An estimate on the safe side, no promise: a run that takes longer is stopped and keeps what was finished."""
+    said = [(s, PACE[c] / longer(c)) for c in languages for x in script["lines"] for s in sentences(x["text"][c])]
+    speech = sum(_A_SENTENCE + _A_NOTE + _A_SPOKEN_SECOND * len(s) / pace for s, pace in said)
+    back = back_to_english({"languages": [{"language": c} for c in languages]}, script) if safety else {}
+    speech += sum(5 + 2 * _A_CHECK * len(lines) for lines in back.values())
+    return 30 + _PROOF + speech + seconds * (len(languages) * (_A_LANGUAGE + _ONE_FILE) + _LOGO * logo)
 
 
 # ------------------------------------------------------------------------------- captions

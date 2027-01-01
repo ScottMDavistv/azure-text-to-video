@@ -47,6 +47,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 | Setting | Where | Part |
 |---|---|---|
 | `STUDIO_FILM_ONE_FILE=1` | API | R243 |
+| `STUDIO_KEEP_SENTENCES=1` | API, after the new voice job | R242: a voice-over that is started again never pays again for a finished sentence |
 | `STUDIO_SPEECH_HD_MICRO_PER_MILLION` | API and voice job, the same value | R256 |
 | `STUDIO_VOICE_TONES` | API | Tones that were accepted |
 | `STUDIO_FILM_PRICES=1` | API | Estimate on the logo page |
@@ -55,6 +56,8 @@ Every new part has a switch on the server and is off until it is switched on. Of
 | `STUDIO_CONTENT_SAFETY=1`, `STUDIO_SAFETY_HOST`, four prices, the daily limit ($3.00 for the whole installation, `STUDIO_SAFETY_DAILY_MICRO=3000000`), the date the prices were read | API and voice job | Content check |
 | `STUDIO_SAFETY_SINCE` | API and voice job. Set once, at the first switch-on, and never removed or changed: it is what keeps held-back videos held back. The first date is also kept in the table and counts from then on; a damaged one releases nothing | R199 |
 | `STUDIO_SAFETY_OVERRIDE=1` | API, only after the fresh sign-in is proven live | R259 |
+
+**One small difference with every switch off (R160, R233):** the early warning that a line is probably too long now counts the silence around sentences, so it can name a line that 5.4.4 did not. No price, digest or approval changes.
 
 While the content check is on, the two paid ways from before the ledger (one-clip jobs and the 5.2.2 approval) are closed. What checking a result can cost is set aside when the work is approved; if the day's limit does not cover it, the work is refused before it is paid for.
 

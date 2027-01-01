@@ -150,3 +150,6 @@ def test_the_goal_film_fits_into_one_run():
     text = "Define each scene, choose its length, and add images to guide the result."
     script = {"lines": [{"shot": n, "text": dict.fromkeys(("en", "fr", "de", "uk", "ja"), text if n else text) | {"ja": text[:36]}} for n in range(1, 13)]}
     assert voice.run_seconds(script, ("en", "fr", "de", "uk", "ja"), 80, True) < 600
+    script["source"] = "en"
+    plain, calm = voice.run_seconds(script, ("en", "uk"), 80, False), voice.run_seconds(script, ("en", "uk"), 80, False, longer=lambda c: 1.2)
+    assert plain < calm and voice.run_seconds(script, ("en", "uk"), 80, False, safety=True) >= plain + 5          # a slower tone and the check before the first word count too

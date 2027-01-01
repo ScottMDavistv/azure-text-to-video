@@ -313,7 +313,8 @@ def _plan(project, authorization, doc):
         settings["services"] = now
     if settings.get("voice", {}).get("together"):                    # the whole plan is looked at before any speech is paid
         fv.one_file_fits("voice", base, settings)
-        if voice.run_seconds(script, [r["language"] for r in settings["voice"]["languages"]], base["seconds"], "logo" in settings) > ONE_RUN:
+        if voice.run_seconds(script, [r["language"] for r in settings["voice"]["languages"]], base["seconds"], "logo" in settings,
+                             longer=lambda c: voice.slower(settings["voice"], c), safety=cs.settings(os.environ) is not None) > ONE_RUN:
             raise fv.VersionRefused("too_much_for_one_run")
     return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
 
