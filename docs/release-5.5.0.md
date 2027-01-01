@@ -29,7 +29,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - No check finds everything. Something shorter than a second can be missed.
 - Ukrainian, Swedish and Arabic sound cannot be listened to again by Azure's service. It counts as checked when the exact words passed in the script, in the translation and translated back into English, before they were spoken.
 - Microsoft did not train its text check for Ukrainian, Swedish, Arabic and Korean.
-- A reference picture of more than 4 MB, after Studio prepared it, is refused with a message. A width of about 1280 pixels is enough.
+- A reference picture of more than 4 MB is checked in a smaller copy of at most 1280 pixels. The picture that goes to Fal is not changed.
 - Videos from before the switch-on stay as they are, with a note.
 
 ## 3. Money, ledger and jobs (lanes 1 and 2)

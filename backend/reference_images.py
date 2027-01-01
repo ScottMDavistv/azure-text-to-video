@@ -37,6 +37,7 @@ MAX_UPLOAD_SIDE = 8000
 MIN_SIDE = 64
 MAX_SIDE = 2048                             # what is kept and sent; the video is 1280 x 720
 MAX_STORED = 12 * 1024 * 1024
+CHECK_SIDE = 1280                           # the length of a video's picture
 MAX_TRIES = 40                              # every use of a real address, whatever its answer
 MAX_REQUESTS = 20
 MAX_BODIES = 10                             # full copies: ten times the image's size
@@ -54,7 +55,7 @@ class ReferenceRefused(Exception):
 
 
 # ----------------------------------------------------------------------------------- upload
-def clean(raw):
+def clean(raw, *, side=MAX_SIDE, quality=95):
     """(new JPEG bytes, width, height) from an uploaded file, or ReferenceRefused."""
     import warnings
     from PIL import Image, ImageOps
@@ -72,10 +73,10 @@ def clean(raw):
                     raise ReferenceRefused("image_too_small")
                 if getattr(im, "n_frames", 1) != 1:
                     raise ReferenceRefused("image_invalid")
-                im.draft("RGB", (MAX_SIDE, MAX_SIDE))
+                im.draft("RGB", (side, side))
                 im.load()
                 im = ImageOps.exif_transpose(im)
-                im.thumbnail((MAX_SIDE, MAX_SIDE))
+                im.thumbnail((side, side))
                 if min(im.size) < MIN_SIDE:                         # a very long, thin strip
                     raise ReferenceRefused("image_too_small")
                 if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
@@ -87,7 +88,7 @@ def clean(raw):
                 new = Image.new("RGB", im.size)                     # pixels only: nothing of the old file's info
                 new.paste(im)
                 out = BytesIO()
-                new.save(out, "JPEG", quality=95, subsampling=0)
+                new.save(out, "JPEG", quality=quality, subsampling=0)
     except ReferenceRefused:
         raise
     except MemoryError:
@@ -98,6 +99,12 @@ def clean(raw):
     if len(data) > MAX_STORED:
         raise ReferenceRefused("image_too_large")
     return data, *new.size
+
+
+def smaller(data):
+    """A smaller copy of a stored picture, for the content check alone: Azure takes at most 4 MB. It is kept nowhere and never
+    sent to Fal. ADMIN allowed this use of Pillow on December 31, 2026; it opens the picture in the one place above."""
+    return clean(data, side=CHECK_SIDE, quality=88)[0]
 
 
 def blob_key(project_id, image):
