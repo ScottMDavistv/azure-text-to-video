@@ -89,7 +89,7 @@ def w(monkeypatch):
 
 @pytest.fixture
 def often(monkeypatch):
-    """Old pieces are read again every third run here, not every tenth: the same rule, fewer simulated minutes."""
+    """Old pieces are read again every third run here, not every fifth: the same rule, fewer simulated minutes."""
     monkeypatch.setattr(les, "COVERAGE_SWEEP_EVERY", 3)
 
 
@@ -616,6 +616,25 @@ def test_only_the_collector_may_record_and_an_old_run_cannot(w):
         w.ledger.record_coverage(w.collector, epoch=int(acct["collectorEpoch"]), claim=int(acct["collectorClaim"]) - 1, gen=1, read={}, facts=[])
 
 
+def test_an_ordinary_read_over_quiet_days_does_not_enlarge_the_pieces_of_history(w):
+    """Found by the round through 5,000 IDs: enlarged after every halving, a dense old piece was never read."""
+    own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.minutes(3)
+    w.days(5, every=24)
+    w.minutes(2)
+    step = w.cov("req")["step"]
+    w.clock.step(minutes=1)
+    end = w.clock() - 3 * DAY
+    assert send(w, [], start=end - DAY, end=end, kind="dense") == {"state": "narrowed", "problem": None}
+    less = w.cov("req")["step"]
+    assert less < step
+    for _ in range(3):                                                # each reaches back five days to the newest request
+        w.clock.step(minutes=1)
+        assert send(w, [[r["RowKey"][len("seen:req:"):][:30], r["rid"], r["rid"], r["endpoint"], e["endedAt"], e["status"]]
+                        for r, e in zip(w.facts("req"), w.ledger._rows("seenend:"))])["state"] == "complete"
+    assert w.cov("req")["step"] == less
+
+
 # ------------------------------------------------------------------ old and new programs together, and switched off
 def evidence(w):
     """Every row the collector of 5.4.4 writes, without the writer's clock marks."""
@@ -656,7 +675,11 @@ def test_both_records_agree_about_every_id(monkeypatch):
     w = CoverWorld(monkeypatch, coverage="record", mode="both")
     history(w, 40, w.clock() + timedelta(seconds=10))
     w.clock.step(hours=1)
-    w.minutes(2)
+    for _ in range(20):                                               # every fifth run reads an old piece in place of the old list
+        w.minutes()
+        a = w.acct()
+        if w.problem() is None and w.row(f"ev:recon:r-{a['collectorEpoch']}-g{a['lastObsGeneration']}")["readStatus"] == "read":
+            break
     a = w.acct()
     recon = w.row(f"ev:recon:r-{a['collectorEpoch']}-g{a['lastObsGeneration']}")
     assert set(json.loads(recon["requestIds"])) == {r["rid"] for r in w.facts("req")} and set(json.loads(recon["billedIds"])) == {r["rid"] for r in w.facts("bill")}

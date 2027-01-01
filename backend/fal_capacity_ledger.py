@@ -2921,7 +2921,8 @@ class Ledger:
                 ops += self._aged_out(feed, _fact_time(_utc(acct["baselineAt"])), askable, "new_model")
             base.update(models=json.dumps(self._coverage_models()), sweptAt="", sweepTo=askable, roundAt="")
         used = _fact_at(hi) - _fact_at(lo)
-        if kind != "check" and len(every) <= COVERAGE_WINDOW // 4 and used >= timedelta(seconds=int(base["step"])):
+        history = kind == "sweep" or kind == "recent" and now - _fact_at(hi) > BALANCE_FRESH      # an ordinary read says nothing about old pieces
+        if history and len(every) <= COVERAGE_WINDOW // 4 and used >= timedelta(seconds=int(base["step"])):
             base["step"] = min(COVERAGE_STEP_MAX, int(base["step"]) * 2)
         if kind == "recent":
             settled = max(_fact_time(_utc(acct["baselineAt"])), min(hi, _fact_time(now - COVERAGE_OVERLAP)))
@@ -3096,7 +3097,7 @@ class Ledger:
         terms = [x for x in sorted(terms) if self._get("ev:reqterm:t-" + x) is None]
         return {"baselineAt": acct["baselineAt"], "feeds": feeds, "problem": self._coverage_problem(acct), "residual": self._residual_terms(acct),
                 "next": urgent + sorted(behind, key=lambda x: x["from"]) + [x for _, x in sorted(again, key=lambda x: x[0])],
-                "terms": terms[:50], "oldList": self.coverage != "enforce" and len(self._rows("reqbind:")) <= COVERAGE_OLD_LIST}
+                "terms": terms[:50], "oldList": len(self._rows("reqbind:")) <= COVERAGE_OLD_LIST}
 
     def _recon_row(self, acct, obs, epoch, obs_gen):
         """The reconciliation of one generation. With coverage in force it is the mark that all three lists were covered to

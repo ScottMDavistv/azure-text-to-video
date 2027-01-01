@@ -62,7 +62,7 @@ FEED_MAX_RANGE = timedelta(days=89)
 RATE_LIMIT_WAIT = 6                          # seconds before the single retry of a Fal 429          # Fal caps a billing-events / requests date range at 90 days
 UNFINISHED_LOOKBACK = timedelta(hours=24)
 TAG_KEY = "vr-op"
-COVERAGE_SWEEP_EVERY = 10                    # runs between two old pieces that are read again (R246)
+COVERAGE_SWEEP_EVERY = 5                     # runs between two old pieces that are read again (R246)
 CALLS_A_RUN = 9                              # Fal answers about ten calls a minute; history is read with what a run has left of these
 LIVE_PAGES = 3                               # with R246: pages of the shared request list, and of an ordinary read by itself
 HISTORY_EVERY = 3                            # "both": every third run reads history in place of the old list, until there is none left

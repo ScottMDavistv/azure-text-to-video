@@ -772,6 +772,8 @@ resolved. Each has its own receipt (`covgen:`), bound to that run's observation,
 run read all three lists up to now and the writer knows of no problem. Whoever switches R246 on waits for that, not for exit code 0.
 
 **Order:** writer and balance reader of 5.5; writer `record`; reader `both`; when `coverage.complete` is true in several runs in a
-row, writer `enforce`; then reader `only`. **Way back:** reader `both`, one finished run, then writer `record`. The rows stay. The
+row, writer `enforce`; then reader `only`. **Way back:** reader `both`, then wait for a `recon` row that
+was read whole (at most two runs; up to 200 IDs), then writer `record`. Above 200 IDs 5.4.4 cannot read its list at Fal's speed any more,
+so then there is no way back to its rule, only to a stopped ledger. The rows stay. The
 first read must happen while the baseline is less than 89 days old (baseline about Dec 22, 2026: before about Mar 20, 2027).
 **A new model** needs the last 89 days read again with it before anything new is approved (`scope_changed`, `not_read_again`).

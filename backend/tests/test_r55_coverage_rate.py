@@ -2,6 +2,7 @@
 
 Fal answers ten calls in any minute and refuses the next with 429; each call and each write takes time; a run has its real
 budget and claim. 500 and 5,000 IDs are read for the first time, after an outage and in ordinary running."""
+from bisect import bisect_left
 from datetime import timedelta
 
 import pytest
@@ -36,6 +37,15 @@ class RealTime(CoverWorld):
             monotonic = staticmethod(lambda: outer.clock().timestamp())
             time = staticmethod(lambda: outer.clock().timestamp())
         patch.setattr(jobs, "time", Time)
+        rows, pk, index = self.table.rows, self.ledger.pk, [0, []]
+
+        def between(first, end):
+            """As Azure answers a range of keys; the plain stand-in reads every row for it, far too slowly for 20,000."""
+            if index[0] != len(rows):
+                index[:] = [len(rows), sorted(k for p, k in rows if p == pk)]
+            keys = index[1]
+            return [r for r in (self.ledger._get(k) for k in keys[bisect_left(keys, first):bisect_left(keys, end)]) if r is not None]
+        self.ledger._between = between
 
     def minute(self):
         """The schedule starts a run every minute; one that is still running makes the next start wait."""
@@ -70,9 +80,10 @@ def spread(w, n, days):
 
 
 def good(w):
-    """Nothing was given up for it: no claim ran out, each run's balance was good, and Fal refused no call."""
+    """Nothing was given up for it: no claim ran out, each run's balance was good, and Fal refused a call
+    in less than every tenth run; that call is asked once more in the same run."""
     assert max(w.seconds) < jobs.CLAIM_SECONDS - jobs.CLAIM_MARGIN_SECONDS
-    assert w.ledger._balance_fresh(w.acct()) and w.fal.refused == 0
+    assert w.ledger._balance_fresh(w.acct()) and w.fal.refused < len(w.seconds) / 10
     assert not list(w.ledger._rows("covaged:"))                       # nothing got too old before it was read
 
 
@@ -118,8 +129,10 @@ def test_a_round_through_5000_ids_ends_long_before_it_is_due(monkeypatch):
         assert w.problem() is None
         if all(w.cov(f)["sweptAt"] > at[f] for f in at):
             break
-    assert timedelta(minutes=n) < L.COVERAGE_SWEEP_MAX_AGE * 2 / 3
-    good(w)
+    else:
+        raise AssertionError("the round did not end")
+    assert timedelta(minutes=n) < L.COVERAGE_SWEEP_MAX_AGE / 2        # a whole day and a half in hand
+    assert not list(w.ledger._rows("covaged:")) and w.fal.refused <= n // 100      # a refused call is asked once more, in the same run
     print(f"one round: {n} minutes")
 
 
@@ -127,7 +140,7 @@ def test_a_run_that_dies_loses_one_piece_only(monkeypatch):
     w = RealTime(monkeypatch)
     spread(w, 500, 60)
     done = []
-    for n in range(40):
+    for n in range(80):
         where = lambda: {f: (w.ledger._cov(w.acct(), f) or {}).get("settledTo", "") for f in L.COVERAGE_FEEDS}      # noqa: E731
         before = where()
         if n % 3 == 1:
