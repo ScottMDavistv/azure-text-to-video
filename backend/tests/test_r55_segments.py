@@ -3,6 +3,11 @@
 The real API, ledger writer, joining job and media checks over the synthetic Studio. ``films`` adds to the stand-in for the
 private storage what only the bin's job uses: a delete under an ETag.
 """
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
+
 import io
 import json
 import os

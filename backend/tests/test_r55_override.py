@@ -1,4 +1,9 @@
 """Release 5.5 (R259): ADMIN's override, one exact item at a time. Azure and the fresh sign-in are stand-ins."""
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
+
 import sys
 from datetime import timedelta
 from types import ModuleType

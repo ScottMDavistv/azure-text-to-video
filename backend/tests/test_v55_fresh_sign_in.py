@@ -1,4 +1,9 @@
 """R208, R259: only a sign-in made after the action was opened, with a second factor, by the owner, counts."""
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
+
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
