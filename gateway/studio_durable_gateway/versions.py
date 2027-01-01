@@ -18,6 +18,9 @@ MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-scripts\Z"), "lv-script", 201),
     (re.compile(rf"/projects/(?P<project>{ID})/film-descriptions\Z"), "lv-description", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-checks\Z"), "lv-film-check", 202),                       # 5.5
+    (re.compile(rf"/projects/(?P<project>{ID})/content-overrides\Z"), "lv-item-release", 200),               # 5.5 (R259): the next three
+    (re.compile(rf"/projects/(?P<project>{ID})/film-viewings\Z"), "lv-viewing", 201),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-viewings/{ID}/release\Z"), "lv-film-release", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions/preview\Z"), "lv-version-preview", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-services/start\Z"), "lv-services-start", 200),
@@ -26,10 +29,11 @@ MUTATIONS = (
 STOP = ((re.compile(rf"/projects/(?P<project>{ID})/film-services/stop\Z"), "lv-services-stop", 200),)
 SERVICES = routes.Route("lv-services", re.compile(rf"/projects/(?P<project>{ID})/film-services\Z"), True, "json", None)
 NO_BODY = frozenset({"lv-services-stop", "lv-services-start"})
-BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-film-check": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024, "lv-services-stop": 0, "lv-services-start": 0}
+BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-film-check": 1024, "lv-item-release": 4096, "lv-viewing": 1024, "lv-film-release": 4096, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024, "lv-services-stop": 0, "lv-services-start": 0}
 _ONE = rf"/projects/(?P<project>{ID})/film-versions/{ID}"
 FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/(?:[a-z]{2}|all))?\Z"), True, "video", None)
-READS = (routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
+VIEWING = routes.Route("lv-viewing-video", re.compile(rf"/projects/(?P<project>{ID})/film-viewings/{ID}/video\Z"), True, "video", None)
+READS = (VIEWING, routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
          routes.Route("lv-version-read", re.compile(_ONE + r"\Z"), True, "json", None),
          routes.Route("lv-version-stills", re.compile(_ONE + r"/stills\Z"), True, "json", None),
          routes.Route("lv-version-words", re.compile(_ONE + r"/words\Z"), True, "json", None),
@@ -41,7 +45,7 @@ REASONS = frozenset({
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
     "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped",
-    "content_held", "content_not_checked", "one_file_too_large", "one_file_there", "too_much_for_one_run", "not_enough_disk", "version_missing", "file_missing"})
+    "content_held", "content_not_checked", "override_off", "override_not_allowed", "sign_in_again", "viewing_over", "one_file_too_large", "one_file_there", "too_much_for_one_run", "not_enough_disk", "version_missing", "file_missing"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "content_refused", "content_unchecked", "safety_unavailable", "safety_limit_reached", "model_refused", "over_the_approved_amount"}
@@ -133,6 +137,10 @@ def payload_ok(name, d):
         return set(d) == {"quote_id"} and bool(canonical_uuid(d["quote_id"]))
     if name == "lv-film-check":
         return set(d) == {"quote_id", "version_id", "again"} and bool(canonical_uuid(d["quote_id"])) and (d["version_id"] is None or bool(canonical_uuid(d["version_id"]))) and type(d["again"]) is bool
+    if name == "lv-viewing":
+        return set(d) == {"quote_id", "version_id", "item"} and bool(canonical_uuid(d["quote_id"])) and (d["version_id"] is None or bool(canonical_uuid(d["version_id"]))) and _sha(d["item"])
+    if name in ("lv-item-release", "lv-film-release"):
+        return set(d) == {"item", "reason"} | ({"kind"} if name == "lv-item-release" else set()) and _sha(d["item"]) and type(d["reason"]) is str and 3 <= len(d["reason"].strip()) <= 300 and d.get("kind", "text") in ("text", "image")
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
     keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro", "approve_before"} if name == "lv-version" else set())
@@ -257,10 +265,19 @@ def receipt(name, d, sent):
         _need(d["quote_id"] == sent["quote_id"] and d["settings"].get("words", {}).get("task") == "describe")
         return d
     if name == "lv-film-check":
-        _need(set(d) == {"quote_id", "version_id", "state", "findings"} and (d["quote_id"], d["version_id"]) == (sent["quote_id"], sent["version_id"])
+        may = d.get("may_release", [])
+        _need(type(may) is list and len(may) <= 20 and all(type(m) is dict and set(m) == {"item", "language"} and _sha(m["item"]) and (m["language"] is None or _language(m["language"])) for m in may)
+              and (("may_release" in d) == ("incomplete" in d)) and ("may_release" not in d or d["state"] == "refused") and type(d.get("incomplete", False)) is bool)
+        _need(set(d) - {"may_release", "incomplete"} == {"quote_id", "version_id", "state", "findings"} and (d["quote_id"], d["version_id"]) == (sent["quote_id"], sent["version_id"])
               and d["state"] in ("before", "checking", "passed", "released", "refused", "unchecked") and type(d["findings"]) is list and len(d["findings"]) <= 800
               and bool(d["findings"]) == (d["state"] == "refused") and all(map(_finding, d["findings"])))
         return {**d, "findings": d["findings"][:60]}
+    if name == "lv-viewing":
+        _need(set(d) == {"viewing_id", "item", "ends_at"} and bool(canonical_uuid(d["viewing_id"])) and d["item"] == sent["item"] and _time(d["ends_at"]))
+        return d
+    if name in ("lv-item-release", "lv-film-release"):
+        _need(d == {"item": sent["item"], "released": True})
+        return d
     if name == "lv-version-preview":
         _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money", "approve_before"} and _time(d["approve_before"]) and _sha(d["settings_digest"])
               and _whole(d["maximum_micro"]) and _whole(d["seconds"], 3600))

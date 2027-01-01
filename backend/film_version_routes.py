@@ -553,16 +553,21 @@ async def check_film(project_id: UUID, request: Request):
             made, files, source = datetime.fromisoformat(v["endedAt"]), _films_of(v), v["settings"]["one"]["from"] if v["kind"] == "one" else v["id"]
 
         def answer(state, findings=()):
-            return {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+            out = {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+            if state == "refused" and os.environ.get("STUDIO_SAFETY_OVERRIDE") == "1":          # R259: what ADMIN may look at and release
+                out["incomplete"] = any(s and s["state"] == safety.REFUSED and not safety.final(s) for s, _ in seen)
+                out["may_release"] = [{"item": f[2], "language": f[3]} for f in files if checks.may_be_released(pid, f[2])]
+            return out
         if made < safety.since(os.environ):
             return answer("before")
         seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
-        if held := [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]:
+        held = [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]
+        if held and not (doc["again"] and any(s and s["state"] == safety.REFUSED and not safety.final(s) for s, _ in seen)):
             return answer("refused", held)
-        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or s["state"] != safety.PASSED)]
+        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or not safety.final(s))]
         if not open_:
             return answer("released" if any(free for _, free in seen) else "passed")
-        unsure = any(s is not None for s, free in seen if not free and (s is None or s["state"] != safety.PASSED))
+        unsure = any(s is not None for s, free in seen if not free and (s is None or not safety.final(s)))
         settings = {"check": {"version": source, "files": [{"name": n, "size_bytes": size, "sha256": sha, "language": code} for n, size, sha, code in open_]}}
         for n in range(1, LOOKS_AT_MOST + 1):
             vid = str(uuid5(NAMESPACE_URL, f"film-check:{safety.POLICY}:{pid}:{doc['quote_id']}:{doc['version_id']}:{n}"))

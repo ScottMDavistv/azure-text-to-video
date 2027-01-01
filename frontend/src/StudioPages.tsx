@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
 import { checkText, createFilmChecks, mayBeSeen } from './contentSafety.mjs'
+import { StudioReleaseFilm } from './StudioRelease'
 import type { FilmCheck, FilmChecks } from './contentSafety.mjs'
 import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, shownVersions, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
@@ -147,8 +148,8 @@ export function StudioPages(parts: StudioExtras & {
   const held = useCallback((id: string) => hasFilms && versions.off !== true && (versions.versions === null || (safety && !mayBeSeen(checks.get(id)))), [hasFilms, versions, safety, checks])
   const describing = useRef<ReturnType<typeof createDescriptions> | null>(null)
   useEffect(() => {
-    if (ready && versions.versions) describing.current?.feed(ready.split(','), versions.versions, () => watch.current?.refresh())
-  }, [ready, versions.versions])
+    if (ready && versions.versions) describing.current?.feed(ready.split(',').filter(id => !held(id)), versions.versions, () => watch.current?.refresh())
+  }, [ready, versions.versions, held])
 
   useEffect(() => {
     const mine = createPlayer({ publish: setPlayer, describe: versionProblem })
@@ -339,8 +340,9 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
   const captioned = !!version?.voice?.captions
   const whole = version && (allInOne(version) ? version : versions.find(v => v.one?.from === version.id && v.state === 'ready')) || null       // where the one file is
   const check = checks?.get(version?.id ?? id), closed = checks !== null && !mayBeSeen(check)
+  // no answer about the check (new work is paused, for example): the server alone decides when Play is pressed
   // of a voice-over, each language passes by itself: a finding in one does not hold the others back
-  const blocked = closed && !(check?.state === 'refused' && code !== null && !check.findings.some(r => r.language === code || r.language === null))
+  const blocked = closed && check?.state !== 'waiting' && !(check?.state === 'refused' && code !== null && !check.findings.some(r => r.language === code || r.language === null))
   const keyOf = (v: Version | null, c: Language | null) => v ? 'v:' + v.id + (c ? ':' + c : '') : id
   const key = keyOf(version, code)
   const start = (v: Version | null, c: Language | null) => load(keyOf(v, c), async signal => {
@@ -373,7 +375,10 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
             : blocked && canPlay ? <p>{check?.state === 'refused' ? 'Held back' : check?.state === 'unchecked' ? 'Could not be checked' : 'Being checked'}</p>
             : canPlay ? <button type="button" className="primary" onClick={() => start(version, code)}>Play</button> : <p>Playing is not turned on.</p>}</div>}
         {checks && checkText(check) && <p role="status">{checkText(check)}</p>}
-        {check?.state === 'unchecked' && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
+        {checks && version?.voice && (check?.state === 'passed' || check?.state === 'released') && (code === 'uk' || code === 'sv' || code === 'ar') && <p className="muted">{LANGUAGES[code]}: the words were checked before they were spoken. The sound itself could not be listened to again.</p>}
+        {check?.state === 'refused' && !!check.mayRelease?.length && films && <StudioReleaseFilm key={version?.id ?? id} films={films} quote={id} version={version?.id ?? null} files={check.mayRelease} onReleased={() => checkAgain(version?.id ?? id)} />}
+        {check?.state === 'refused' && check.incomplete && <p className="muted">A part of it could not be checked, so it cannot be released. Checking again renders nothing.</p>}
+        {(check?.state === 'unchecked' || check?.incomplete) && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
         {showing?.notice && <p role="alert">{showing.notice}</p>}
         {code && <div className="studio-choices">
           <label>Voice{' '}<select value={code} onChange={event => { const c = event.target.value as Language; setLanguage(c); if (!closed) start(version, c) }}>

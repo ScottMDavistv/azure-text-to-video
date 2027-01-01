@@ -48,6 +48,11 @@ export type FilmsApi = {
   approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
   describe(quoteId: string, signal?: AbortSignal): Promise<Version>
   check(quoteId: string, versionId: string | null, again: boolean, signal?: AbortSignal): Promise<import('./contentSafety.mjs').FilmCheck>
+  signInAgain(): Promise<string>
+  releaseItem(what: { kind: 'text' | 'image'; item: string; reason: string }, fresh: string, signal?: AbortSignal): Promise<void>
+  beginViewing(quoteId: string, versionId: string | null, item: string, fresh: string, signal?: AbortSignal): Promise<{ id: string; endsAt: string }>
+  viewing(id: string, signal?: AbortSignal): Promise<Blob>
+  releaseFilm(viewingId: string, item: string, reason: string, fresh: string, signal?: AbortSignal): Promise<void>
   words(id: string, signal?: AbortSignal): Promise<Words>
   captions(id: string, signal?: AbortSignal): Promise<Captions>
   stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>
@@ -64,6 +69,7 @@ export function createVideoApi(options: {
   requestTimeoutMs?: number
   studioOneClip?: boolean
   r184Ledger?: boolean
+  freshTokenProvider?: () => Promise<string>
   ownerTokenProvider?: (interactive?: boolean) => Promise<string>
   r184Setup?: boolean
 }): {

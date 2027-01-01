@@ -11,6 +11,7 @@ from datetime import timedelta
 
 import pytest
 
+import azure_post
 import film_logo as fl
 import film_versions as fv
 import film_voice as voice
@@ -286,7 +287,7 @@ def test_a_connection_that_took_all_the_time_sends_nothing(monkeypatch):
         sock = real(*a, **k)
         time.sleep(0.4)
         return sock
-    monkeypatch.setattr(fs.socket, "create_connection", slow)
+    monkeypatch.setattr(azure_post.socket, "create_connection", slow)
     with pytest.raises(TimeoutError):
         fs.post_once(url, headers={}, body=b"secret", limit=10, seconds=0.3)
     assert gone.wait(5) and got == [b""]

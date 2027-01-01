@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from azure.core.exceptions import ServiceRequestError
 
+import azure_post
 import film_version_routes as fvr
 import film_versions as fv
 import finishing_job_main as fj
@@ -310,7 +311,7 @@ def test_a_stop_during_the_connection_sends_nothing(monkeypatch):
         out = real(address, **kw)
         stopped[0] = stopped[0] or bool(got)                                                        # the first request passes, the second one is stopped here
         return out
-    monkeypatch.setattr(fs.socket, "create_connection", slow)
+    monkeypatch.setattr(azure_post.socket, "create_connection", slow)
 
     def check():
         if stopped[0]:

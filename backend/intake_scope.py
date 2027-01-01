@@ -68,6 +68,10 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/film-scripts/parsed",
         rf"/projects/{_SCOPE_ID}/film-scripts",
         rf"/projects/{_SCOPE_ID}/film-descriptions",
+        rf"/projects/{_SCOPE_ID}/film-checks",                                   # 5.5: asks for the check of a finished video
+        rf"/projects/{_SCOPE_ID}/content-overrides",                             # 5.5 (R259): these three also need a new sign-in
+        rf"/projects/{_SCOPE_ID}/film-viewings",
+        rf"/projects/{_SCOPE_ID}/film-viewings/{_SCOPE_ID}/release",
         rf"/projects/{_SCOPE_ID}/film-versions/preview",
         rf"/projects/{_SCOPE_ID}/film-versions",
         rf"/projects/{_SCOPE_ID}/film-services/start",                            # 5.4.2: its Stop is a stop route below

@@ -107,6 +107,7 @@ export function readOldPrompts(d, projectId, quoteId) {
 
 // ---- words for people
 const REASON_TEXT = Object.freeze({
+  override_off: 'Releasing a held-back item is not turned on.', override_not_allowed: 'This cannot be released. Give a reason of 3 to 300 characters. What is rated high, sexual content from medium, and what could not be checked can never be released.', sign_in_again: 'Sign in again with your second factor, then press the button within five minutes.', viewing_over: 'The private viewing is over. Start it again.',
   content_held: 'The content check holds this video back, so nothing can be made from it.', content_not_checked: 'This video has not passed the content check yet. Open it on the Watch page to see where the check is.',
   services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',

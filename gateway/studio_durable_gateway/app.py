@@ -425,14 +425,14 @@ LV_REASON_CODES = frozenset({
     "not_ready", "not_idle", "not_stopped", "challenge_stale", "activation_missing", "activation_exists",
     "activation_invalid", "activation_expired", "activation_mismatch", "activation_revoked", "evidence_incomplete",
     "operation_conflict", "conflict_unresolved", "bill_anomaly_unresolved", "keys_unverified", "keys_mismatch",
-    "content_refused", "content_unchecked", "safety_unavailable", "safety_limit_reached",                     # 5.5 (R257)
+    "content_refused", "content_unchecked", "picture_too_large_to_check", "safety_unavailable", "safety_limit_reached",                     # 5.5 (R257)
 })
 
 
 def _where(rows):
-    """5.5 (R257): which fields the content check is about. Fixed words and small numbers; the text itself never."""
+    """5.5 (R257, R259): which fields the content check is about. Fixed words and small numbers; the text itself never."""
     ok = type(rows) is list and 1 <= len(rows) <= 400 and all(
-        type(r) is dict and set(r) == {"field", "number", "language", "category", "level"} and r["field"] in ("look", "shot", "picture", "line", "description")
+        type(r) is dict and set(r) - {"item", "kind"} == {"field", "number", "language", "category", "level"} and (("item" in r) == ("kind" in r)) and ("item" not in r or (type(r["item"]) is str and re.fullmatch(r"[0-9a-f]{64}", r["item"]) and r["kind"] in ("text", "image") and r["level"] is not None)) and r["field"] in ("look", "shot", "picture", "line", "description")
         and (r["number"] is None or (type(r["number"]) is int and 1 <= r["number"] <= 999)) and (r["language"] is None or r["language"] in versions.LANGUAGES)
         and (r["category"], r["level"]) != (None, 0) and (r["category"] in ("sexual", "hate", "self_harm", "violence") and type(r["level"]) is int and r["level"] in (2, 4, 6)
                                                             or (r["category"] is None and r["level"] is None)) for r in rows)
@@ -453,7 +453,7 @@ def _lv_reason(response):
         return None
     # 5.4 part 3: which line or shot of the owner's own script it is about, as a small number only
     return {"code": code, **{k: detail[k] for k in ("line", "shot") if type(detail.get(k)) is int and 0 < detail[k] <= 999},
-            **(_where(detail.get("where")) if code in ("content_refused", "content_unchecked") else {})}
+            **(_where(detail.get("where")) if code in ("content_refused", "content_unchecked", "picture_too_large_to_check") else {})}
 
 
 def _body_limit(name):
@@ -1042,12 +1042,12 @@ class DurableOwnerGateway(OwnerGateway):
         return routes.match(method, path, query, read_routes=read_routes)
 
     def _video_limit(self, route):
-        return LONG_VIDEO_MAX_BYTES if route.name in (EXPORT_ROUTE.name, versions.FILE.name, segments.FILE.name) else super()._video_limit(route)
+        return LONG_VIDEO_MAX_BYTES if route.name in (EXPORT_ROUTE.name, versions.FILE.name, versions.VIEWING.name, segments.FILE.name) else super()._video_limit(route)
 
     def _video_stream_policy(self, route):
         # ChatGPT ed6f317 Medium 4: the long-video export stops on disconnect and
         # within the same total time Studio allows for this read. One-clip: unchanged.
-        return LONG_VIDEO_STREAM_DEADLINE_S if route.name in (EXPORT_ROUTE.name, versions.FILE.name, segments.FILE.name) else super()._video_stream_policy(route)
+        return LONG_VIDEO_STREAM_DEADLINE_S if route.name in (EXPORT_ROUTE.name, versions.FILE.name, versions.VIEWING.name, segments.FILE.name) else super()._video_stream_policy(route)
 
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:
