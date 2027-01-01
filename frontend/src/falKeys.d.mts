@@ -2,19 +2,20 @@ export type KeyPurpose = 'render' | 'billing' | 'requests' | 'clip'
 export interface FalKey {
   purpose: KeyPurpose; version: string; program: { image: string; identity: string; rulesInForce: boolean } | null
   expiresAt: string; daysLeft: number; warn: boolean
-  state: 'in_use' | 'recorded' | 'ended' | 'wrong_key' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
+  state: 'in_use' | 'can_return' | 'recorded' | 'ended' | 'wrong_key' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
   failedRuns: number; oldStillOn: boolean; candidateVersion: string | null; endOldInFalSince: string | null
   replacedAt: string | null; savedBy: string | null; seenAt: string | null; checkedAt: string | null
+  checksItself: boolean; refusedWhy: string | null
 }
 export interface FalKeysStatus { started: boolean; keys: FalKey[]; idle: boolean | null; sendingStopped: boolean | null; endsFirst: string | null; unclear: { purpose: KeyPurpose; since: string; looks: number; mayEnd: boolean } | null }
 export interface KeysStart { keys: { purpose: KeyPurpose; expiresAt: string }[]; confirm: string }
 export interface KeyCheck {
   purpose: KeyPurpose; state: 'open' | 'unanswered' | 'superseded' | 'passed' | 'refused' | 'used'; reason: string | null
-  checkedAt: string | null; expiresAt: string | null; permissions: string[] | null; recheck: boolean
+  checkedAt: string | null; expiresAt: string | null; permissions: string[] | null; recheck: boolean; itself: boolean
 }
 export interface FalKeysApi {
   status(signal?: AbortSignal): Promise<FalKeysStatus>
-  check(purpose: KeyPurpose, print: string | null, signal?: AbortSignal): Promise<string>
+  check(purpose: KeyPurpose, print: string | null, signal?: AbortSignal, endsOn?: string): Promise<string>
   result(check: string, signal?: AbortSignal): Promise<KeyCheck>
   preview(check: string, signal?: AbortSignal): Promise<{ purpose: KeyPurpose; expiresAt: string; confirm: string }>
   permit(check: string, confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ permit: string; expiresAt: string; key: string }>
@@ -29,7 +30,7 @@ export interface FalKeysApi {
 export interface Paste {
   forget(): void
   held(): boolean
-  check(purpose: KeyPurpose, text: string, options?: { signal?: AbortSignal }): Promise<{ ok: true; result: KeyCheck } | { ok: false; text: string }>
+  check(purpose: KeyPurpose, text: string, options?: { signal?: AbortSignal; endsOn?: string }): Promise<{ ok: true; result: KeyCheck } | { ok: false; text: string }>
   save(options?: { signal?: AbortSignal }): Promise<'saved' | 'unclear'>
 }
 export const PURPOSES: KeyPurpose[]

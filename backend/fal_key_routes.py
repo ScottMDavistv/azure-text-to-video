@@ -156,12 +156,13 @@ async def start(project_id: UUID, request: Request):
 
 @router.post("/{project_id}/fal-keys/checks")
 async def open_check(project_id: UUID, request: Request):
-    """With a fingerprint: a pasted key. Without: the key in use (R244)."""
+    """With a fingerprint: a pasted key. Without: the key in use (R244). ``endsOn``: a new billing key while the old one is over."""
     def run(client, body):
-        fp = body.get("fingerprint")
+        fp, ends = body.get("fingerprint"), body.get("endsOn")
+        _need(ends is None or (fp is not None and body["purpose"] == "billing" and type(ends) is str and re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", ends)))
         _need(body["purpose"] in PURPOSES and (fp is None or (type(fp) is str and SHA.fullmatch(fp))))
-        return _told(client.command("key_check_open", {"purpose": body["purpose"], **({"key_id_fp": fp} if fp else {})}))
-    return await _run(project_id, request, run, keys=({"purpose"}, {"fingerprint"}), then=_wake)
+        return _told(client.command("key_check_open", {"purpose": body["purpose"], **({"key_id_fp": fp} if fp else {}), **({"ends_on": ends} if ends else {})}))
+    return await _run(project_id, request, run, keys=({"purpose"}, {"fingerprint", "endsOn"}), then=_wake)
 
 
 @router.get("/{project_id}/fal-keys/checks/{check_id}")

@@ -57,6 +57,12 @@ test('the key leaves only sealed, for one permit, after the check and a new sign
   await assert.rejects(w.paste.save(), /Paste the key again/)
 })
 
+test('a date goes with a new billing key only when the page gives one', async () => {
+  const w = world()
+  await w.paste.check('billing', KEY, { endsOn: '2027-06-01' })
+  assert.deepEqual(w.sent[0].body, { purpose: 'billing', fingerprint: await fingerprint(KEY), endsOn: '2027-06-01' })
+})
+
 test('a refused key is forgotten, and the reason is said in plain words', async () => {
   for (const [answer, words] of [[{ ...PASSED, state: 'refused', reason: 'key_not_from_account' }, WORDS.key_not_from_account],
     [{ ...PASSED, state: 'refused', reason: 'something_new' }, /does not allow/], [{ ...PASSED, state: 'unanswered' }, /not read in time/]]) {

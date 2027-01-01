@@ -64,6 +64,7 @@ def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply)
     """Before the writer's general routes, so that only these exact names are answered here."""
     keys = KeyVersions(ledger)
     ledger.read_keys_end = keys.read_keys_end
+    ledger._key_may_return = keys.may_return
     ledger.bind_sends = True                       # from now on each send names the key it uses
 
     def add(path, name, roles, owner, required, optional):

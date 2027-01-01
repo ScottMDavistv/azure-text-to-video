@@ -37,11 +37,14 @@ def done(x=None, write=None):
     if x is not None: print(json.dumps(x))
     sys.exit(0)
 if a[:2] == ["account", "show"]: done({"id": arg("--subscription")})
-if a[:2] == ["resource", "list"]: done([{"id": k, "name": k.split("/")[-1]} for k in st["arm"] if ("/" + arg("--resource-type") + "/").lower() in k.lower() and not k.endswith("/executions")])
+if a[:2] == ["resource", "list"]: done([{"id": k, "name": k.split("/")[-1]} for k in st["arm"] if ("/" + arg("--resource-type") + "/").lower() in k.lower() and not k.endswith(("/executions", "/revisions"))])
 if a[:3] == ["role", "assignment", "list"]:
     s = arg("--scope")
+    if st["late"] and st["writes"] and "--include-inherited" not in a:
+        st["late"] -= 1; done(st["before"])
     done([r for r in st["rights"] if r["scope"] == s or ("--include-inherited" in a and s.startswith(r["scope"] + "/"))])
 if a[:3] == ["role", "assignment", "delete"]:
+    st["before"] = [r for r in st["rights"] if r["id"] == arg("--ids")]
     if not st["ignore"]: st["rights"] = [r for r in st["rights"] if r["id"] != arg("--ids")]
     done(write=["right-", arg("--ids").split("/")[-1]])
 if a[:3] == ["role", "assignment", "create"]:
@@ -72,7 +75,8 @@ sys.exit("unexpected: " + repr(a))
 def program(kind, name, env, trigger="Schedule", runs=()):
     at = f"{RG}/Microsoft.App/{kind}/{name}"
     return {at: {"id": at, "properties": {"configuration": {"triggerType": trigger}, "template": {"containers": [{"name": "x", "env": [{"name": k, "value": v} for k, v in env.items()]}]}}},
-            **({at + "/executions": {"value": [{"properties": {"status": s}} for s in runs]}} if trigger == "Manual" else {})}
+            **({at + "/executions": {"value": [{"properties": {"status": s}} for s in runs]}} if trigger == "Manual" and kind == "jobs" else {}),
+            **({at + "/revisions": {"value": [{"properties": {"active": False, "template": {"containers": [{"env": [{"name": "X", "value": "fal-render"}]}]}}}]}} if kind == "containerApps" else {})}
 
 
 def state():
@@ -91,8 +95,10 @@ def state():
         arm |= program("jobs", j, {}, "Manual", ["Succeeded", "Failed"])
     rights = [{"id": f"{VID}/secrets/{n}/r/{i}", "scope": f"{VID}/secrets/{n}", "principalId": WHO[w], "principalType": "ServicePrincipal", "roleDefinitionId": "/x/" + READER,
                "roleDefinitionName": "Key Vault Secrets User"} for i, (n, w) in enumerate((OLD | NOW).items())]
+    for role, acts in {"owner": [], "ours": ["Microsoft.KeyVault/vaults/secrets/*"], "almost": ["Microsoft.KeyVault/vaults/secrets/readMetadata/action"]}.items():
+        arm["/x/" + role] = {"properties": {"permissions": [{"actions": ["*"], "dataActions": acts, "notDataActions": []}]}}
     rights.append({"id": "/sub/r/9", "scope": f"/subscriptions/{SUB}", "principalId": "00000000-0000-4000-8000-0000000000dd", "principalType": "User", "roleDefinitionId": "/x/owner", "roleDefinitionName": "Owner"})
-    return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "vid": VID}
+    return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID}
 
 
 class Shell:
@@ -162,6 +168,24 @@ def _reader(st, **over):
     st["rights"].append({**st["rights"][0], "id": "/more", **over})
 
 
+REVS = f"{RG}/Microsoft.App/containerApps/ca-vr-prod-api/revisions"
+
+
+def _revision(st):
+    st["arm"][REVS]["value"][0]["properties"]["active"] = True
+
+
+def test_azure_may_show_the_old_list_for_some_seconds(run):
+    code, st, said = run.apply({**state(), "late": 3}, "rights")
+    assert code == 0 and [w[0] for w in st["writes"]] == ["right-"] * 4, said
+
+
+def test_a_wider_role_that_cannot_read_values_does_not_stop_it(run):
+    st = state()
+    _reader(st, scope=VID, roleDefinitionId="/x/almost", roleDefinitionName="Key Vault Something")
+    assert run(st, "rights")[0] == 0
+
+
 @pytest.mark.parametrize("break_it, word", [
     (lambda s: _env(s, "job-r184-lane-long", drop="STUDIO_FAL_RENDER_SECRET_NAME"), "would use an old entry"),
     (lambda s: _env(s, "job-r184-collector", OTHER="fal-billing-read"), "still names"),
@@ -171,7 +195,10 @@ def _reader(st, **over):
     (lambda s: s["arm"][f"{RG}/Microsoft.App/jobs/job-r51-api-probe/executions"].update(nextLink="https://x"), "not complete"),
     (lambda s: _reader(s, principalId=WHO["id-vr-prod-lv-adopter"]), "readers are not exactly"),
     (lambda s: _reader(s, principalId="00000000-0000-4000-8000-0000000000ff"), "readers are not exactly"),
-    (lambda s: _reader(s, scope=VID), "wider scope"),
+    (lambda s: _reader(s, scope=VID, roleDefinitionId="/x/ours", roleDefinitionName="Our own role"), "wider scope"),
+    (lambda s: _reader(s, scope=f"/subscriptions/{SUB}", roleDefinitionId="/x/ours", principalType="Group"), "wider scope"),
+    (lambda s: _revision(s), "still names"),
+    (lambda s: s["arm"][REVS].update(nextLink="https://x"), "not complete"),
     (lambda s: s["rights"][0].update(roleDefinitionId="/x/b86a8fe4-44ce-4948-aee5-eccb2c155cd7"), "readers are not exactly"),
     (lambda s: secret(s, "teams-fal-happy-render")["properties"]["attributes"].update(enabled=False), "not switched on"),
     (lambda s: s["rights"].remove(next(r for r in s["rights"] if r["scope"].endswith("fal-adopter-read"))), "cannot read it"),

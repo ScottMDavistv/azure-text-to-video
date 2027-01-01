@@ -1332,6 +1332,10 @@ class Ledger:
 
     bind_sends = False                                   # 5.5 (R211): ledger_key_writer.attach
 
+    def _key_may_return(self, acct, act):
+        """5.5 (R211): only ``ledger_key_versions`` can say yes: a key change alone ended this activation, and it came to nothing."""
+        return False
+
     def _key_fence(self, acct):
         """5.5 (R211): a change of a Fal key that is not finished holds every Resume. ``ledger_key_versions`` writes the field in
         the same commits as the change itself; without such a change there is none, and nothing differs."""
@@ -2848,7 +2852,7 @@ class Ledger:
                 raise LedgerRefused("activation_invalid")
             if not self._idle(acct):
                 raise LedgerRefused("not_idle")
-            if rp["keyIdFp"] == current["keyIdFp"]:
+            if rp["keyIdFp"] == current["keyIdFp"] and not (rp["vaultVersion"] == current["vaultVersion"] and self._key_may_return(acct, current)):
                 raise LedgerRefused("activation_invalid")
             first = False
         else:
