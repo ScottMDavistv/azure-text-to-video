@@ -3,7 +3,7 @@ an existing job with this text instead of its own work. It only reads, never see
   service <address>   from inside the private network: alive, and every address refuses a caller without its own identity
   recorded <purpose>… with the job's own identity: the version the ledger names is the one this job is set to today
   used <purpose>…     with the job's own identity: this very job really loaded each key lately, and when the key last really worked
-  service-used        in the balance reader: the key service takes this job's own identity and answers from the ledger; switches off nothing
+  service-used        in the balance reader: the key service knows this job's own identity and says what it may ask for. Asks for nothing else
   stops               in the balance reader: the ledger's own word that it is stopped and nothing is open (for old_entries.ps1)"""
 import json
 import os
@@ -20,16 +20,20 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def status(method, url, more=None):
+def ask(method, url, more=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     request = urllib.request.Request(url, method=method, data=b"{}" if method == "POST" else None, headers={**({"Content-Type": "application/json"} if method == "POST" else {}), **(more or {})})
     try:
         with opener.open(request, timeout=90) as r:
-            return r.status
+            return r.status, r.read(2000)
     except urllib.error.HTTPError as e:
-        return e.code
+        return e.code, b""
     except Exception as e:
-        return type(e).__name__
+        return type(e).__name__, b""
+
+
+def status(method, url):
+    return ask(method, url)[0]
 
 
 mode, rest = sys.argv[1], sys.argv[2:]
@@ -58,12 +62,9 @@ try:
         out["pass"] = bool(rest) and all(out[p]["confirmed"] is True for p in rest)
     elif mode == "service-used":
         from fal_key_callers import bearer
-        from ledger_identity import connect
-        got = connect(os.environ).read("key_switch_off")
-        out["nothingToDo"] = got.kind == "committed" and got.result["versions"] == []
-        if out["nothingToDo"]:                                        # otherwise the question itself would switch something off
-            out["asked"] = status("POST", os.environ["FAL_KEY_SERVICE_URL"] + "/v1/tidy", {"Authorization": bearer(os.environ)})
-        out["pass"] = out.get("asked") == 200
+        out["asked"], body = ask("GET", os.environ["FAL_KEY_SERVICE_URL"] + "/v1/who", {"Authorization": bearer(os.environ)})
+        out["may"] = json.loads(body)["may"] if out["asked"] == 200 else []
+        out["pass"] = out["may"] == ["tidy"]
     elif mode == "stops":
         from ledger_identity import connect
         got = connect(os.environ).read("key_stop_state")

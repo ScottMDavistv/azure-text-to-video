@@ -186,7 +186,6 @@
    "marker": "R55CHECK",
    "equals": {
     "pass": true,
-    "nothingToDo": true,
     "asked": 200
    },
    "keep": []
