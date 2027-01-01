@@ -64,7 +64,7 @@ def test_a_gap_stops_new_work_and_says_so_and_it_goes_on_by_itself(make, monkeyp
     s.platform.broken.add("req")
     s.minutes(15)
     got = s.builds().json()["readiness"]
-    assert problem(s) == "stale" and got["state"] == "waiting" and "waiting_for_ledger_data" in got["reasons"]
+    assert problem(s) == "read_failed" and got["state"] == "waiting" and "waiting_for_ledger_data" in got["reasons"]
     q = s.quote()
     hold = s.preview(q).json()
     refused = s.build(q, hold)

@@ -14,7 +14,7 @@ PK = f"fal:{base.ACCOUNT}"
 
 
 def disputes(w, row, left=True):
-    return [{k: v for k, v in d.items() if k != "n"} for d in w.ledger._issue_facts(row, left)]
+    return [{k: v for k, v in d.items() if k not in ("n", "id")} for d in w.ledger._issue_facts(w.acct(), row, left)]
 
 
 def bill_fact(w, at, rid, nano="5", key="a"):
@@ -53,7 +53,7 @@ def test_a_disputed_fact_that_then_disappears_stays_open(w):
         another_run(w)
         assert send(w, [bill_fact(w, at, rid, "7000")], feed="bill")["state"] == "complete"
     (done,) = issues(w, "resolved")
-    assert not issues(w) and json.loads(done["sights"]) == {"0": [0, 1]} and len({r.split("-")[2] for r in json.loads(done["runs"])}) == 2 and disputes(w, done, left=False)[0]["observed"][4] == "8000"      # what it was about stays on record
+    assert not issues(w) and sorted(json.loads(done["sights"])["0"]) == [0, 1] and len({w.ledger._get(r)["run"].split("-")[2] for r in json.loads(done["runs"])}) == 2 and disputes(w, done, left=False)[0]["observed"][4] == "8000"      # what it was about stays on record
 
 
 def test_each_fact_of_one_contradiction_is_settled_by_itself(w):
@@ -114,14 +114,15 @@ def test_more_missing_facts_than_one_row_holds_are_all_waited_for(w, monkeypatch
     assert all_of(facts)["state"] == "complete"
     w.clock.step(minutes=1)
     assert send(w, [])["problem"] == "contradicted"
-    (row,) = issues(w)
-    (hole,) = w.ledger._holes(w.acct(), "req")
-    assert 0 < row["count"] < 210 and hole["problem"] == "contradicted" and hole["since"] == facts[row["count"]][0]
-    assert all_of(facts[:row["count"]])["problem"] == "contradicted" and w.problem() == "contradicted"
+    rows = issues(w)
+    assert len(rows) > 1 and [f for r in sorted(rows, key=lambda r: r["loKey"]) for f in (d["expected"] for d in disputes(w, r))] == facts and not w.ledger._holes(w.acct(), "req")
+    assert all_of(facts[:rows[0]["count"]])["problem"] == "contradicted" and w.problem() == "contradicted"
     another_run(w)
     assert all_of(facts)["state"] == "complete" and issues(w)
-    another_run(w)
-    assert all_of(facts)["state"] == "complete" and not issues(w) and not w.ledger._holes(w.acct(), "req")
+    for _ in range(3):
+        another_run(w)
+        assert all_of(facts)["state"] == "complete"
+    assert not issues(w) and sum(len(json.loads(r["sights"])) for r in issues(w, "resolved")) == 210      # each one with its own two proofs
 
 
 # ------------------------------------------------------------------ HIGH 2: anything known to be incomplete stops at once
@@ -131,7 +132,7 @@ def test_one_list_that_could_not_be_read_stops_at_once_and_not_after_ten_minutes
     assert usable(w) == (True, True)
     w.fal.broken.add(feed)
     w.minutes()
-    assert w.problem() == "last_read_incomplete" and usable(w) == (False, False)
+    assert w.problem() == "read_failed" and usable(w) == (False, False)
     w.fal.broken.clear()
     w.minutes()
     assert usable(w) == (True, True)

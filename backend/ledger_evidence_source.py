@@ -526,8 +526,11 @@ class FalEvidenceSource:
         except TooMuch:
             if kind != "recent" or end != self._tick_now:
                 self.coverage_reads.append((feed, "dense", start, end, []))
+            else:
+                self.coverage_reads.append((feed, "failed", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:dense")
         except (ReadFailed, KeyError, TypeError, ValueError):
+            self.coverage_reads.append((feed, "failed", start, end, []))      # the writer keeps it: this list and this time are open
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:{kind}")
         return None
 

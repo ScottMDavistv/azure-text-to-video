@@ -198,7 +198,7 @@ def test_a_list_that_cannot_be_read_stops_its_coverage_only(w, feed):
     w.minutes(3)
     assert w.cov(feed)["coveredTo"] == before[feed]
     w.minutes(9)
-    assert w.problem() == "stale" and usable(w)[0] is False
+    assert w.problem() == "read_failed" and usable(w)[0] is False
     w.fal.broken.clear()
     w.minutes(2)
     assert w.problem() is None and usable(w) == (True, True)
@@ -614,7 +614,7 @@ def test_the_report_says_apart_whether_the_record_is_complete(w):
     assert w.minutes()["coverage"]["complete"] is True
     w.fal.broken.add("tag")
     got = w.minutes()                                                 # exit code 0 and a good balance, as asserted by the helper
-    assert got["coverage"]["complete"] is False and got["coverage"]["problem"] == "last_read_incomplete"
+    assert got["coverage"]["complete"] is False and got["coverage"]["problem"] == "read_failed"
     w.fal.broken.clear()
     w.ledger.coverage = None                                          # a writer that does not know it
     assert w.minutes()["coverage"] == {"reads": [], "complete": False, "problem": "unconfirmed"}

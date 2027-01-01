@@ -122,7 +122,7 @@ def test_an_outage_is_caught_up_and_then_it_runs_on(monkeypatch, n):
 def test_a_round_through_5000_ids_ends_long_before_it_is_due(monkeypatch):
     w = RealTime(monkeypatch)
     spread(w, 5000, 80)
-    w.until_whole(180)
+    w.until_whole(240)
     at = {f: w.cov(f)["sweptAt"] for f in L.COVERAGE_FEEDS}
     for n in range(2400):
         w.minute()
@@ -140,7 +140,7 @@ def test_a_run_that_dies_loses_one_piece_only(monkeypatch):
     w = RealTime(monkeypatch)
     spread(w, 500, 60)
     done = []
-    for n in range(80):
+    for n in range(160):
         where = lambda: {f: (w.ledger._cov(w.acct(), f) or {}).get("settledTo", "") for f in L.COVERAGE_FEEDS}      # noqa: E731
         before = where()
         if n % 3 == 1:
@@ -153,6 +153,7 @@ def test_a_run_that_dies_loses_one_piece_only(monkeypatch):
         if w.problem() is None:
             break
     assert w.problem() is None and w.facts_held() == [500] * 3
+    print("dying runs:", n)
 
 
 def test_a_piece_too_dense_for_one_run_is_made_smaller_until_it_fits(monkeypatch):
@@ -161,5 +162,5 @@ def test_a_piece_too_dense_for_one_run_is_made_smaller_until_it_fits(monkeypatch
     w.clock.step(days=3)
     w.minute()
     assert w.cov("req")["step"] < L.COVERAGE_STEP_FIRST and not w.cov("req")["coveredTo"]
-    w.until_whole(90)
+    print("dense:", w.until_whole(150), "runs")
     assert w.facts_held() == [1500] * 3

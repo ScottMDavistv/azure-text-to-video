@@ -113,7 +113,7 @@ def test_h2_a_refused_read_is_neither_the_first_nor_the_second_proof(w, how):
         got = send(w, facts) if good else send(w, facts, scope=L.coverage_scope(["x/y"])) if how == "other models" else send(w, facts[:2])
         assert (got["state"] == "complete") is good
     go(False), go(False), go(False)
-    assert len([d for r in issues(w) for d in w.ledger._issue_facts(r)]) == (1 if how == "other models" else 2)
+    assert len([d for r in issues(w) for d in w.ledger._issue_facts(w.acct(), r)]) == (1 if how == "other models" else 2)
     go(True)
     assert issues(w)                                                       # the first good one, after three refused ones
     go(True)
@@ -128,7 +128,7 @@ def test_h2_disputes_side_by_side_are_read_apart_so_that_one_can_close(w):
     w.minutes()
     w.fal.hidden.clear()
     w.fal.hidden.add(rids[2])                                              # five are back, one is not
-    left = lambda: {d["expected"][2] for r in issues(w) for d in w.ledger._issue_facts(r)}       # noqa: E731
+    left = lambda: {d["expected"][2] for r in issues(w) for d in w.ledger._issue_facts(w.acct(), r)}       # noqa: E731
     for _ in range(40):
         w.minutes()
         if left() == {rids[2]}:

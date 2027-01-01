@@ -51,7 +51,7 @@ def test_1_a_dispute_outlives_time_and_epochs_and_only_its_own_proof_closes_it(w
         w.minutes()
     (still,) = issues(w)
     (done,) = issues(w, "resolved")
-    assert [d["key"] for d in w.ledger._issue_facts(still)] == [fact_of(w, "req", two)] and [d["key"] for d in w.ledger._issue_facts(done, left=False)] == [fact_of(w, "req", one)]
+    assert [d["key"] for d in w.ledger._issue_facts(w.acct(), still)] == [fact_of(w, "req", two)] and [d["key"] for d in w.ledger._issue_facts(w.acct(), done, left=False)] == [fact_of(w, "req", one)]
     assert usable(w) == (False, False)
     w.fal.hidden.clear()
     w.caught_up(20)
@@ -284,9 +284,9 @@ def test_1b_the_two_reads_are_of_two_finished_runs(w):
     assert read(w, facts)["state"] == "complete"                          # its word does not count: this is the second one
     (row,) = issues(w, "resolved")
     runs = json.loads(row["runs"])
-    assert len(runs) == 2 and all(w.ledger._ended(r) for r in runs) and tick["claim"] not in {r.split("-")[2] for r in runs}
+    assert len(runs) == 2 and tick["claim"] not in {w.ledger._get(r)["run"].split("-")[2] for r in runs}
     for r in runs:                                                        # both receipts stay, and name what was read
-        (piece,) = [x for x in w.ledger._rows("covpiece:req:") if x["RowKey"].endswith(r)]
+        piece = w.ledger._get(r)
         assert piece["digest"] == coverage_digest(facts) and w.ledger._piece_good(w.acct(), piece)
 
 
@@ -300,7 +300,7 @@ def test_1b_a_bill_with_two_amounts_stays_open_while_both_are_known(w, later):
     bill["nano"] = 9000
     w.minutes()
     (row,) = issues(w)
-    (d,) = w.ledger._issue_facts(row)
+    (d,) = w.ledger._issue_facts(w.acct(), row)
     assert (d["expected"][4], d["observed"][4]) == ("7000", "9000") and len(w.facts("bill")) == 1 and usable(w) == (False, False)
     if later == "both":
         w.fal.bill(rid, at, nano=7000)
@@ -411,7 +411,7 @@ def test_4b_a_missing_or_changed_receipt_stops_resume(w, what):
     w.minutes()
     assert usable(w) == (True, True)
     begin = L._fact_time(L._utc(w.acct()["baselineAt"]))
-    first = [k for k in w.table.rows if k[1].startswith("covpiece:req:" + begin)]
+    first = [k for k in w.table.rows if k[1].startswith("covpiece:req:r") and w.table.rows[k]["since"] == begin]
     assert len(first) >= 2
     for k in first:
         row = w.table.rows[k]

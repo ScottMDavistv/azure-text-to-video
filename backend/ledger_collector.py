@@ -94,12 +94,28 @@ def batches(rows, size=None, epoch=0, max_bytes=None):
 
 
 def cover(client, reads, *, now, scope, epoch, claim, gen, before_call):
-    """R246: each complete read of one of Fal's lists, in parts. Returns [[feed, kind, how it ended]]. Nothing here stops the run:
-    a list that is refused or not confirmed just stays uncovered, and the next run reads from there. The same part is sent
-    again only after an unclear answer; the writer answers a part it already has without writing."""
+    """R246: each complete read of one of Fal's lists, in parts. Returns [[feed, kind, how it ended]]. The same part is sent
+    again only after an unclear answer; the writer answers a part it already has without writing. A list that could not be read is told
+    first, and one that the writer did not take right away: that it is open has to be on record. If even that cannot be written, this run must
+    not end as a good one; its evidence of money is already published, and without its last row nothing new is allowed."""
     from fal_capacity_ledger import COVERAGE_PART, coverage_digest
     ended = []
-    for feed, kind, start, end, facts in reads:
+
+    def failed(feed, start, end):
+        read = {"feed": feed, "kind": "failed", "start": start.isoformat(), "end": end.isoformat(), "part": 1, "parts": 1, "digest": coverage_digest([]), "scope": scope}
+        for _ in range(MAX_TRIES_PER_BATCH):
+            before_call()
+            o = client.command("record_coverage", {"epoch": epoch, "claim": claim, "gen": gen, "read": read, "facts": []})
+            if o.kind == COMMITTED:
+                return
+            if o.kind == REFUSED:
+                break
+        raise CollectorHalt("coverage failure not recorded", batch_index=None, code=o.code if o.kind == REFUSED else "unconfirmed")
+    for feed, kind, start, end, facts in sorted(reads, key=lambda r: r[1] != "failed"):
+        if kind == "failed":
+            failed(feed, start, end)
+            ended.append([feed, "history" if end != now else "recent", "read_failed"])
+            continue
         size = COVERAGE_PART[feed]
         chunks = [facts[i:i + size] for i in range(0, len(facts), size)] or [[]]
         digest, how = coverage_digest(facts), "unconfirmed"
@@ -112,6 +128,7 @@ def cover(client, reads, *, now, scope, epoch, claim, gen, before_call):
                     break
             how = o.result["problem"] or o.result["state"] if o.kind == COMMITTED else o.code if o.kind == REFUSED else "unconfirmed"
             if o.kind != COMMITTED:
+                failed(feed, start, end)
                 break
         ended.append([feed, "history" if kind == "recent" and end != now else kind, how])
     return ended
