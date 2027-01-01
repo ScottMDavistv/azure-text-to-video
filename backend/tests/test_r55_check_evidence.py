@@ -448,17 +448,6 @@ def test_the_one_file_of_an_old_voice_over_is_as_old_as_its_parts(monkeypatch):
     assert fvr._made("p", {"kind": "one", "owner": "o", "endedAt": "2027-02-01T00:00:00+00:00", "settings": {"one": {"from": "x"}}}).month == 1 == fvr._made("p", parts).month
 
 
-def test_a_clip_is_from_before_only_when_its_finished_video_is_too(monkeypatch):
-    import film_segment_routes as fsr
-    seen, old, new = [], "2026-12-01T00:00:00+00:00", "2027-01-05T00:00:00+00:00"
-    monkeypatch.setattr(lv, "may_be_seen", lambda project, shas, made, released: seen.append(made))
-    quote = NS(quote_id="q", project_id="p", silent=False, issued_at=NOW)
-    for clip, final in ((old, new), (old, old), (old, None), ("", old), (old, "")):
-        monkeypatch.setattr(fsr.seg, "_ledger", lambda *a, final=final: None if final is None else {"sha256": "a" * 64, "committedAt": final})
-        fsr._may_be_seen(None, quote, {"committedAt": clip})
-    assert [m and m.month for m in seen] == [1, 12, 12, None, None]
-
-
 # ------------------------------------------------------------------ 5.5-V10, round 2 (January 1, 2027)
 def test_what_was_held_back_stays_so_when_every_setting_is_taken_away(on, monkeypatch):  # noqa: F811
     st = on

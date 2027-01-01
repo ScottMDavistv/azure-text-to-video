@@ -8,9 +8,9 @@ const refuse = () => { throw new Error('The list of clips could not be read.') }
 const STATES = ['saved', 'binned', 'gone', 'missing', 'not_saved']
 
 export function readSegmentList(d, projectId) {
-  if (!d || d.project_id !== projectId || !whole(d.bytes) || !whole(d.left_out) || !Array.isArray(d.videos) ||
+  if (!d || d.project_id !== projectId || !whole(d.bytes) || !whole(d.left_out) || ![undefined, true].includes(d.no_files) || !Array.isArray(d.videos) ||
       !d.videos.every(v => ID.test(v?.quote_id ?? '') && (v.approved_at === null || time(v.approved_at)) && (v.newest_at === null || time(v.newest_at)) && whole(v.clips, 99) && whole(v.binned, 99) && whole(v.bytes))) refuse()
-  return { bytes: d.bytes, leftOut: d.left_out, videos: d.videos.map(v => ({ id: v.quote_id, at: v.approved_at ?? v.newest_at, clips: v.clips, binned: v.binned, bytes: v.bytes })) }
+  return { bytes: d.bytes, leftOut: d.left_out, noFiles: d.no_files === true, videos: d.videos.map(v => ({ id: v.quote_id, at: v.approved_at ?? v.newest_at, clips: v.clips, binned: v.binned, bytes: v.bytes })) }
 }
 export function readClip(c) {
   if (!c || !whole(c.position, 99) || !c.position || !whole(c.duration_s, 3600) || !STATES.includes(c.state) || !(c.until === null || time(c.until)) ||
@@ -50,7 +50,7 @@ export function clipState(clip, now = Date.now()) {
 
 const TEXT = {
   segment_missing: 'This clip is not there.', segment_gone: 'This clip was deleted for good.', segment_in_use: 'A video that is being made needs this clip. Try again when it is finished.',
-  segment_in_bin: 'This clip is in the bin. Take it back first.', segment_not_in_bin: 'This clip is not in the bin.', segment_unproven: 'This clip does not match its record. Nothing was changed.',
+  segment_in_bin: 'This clip is in the bin. Take it back first.', segment_not_in_bin: 'This clip is not in the bin.', segment_not_checked: 'A single clip has no content check of its own, so it cannot be downloaded. The finished video can.', segment_unproven: 'This clip does not match its record. Nothing was changed.',
   confirm_mismatch: 'Something changed since you looked. Read it again, then decide.' }
 export const segmentProblem = cause => Object.hasOwn(TEXT, cause?.code ?? '') ? TEXT[cause.code] : versionProblem(cause)
 

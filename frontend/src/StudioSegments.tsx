@@ -54,7 +54,7 @@ export function StudioSegments({ api, nameOf, saveFile }: {
   return <section className="studio-card studio-segments" aria-labelledby="saved-clips">
     <div className="panel-heading"><h2 id="saved-clips">Saved clips</h2>
       <button type="button" className="secondary" disabled={!!busy} onClick={() => { setOpen(''); setAsked(null); void work('read', readList.current) }}>Refresh</button></div>
-    <p className="muted">Each shot as it was rendered, kept privately.{list ? ` Together ${size(list.bytes)}.` : ''} A clip in the bin stays stored and can be taken back at any time; no new video uses it.</p>
+    <p className="muted">Each shot as it was rendered, kept privately.{list ? ` Together ${size(list.bytes)}.` : ''} A clip in the bin stays stored and can be taken back at any time; no new video uses it.{list?.noFiles ? ' Single clips cannot be downloaded while the content check is on, because they have no check of their own. Finished videos can.' : ''}</p>
     {notice && <p role="status">{notice}</p>}
     {!list ? !notice && <p role="status">Reading your clips…</p> : !list.videos.length ? <p>No clip yet.</p> : <ul className="studio-versions">
       {list.videos.map(v => <li key={v.id}>
@@ -74,7 +74,7 @@ export function StudioSegments({ api, nameOf, saveFile }: {
                   <button type="button" className="secondary" onClick={() => setAsked(null)}>Keep it</button></span></div>}</th>
             <td>{c.seconds} s</td><td>{c.savedAt ? dayTime(c.savedAt) : ''}</td><td>{c.bytes ? size(c.bytes) : ''}</td>
             <td><span className="studio-actions">
-              {c.state === 'saved' && <><button type="button" className="secondary" disabled={!!busy} aria-label={`Download shot ${c.position}`} onClick={() => void download(c)}>{busy === 'get' + c.position ? 'Getting it…' : 'Download'}</button>
+              {c.state === 'saved' && <>{!list.noFiles && <button type="button" className="secondary" disabled={!!busy} aria-label={`Download shot ${c.position}`} onClick={() => void download(c)}>{busy === 'get' + c.position ? 'Getting it…' : 'Download'}</button>}
                 <button type="button" className="secondary" disabled={!!busy} aria-label={`Move shot ${c.position} to the bin`} onClick={() => void ask(c)}>Move to bin…</button></>}
               {c.state === 'binned' && <button type="button" className="secondary" disabled={!!busy} aria-label={`Take shot ${c.position} back`} onClick={() => void change(c.position, signal => api.back(open, c.position, signal))}>Take back</button>}
             </span></td></tr>)}</tbody></table></div>)}
