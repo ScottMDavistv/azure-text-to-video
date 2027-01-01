@@ -21,6 +21,12 @@ export const WORDS = {
   key_rights_unknown: 'The approved rights for this key could not be read. Nothing was saved.',
   keys_not_started: 'The Fal keys page is not set up yet.',
   keys_not_adopted: 'The first set-up is not finished yet. Every job must have loaded its key, and Fal must have confirmed all four. Studio does this by itself; look at the list below.',
+  keys_not_handed_over: 'One step of the set-up is left: the install’s receipt. See “Last step of the set-up” on this page.',
+  keys_handed_over: 'The set-up is finished already.',
+  key_job_unknown: 'A run that is not one of the approved jobs asked for this key. It did not get it.',
+  key_run_record: 'This is not Azure’s whole answer about that run, or its times do not fit. Copy the whole answer again. Nothing was changed.',
+  key_run_other: 'This answer is about another run than the ones named here. Nothing was changed.',
+  key_run_not_over: 'Azure says that this run is not over. Wait, then ask Azure again. Nothing was changed.',
   keys_started: 'The Fal keys page is already set up.',
   activation_missing: 'No render key is turned on. Turn one on in the ledger setup first.',
   activation_mismatch: 'The render key in use is another one than the install wrote down. Nothing was changed.',
@@ -87,10 +93,12 @@ export function readKeys(data) {
   need(data && typeof data.started === 'boolean' && Array.isArray(data.keys) && data.keys.length === (data.started ? 4 : 0))
   for (const [i, k] of data.keys.entries()) {
     need(k.purpose === PURPOSES[i] && HEX32.test(k.version) && time(k.expiresAt) && time(k.usableUntil) && Number.isInteger(k.daysLeft) && STATES.includes(k.state)
+      && Array.isArray(k.heldBy) && k.heldBy.every(h => typeof h.job === 'string' && typeof h.execution === 'string' && time(h.since))
       && typeof k.warn === 'boolean' && typeof k.oldStillOn === 'boolean' && (k.candidateVersion === null || HEX32.test(k.candidateVersion))
       && (k.seenAt === null || time(k.seenAt)) && (k.savedBy === null || typeof k.savedBy === 'string')
       && typeof k.checksItself === 'boolean' && (k.refusedWhy === null || typeof k.refusedWhy === 'string'))
   }
+  need(data.handedOver === null || typeof data.handedOver === 'boolean')
   const u = data.unclear
   need(u === null || (PURPOSES.includes(u.purpose) && time(u.since) && Number.isInteger(u.looks) && typeof u.mayEnd === 'boolean'))
   return data
@@ -134,9 +142,31 @@ export function createFalKeys({ request, project }) {
     start: (confirm, ownerToken, signal) => post('/start', { confirm }, signal, { ownerToken }),
     discardPreview: async (purpose, version, signal) => confirmOf(await post('/discard/preview', { purpose, version }, signal)),
     discard: (purpose, version, confirm, ownerToken, signal) => post('/discard', { purpose, version, confirm }, signal, { ownerToken }),
+    runPreview: async (record, signal) => {
+      const data = await post('/runs/preview', { record }, signal)
+      need(HEX64.test(data.confirm) && data.execution === record.name && time(data.endedAt))
+      return data
+    },
+    endRun: (record, confirm, ownerToken, signal) => post('/runs/close', { record, confirm }, signal, { ownerToken }),
+    handoverPreview: async (receipt, signal) => confirmOf(await post('/handover/preview', { receipt }, signal)),
+    handover: (receipt, confirm, ownerToken, signal) => post('/handover', { receipt, confirm }, signal, { ownerToken }),
     unclearPreview: async signal => confirmOf(await post('/unclear/preview', {}, signal)),
     endUnclear: (confirm, ownerToken, signal) => post('/unclear/close', { confirm }, signal, { ownerToken }),
   }
+}
+
+const RECORD = ['id', 'name', 'status', 'startTime', 'endTime']
+/** The command that asks Azure about exactly one run. It only reads. */
+export function askAzure(held) {
+  const part = held.job.split('/')
+  return `az containerapp job execution show --name ${part.at(-1)} --resource-group ${part[4]} --job-execution-name ${held.execution} --query "{id:id,name:name,status:properties.status,startTime:properties.startTime,endTime:properties.endTime}" --output json`
+}
+/** Azure's answer as ADMIN pasted it, or null. Only the five facts are taken. */
+export function azureRecord(text) {
+  try {
+    const got = JSON.parse(text)
+    return RECORD.every(k => typeof got[k] === 'string' && got[k]) ? Object.fromEntries(RECORD.map(k => [k, got[k]])) : null
+  } catch { return null }
 }
 
 export const POLL_MS = 5000

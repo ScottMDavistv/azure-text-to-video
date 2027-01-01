@@ -24,7 +24,7 @@ from test_r184_capacity_ledger import ACCOUNT, release
 from test_r184_protocol_v3 import DEPLOY, H
 from test_r55_coverage import history as made
 from test_v55_key_service import URL, Secrets
-from test_v55_key_versions import FP, NEW, V, World, refused
+from test_v55_key_versions import FP, JOBS, NEW, RUN, V, World, refused
 
 MODES = [("enforce", "only"), ("enforce", "both"), ("record", "both"), (None, None)]
 HELD = {V["render"]: "r", V["billing"]: "1", V["requests"]: "2", V["clip"]: "3", NEW: "new"}      # what the vault holds: version -> the key's ID
@@ -49,7 +49,7 @@ class Both(World):
         cfg = ws.WC(tenant=ws.TENANT, audience=ws.AUDIENCE, studio_client_id=ws.STUDIO, owner_oids=[ws.OWNER_OID],
                     role_oids={r: [o] for r, o in self.oids.items() if keys or r != ROLE_KEYS}, more_roles=(ROLE_KEYS,) if keys else ())
         self.ledger.coverage, self.keys_on = coverage, keys
-        self.writer = TestClient(ws.create_app(self.ledger, cfg, jwks, key_versions=keys), headers=ws.ledger_hdr(self))
+        self.writer = TestClient(ws.create_app(self.ledger, cfg, jwks, key_versions=JOBS if keys else False), headers=ws.ledger_hdr(self))
         self.collector = Caller(ws.COLLECT_OID, ROLE_COLLECT)
         self.platform = Platform(self.clock, self.nano, self.ledger.shapes)
         self.run = Collector(self.platform, self.client, self.clock, patch, mode=mode)
@@ -156,7 +156,7 @@ def test_an_ordinary_run_keeps_the_record_and_names_its_keys(both):
     for p in ("billing", "requests"):
         got = w.k.read_worked(w.collector, purpose=p)
         assert got["confirmed"] is True and got["workedAt"], (p, got)
-    assert json.loads(w.row("keyruns:billing")["runs"]) == {}
+    assert w.k._open("billing") == {}
 
 
 @pytest.mark.parametrize("purpose", ["billing", "requests"])
@@ -262,7 +262,7 @@ def test_a_paid_shot_is_sent_billed_and_saved_with_the_names_of_its_keys(both):
     bind = w.ledger.read_bind(w.adopter, item_key=item)
     args = {"bind_id": bind["bindId"], "blob_key": archive_path("p1", "a1", 1, bind["bindId"]), "blob_etag": "x", "size_bytes": 9, "sha256": H("a")}
     clip = w.client(ROLE_ADOPT_LONG)
-    o = clip.command("key_use_begin", {"purpose": "clip", "version": V["clip"], "key_id_fp": FP["clip"], "proof": False})
+    o = clip.command("key_use_begin", {"purpose": "clip", "version": V["clip"], "key_id_fp": FP["clip"], "proof": False, "execution": RUN["clip"]})
     assert o.kind == COMMITTED, o.code
     named = jobs.clip_client(clip, o.result["useId"])
     for _ in range(2):                                                            # a lost answer, asked again

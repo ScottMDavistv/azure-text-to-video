@@ -56,7 +56,7 @@ class Client:
 def test_the_contract_fits_the_code():
     methods = {n for n, f in inspect.getmembers(KeyVersions, inspect.isfunction) if not n.startswith("_")}
     assert set(METHODS) == set(KEY_COMMANDS) | set(KEY_READS)
-    assert set(METHODS.values()) == methods - {"start_values", "permit_values", "read_keys_end", "may_return", "stamp"}
+    assert set(METHODS.values()) == methods - {"start_values", "permit_values", "read_keys_end", "may_return", "stamp", "sending"}
     for name in METHODS:
         given = set(inspect.signature(getattr(KeyVersions, METHODS[name])).parameters)
         row = KEY_COMMANDS.get(name)

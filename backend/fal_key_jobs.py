@@ -68,15 +68,17 @@ def _loaded_with(purpose, version):
     """What else is known of this loading: the vault's own end date, and the name of this run in Azure."""
     import os
     from studio_vault_credentials import ENDS
-    more = {"vault_end": ENDS.get((ENTRIES[purpose], version)), "execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME")}
-    return {k: v for k, v in more.items() if v}
+    end = ENDS.get((ENTRIES[purpose], version))
+    return {"execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""), **({"vault_end": end} if end else {})}
 
 
 def begin_use(client, purpose, version, key, *, proof):
     """This version was read from the vault, and this is the key in it: its ID's fingerprint goes to the ledger, never the key.
     The number of this use; ``end_uses`` says that it is over. Anything but a clear "right key" stops the job."""
-    fp = sha256(key.partition(":")[0].encode()).hexdigest()
-    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof, **_loaded_with(purpose, version)})
+    fp, more = sha256(key.partition(":")[0].encode()).hexdigest(), _loaded_with(purpose, version)
+    if not more["execution"]:                                        # Azure always names a run; without the name nothing it does could count
+        raise KeyNotTold(purpose)
+    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof, **more})
     if o.kind != COMMITTED:                                          # two writers at once, or the ledger is away
         raise KeyNotTold(purpose)
     if o.result["state"] != "right_key" or not o.result["useId"]:
@@ -409,15 +411,34 @@ def _noting(fal, ask):
     return asked
 
 
-def lane_key(client, env, read_key, uses):
-    """The rendering job with an activated key: each run that loads it is written down first. Each send is bound to that key by the
-    ledger as well. Another key, or no clear answer: no key for the run, so nothing is sent."""
+def lane_key(client, env, read_key, uses, *, attest=False):
+    """The rendering job: each run that loads its key is written down first, also one that only attests a new key. Each send is bound to
+    that key by the ledger as well. Another key, or no clear answer: no key for the run, so nothing is sent."""
     def read():
         key = read_key()
         if not uses:
-            uses.append(begin_use(client, "render", env[_SETTINGS["render"][1]], key, proof=False))
+            uses.append(begin_use(client, "render", env[_SETTINGS["render"][1]], key, proof=attest))
         return key
     return read
+
+
+def lane_client(client, uses):
+    """The job's client, with one addition: before a run's first attempt, the ledger is told which loaded key this holder of the lane
+    sends with. Without its clear yes no attempt is made."""
+    told = set()
+
+    class Named:
+        def __getattr__(self, name):
+            return getattr(client, name)
+
+        def command(self, name, args=None, *, execution_id=None, **kw):
+            if name == "create_intent" and execution_id not in told:
+                o = client.command("key_use_lane", {"use_id": uses[0]}, execution_id=execution_id)
+                if o.kind != COMMITTED:
+                    return o
+                told.add(execution_id)
+            return client.command(name, args, **({"execution_id": execution_id} if execution_id is not None else {}), **kw)
+    return Named()
 
 
 def lane_loaded(client, read_named):

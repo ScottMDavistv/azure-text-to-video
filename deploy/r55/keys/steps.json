@@ -193,7 +193,8 @@
  },
  "off_at_start": {
   "writer": [
-   "LEDGER_KEY_VERSIONS"
+   "LEDGER_KEY_VERSIONS",
+   "LEDGER_KEY_JOBS"
   ],
   "api": [
    "STUDIO_FAL_KEYS",
@@ -225,6 +226,7 @@
      ],
      "env": {
       "LEDGER_KEY_VERSIONS": "1",
+      "LEDGER_KEY_JOBS": "@@THREE_JOBS@@",
       "LEDGER_ROLE_OIDS": "@@WRITER_ROLES@@"
      },
      "revision": "r55-550-keys"
