@@ -7,25 +7,28 @@ five minutes. Three uses, each only with ADMIN's approval:
                              and says OK, HOLD or BACK. It changes nothing. Meant for Windows' Task Scheduler on ADMIN's main PC, every
                              30 minutes, from before the first minute of the new schedule until R222 replaces it.
   -Back                      Shows the one change back to 300 seconds, with its SHA-256. It changes nothing.
-  -Back -Approved <sha256>   Sends exactly that change, once, and reads it back. It needs no stop of the ledger or of the services: no
+  -Back -Approved <sha256> -NobodyElse
+                             Sends exactly that change, once, and reads it back. It needs no stop of the ledger or of the services: no
                              program, setting or run is touched, only how often Azure looks. A lost answer is looked up, never repeated.
 
 ADMIN can approve the SHA-256 of the way back together with the faster schedule, so that it is ready. It stays the same as long as nobody
 changes the job. Exit 0: OK or done. 2: HOLD or stopped. 3: BACK.
 #>
 param([switch]$Look, [switch]$Back, [string]$Folder = '', [ValidatePattern('^([0-9a-f]{64})?$')][string]$Approved = '', [Parameter(Mandatory)][string]$Subscription, [string]$LogWorkspace = '',
-    [string]$Group = 'rg-textvideo-r4-window', [string]$Job = 'job-vr-prod-finishing', [string]$Python = 'python', [double]$Pace = 1)
+    [string]$Group = 'rg-textvideo-r4-window', [string]$Job = 'job-vr-prod-finishing', [string]$Python = 'python', [double]$Pace = 1, [switch]$NobodyElse)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($Look -eq $Back) { throw 'either -Look or -Back' }
 if ($Look -and (-not $Folder -or $LogWorkspace -cnotmatch '^[0-9a-z-]{1,40}$')) { throw '-Look needs -Folder and -LogWorkspace' }
+if ($Approved -and -not $NobodyElse) { throw 'nothing is changed without ADMIN''s word that nobody else changes anything meanwhile: -NobodyElse' }
 Import-Module (Join-Path $PSScriptRoot 'Rollout.psm1') -Force
 $engine = Get-Module Rollout
+$only = $null; if ($Approved) { $only = Enter-OnlyOne 'the voice job back to five minutes'; if (-not $only) { Write-Host 'STOP: another script of this release is at work on this computer. Nothing was changed'; exit 2 } }
 if ($Look) { $null = New-Item -ItemType Directory -Force -Path $Folder; $Folder = (Resolve-Path -LiteralPath $Folder).Path }
 $code = & $engine {
     param($Look, $Folder, $Approved, $Subscription, $LogWorkspace, $Group, $Job, $Pace)
     $log = [IO.Path]::GetTempFileName()
-    $script:S = @{ log = $log; phase = $null; phases = [System.Collections.Generic.List[object]]::new(); said = (Now); beat = 60; pace = $Pace; changes = 0
+    $script:S = @{ log = $log; phase = $null; phases = [System.Collections.Generic.List[object]]::new(); said = (Now); beat = 60; pace = $Pace; changes = 0; notes = (Join-Path (Get-Home) 'notes'); sent = [ordered]@{}
         plan = [ordered]@{ subscription = $Subscription; api_version = '2024-03-01'; log_workspace = $LogWorkspace; parts = [ordered]@{ voice = [ordered]@{ kind = 'jobs'; group = $Group; name = $Job } } } }
     try {
         Start-Phase 'The voice job'; $doc = (Read-Parts @('voice')).voice; $every = Get-Field $doc 'properties.configuration.eventTriggerConfig.scale.pollingInterval'
@@ -48,7 +51,8 @@ $code = & $engine {
         Say "  the change: every 300 s instead of every 60, and nothing else. SHA-256 $sha"
         if (-not $Approved) { return 0 }
         if ($Approved -cne $sha) { Stop-Rollout 'this is not the approved change; the job is not as it was then' }
-        $r = Send-Azure 'patch' (Get-Path $script:S.plan.parts.voice) $body 'back'; if ($r.Contains('failed')) { Say "  Azure's answer: $($r.error). Nothing is sent again; looking what became of it" }
+        $number = [guid]::NewGuid().ToString(); $null = Add-Note ([ordered]@{ asked = (Stamp (Now)); plan = $sha; step = 'voice-job-back'; part = 'voice'; number = $number; path = (Get-Path $script:S.plan.parts.voice); does = 'microsoft.app/jobs/write' })
+        $r = Send-Azure 'patch' (Get-Path $script:S.plan.parts.voice) $body 'back' $number; if ($r.Contains('failed')) { Say "  Azure's answer: $($r.error). Nothing is sent again; looking what became of it" }
         $ends = (Now).AddSeconds(600 * $script:S.pace + 1)
         while ($true) {
             $doc = (Read-Parts @('voice')).voice; $state = [string](Get-Field $doc 'properties.provisioningState'); $now = Get-FaceSha $doc
@@ -58,7 +62,7 @@ $code = & $engine {
         }
     } catch [RolloutStop] { Say "STOP: $($_.Exception.Message)"; return 2 } finally { Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue }
 } ([bool]$Look) $Folder $Approved $Subscription $LogWorkspace $Group $Job $Pace
-$code = @($code)[-1]
+$code = @($code)[-1]; if ($only) { $only.Dispose() }
 if (-not $Look) { exit $code }
 if ($code) { Write-Host 'HOLD: this look gave no whole answer'; exit 2 }
 & $Python (Join-Path $PSScriptRoot '../../tools/rollout/voice_job_schedule.py') watch $Folder

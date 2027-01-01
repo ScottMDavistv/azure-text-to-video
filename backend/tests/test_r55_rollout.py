@@ -51,11 +51,31 @@ def app(name):
     return {"name": name, "location": "East US", "properties": {"provisioningState": "Succeeded", "managedEnvironmentId": "/env", "workloadProfileName": None, "template": t, "configuration": {"activeRevisionsMode": "Multiple", "ingress": ingress}}, "revisions": {"old": {"active": True, "template": t}}}
 
 
-def as_it_is(doc):
+def canon(x):
+    """As the engine writes it: names in order, whole numbers without a point."""
+    if isinstance(x, dict):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + canon(x[k]) for k in sorted(x)) + "}"
+    if isinstance(x, list):
+        return "[" + ",".join(canon(v) for v in x) + "]"
+    return str(int(x)) if isinstance(x, float) and x == int(x) else json.dumps(x, ensure_ascii=False)
+
+
+def sha(x):
+    return sha256(x.encode()).hexdigest()
+
+
+def path_of(p, subscription="s"):
+    return f"/subscriptions/{subscription}/resourceGroups/{p['group']}/providers/Microsoft.App/{p['kind']}/{p['name']}"
+
+
+def as_it_is(doc, p, subscription="s"):
     """What read_start.ps1 would write about this part."""
-    return copy.deepcopy({**{k: doc[k] for k in ("name", "location", "identity", "properties") if k in doc}, **({"activeRevisions": [f"{doc['name']}--{k}" for k, v in doc["revisions"].items() if v["active"]]} if "revisions" in doc else {})})
+    at, on = path_of(p, subscription), {f"{doc['name']}--{k}": v for k, v in doc.get("revisions", {}).items() if v["active"]}
+    revisions = {n: {"id": f"{at}/revisions/{n}".lower(), "made": v.get("created", "2026-12-31T00:00:00+00:00").replace("+00:00", ".000Z"), "image": v["template"]["containers"][0]["image"], "template": sha(canon(v["template"]))} for n, v in on.items()}
+    return copy.deepcopy({"id": at, "type": "Microsoft.App/" + p["kind"], **({"revisions": revisions} if "revisions" in doc else {}), **{k: doc[k] for k in ("name", "location", "identity", "properties") if k in doc}, **({"activeRevisions": [f"{doc['name']}--{k}" for k, v in doc["revisions"].items() if v["active"]]} if "revisions" in doc else {})})
 
 
+ANCHOR = {"name": "5.4.4-I1", "receipt": "d41f7d2f" + "0" * 52 + "a74e", "result": "PASS", "done": {}, "end": None}
 WATCH = {"marker": "R55", "equals": {"pass": True}, "keep": ["epoch", "generation"], "in_order": "generation", "runs": 3, "minutes": 900}
 
 
@@ -63,8 +83,8 @@ def plan(**over):
     parts = {"voice": {"kind": "jobs", "group": "g", "name": "job-voice", "image_now": OLD}, "reader": {"kind": "jobs", "group": "g", "name": "job-reader", "image_now": OLD},
              "api": {"kind": "containerApps", "group": "g", "name": "ca-api", "image_now": OLD}}
     for p in parts.values():
-        p["start"] = as_it_is((job if p["kind"] == "jobs" else app)(p["name"]))
-    return {"release": "5.5.0", "subscription": "s", "api_version": "2024-03-01", "log_workspace": "w", "ledger_probe": "ledger", "ledger_fresh_seconds": 600, "parts": parts,
+        p["start"] = as_it_is((job if p["kind"] == "jobs" else app)(p["name"]), p)
+    return {"name": "a-plan", "built_on": [ANCHOR], "release": "5.5.0", "subscription": "s", "api_version": "2024-03-01", "log_workspace": "w", "ledger_probe": "ledger", "ledger_fresh_seconds": 600, "parts": parts,
             "probes": {"ledger": {"part": "reader", "command": ["python", "-c", "read-ledger"], "seconds": 300, "marker": "R55", "equals": {"pass": True, "admissionStopped": True, "dispatchStopped": True, "plan": "none"}, "keep": ["postedNano"]},
                        "quiet": {"part": "voice", "command": ["python", "-c", "read-services"], "seconds": 300, "marker": "R55", "equals": {"stopped": True, "waiting": 0}, "keep": ["stops"]},
                        "api-new": {"part": "reader", "command": ["python", "-c", "ask-api"], "seconds": 300, "marker": "R55", "equals": {"pass": True}, "keep": [], "settings": False}},
@@ -99,14 +119,16 @@ class World:
     def fault(self, match, how, times=1, skip=0, **more):
         self.edit(lambda w: w["faults"].append({"match": match, "how": how, "times": times, "skip": skip, **more}))
 
-    def run(self, *args, plan_sha=None, timeout=300):
+    def run(self, *args, plan_sha=None, timeout=300, alone=True):
         text = json.dumps(self.plan)
         (self.tmp / "plan.json").write_text(text)
         sha = plan_sha or sha256(text.encode()).hexdigest()
-        line = f"Import-Module '{ENGINE}'; exit (Invoke-Rollout -PlanFile '{self.tmp / 'plan.json'}' -PlanSha256 {sha} -Folder '{self.folder}' -Pace {self.pace} -BeatSeconds 0 {' '.join(args)})"
+        line = f"Import-Module '{ENGINE}'; exit (Invoke-Rollout -PlanFile '{self.tmp / 'plan.json'}' -PlanSha256 {sha} -Folder '{self.folder}' -Pace {self.pace} -BeatSeconds 0 {'-NobodyElse' if alone else ''} {' '.join(args)})"
         done = subprocess.run(["pwsh", "-NoProfile", "-NoLogo", "-Command", line], capture_output=True, text=True, timeout=timeout,
                               env={"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(self.tmp), "ROLLOUT_WORLD": str(self.file), "ROLLOUT_DEBUG": "1"})
         self.said = done.stdout + done.stderr
+        if "another script of this release" in self.said:
+            return done.returncode
         self.receipt = json.loads(sorted(self.folder.glob("receipt-*.json"))[-1].read_text())
         return done.returncode
 
@@ -115,10 +137,12 @@ class World:
         done = {d["step"] for d in (json.loads(f.read_text()) for f in self.folder.glob("cp-*.json")) if d["state"] == "done"}
         now = self.load()["parts"]
         for p in self.plan["parts"].values():
-            p["start"] = as_it_is(now[p["name"]])
+            p["start"] = as_it_is(now[p["name"]], p, self.plan["subscription"])
             p["image_now"] = p["start"]["properties"]["template"]["containers"][0]["image"]
         for g in self.plan["stages"]:
             g["steps"] = [s for s in g["steps"] if s["id"] not in done]
+        import test_r55_rollout_plans as tp
+        self.plan["built_on"] = [*self.plan["built_on"], tp.sp.link(self.folder, self.plan["built_on"], pace=self.pace)]
         self.plan.update(stages=[g for g in self.plan["stages"] if g["steps"]], done_before=sorted(done))
         self.again += 1
         self.folder = self.tmp / f"run-{self.again}"
@@ -246,7 +270,7 @@ def test_a_checkpoint_that_was_touched_is_no_authority(w, how):
         files[1].unlink()
     if how == "foreign":
         w.plan["release"] = "5.5.1"
-    assert w.run("-Continue", last) == 2 and "checkpoint" in w.receipt["why"] and w.changes == FIRST
+    assert w.run("-Continue", last) == 2 and ("checkpoint" in w.receipt["why"] or "belongs to another plan" in w.receipt["why"]) and w.changes == FIRST
 
 
 def test_something_else_changing_a_part_right_before_its_step_stops_it(w):
@@ -496,14 +520,14 @@ def test_names_that_powershell_has_a_meaning_of_its_own_for_are_ordinary_names(w
     for q in w.plan["probes"].values():
         q["part"] = {"voice": "keys", "reader": "values"}[q["part"]]
     w.edit(lambda x: x["parts"]["job-voice"]["properties"]["template"]["containers"][0].update(probes=[{"keys": "a", "values": "b", "count": 1}]))
-    w.plan["parts"]["keys"]["start"] = as_it_is(w.load()["parts"]["job-voice"])
+    w.plan["parts"]["keys"]["start"] = as_it_is(w.load()["parts"]["job-voice"], w.plan["parts"]["keys"])
     assert w.run() == 0 and w.changes == ALL, w.said
     assert w.load()["parts"]["job-voice"]["properties"]["template"]["containers"][0]["probes"] == [{"keys": "a", "values": "b", "count": 1}]
 
 
 def test_a_change_beside_such_a_name_is_noticed(w):
     w.edit(lambda x: x["parts"]["job-reader"]["properties"]["template"]["containers"][0].update(odd={"keys": ["same"], "other": 1}))
-    w.plan["parts"]["reader"]["start"] = as_it_is(w.load()["parts"]["job-reader"])
+    w.plan["parts"]["reader"]["start"] = as_it_is(w.load()["parts"]["job-reader"], w.plan["parts"]["reader"])
     assert w.run("-Stage", "1") == 0
     w.edit(lambda x: x["parts"]["job-reader"]["properties"]["template"]["containers"][0]["odd"].update(other=2))
     assert w.go_on() == 2 and "reader is not as" in w.receipt["why"]
@@ -513,7 +537,7 @@ def test_a_change_beside_such_a_name_is_noticed(w):
 @pytest.mark.parametrize("name,change,where", [
     ("job-voice", lambda p: p["properties"].update(workloadProfileName="big"), "workloadProfileName"), ("job-voice", lambda p: p["identity"].update(type="None"), "identity.type"),
     ("ca-api", lambda p: p["properties"].update(managedEnvironmentId="/other"), "managedEnvironmentId"), ("job-reader", lambda p: p["properties"]["template"]["containers"][0]["env"].append({"name": "X", "value": "private-value"}), "template.containers[0].env"),
-    ("ca-api", lambda p: p["revisions"].update(older={"active": True, "template": {}}), "other revisions are active"), ("ca-api", lambda p: p["properties"]["configuration"]["ingress"].update(external=True), "ingress.external")])
+    ("ca-api", lambda p: p["revisions"].update(older={"active": True, "template": {"containers": [container()]}}), "other revisions are active"), ("ca-api", lambda p: p["properties"]["configuration"]["ingress"].update(external=True), "ingress.external")])
 def test_number_1_only_the_approved_state_is_a_beginning(w, name, change, where):
     """The image is the approved one in every case; that alone is not enough."""
     w.edit(lambda x: change(x["parts"][name]))
@@ -590,10 +614,8 @@ def test_number_3_a_revision_that_comes_back_in_the_quiet_time_stops_it(w):
 def test_number_5_each_check_is_written_down_before_it_is_asked_for(w):
     w.fault("/start", "lose")
     assert w.run("-CheckOnly") == 2 and "gave no name" in w.receipt["why"]
-    notes = sorted(p.name for p in (w.folder / "notes").iterdir())
+    notes = sorted(p.name for p in (w.tmp / ".r55-rollout/notes").iterdir())
     assert notes == ["ask-0001.json"] and w.run("-CheckOnly") == 0 and "it ran as job-reader-h" in w.said, w.said
-    w.fault("/start", "refuse", error="ERROR: (Conflict)")
-    assert w.run("-CheckOnly") == 2 and w.run("-CheckOnly") == 0 and "no run of it is there" in w.said
 
 
 def test_number_6_an_answer_about_another_job_or_another_run_is_no_evidence(w):
@@ -658,3 +680,306 @@ def test_how_everything_is_now_is_read_and_only_read(w):
     w.edit(lambda x: x["parts"]["job-voice"]["properties"]["configuration"].update(secrets=[{"name": "a", "value": "private-value"}]))
     done = read("again.json")
     assert done.returncode == 2 and not (w.tmp / "again.json").exists() and "private-value" not in done.stdout + done.stderr
+
+
+# ------------------------------------------------------------------ review V14, round 3: the six points of the agreed plan
+HOME = ".r55-rollout"
+
+
+def notes(w):
+    return w.tmp / HOME / "notes"
+
+
+@pytest.mark.parametrize("change,where", [
+    (lambda x: x.update(odd_resource={"ca-api": "/subscriptions/s/resourceGroups/other/providers/Microsoft.App/containerApps/ca-api"}), "about another resource"),
+    (lambda x: x["parts"]["ca-api"].update(name="ca-other"), "about another resource"),
+    (lambda x: x["parts"]["ca-api"]["revisions"]["old"].update(created="2027-01-01T00:00:00+00:00"), "another one under the same name"),
+    (lambda x: x["parts"]["ca-api"]["revisions"]["old"].update(template={"containers": [container(OTHER="x")]}), "another one under the same name"),
+    (lambda x: x["parts"]["ca-api"]["revisions"]["old"].update(created=None), "does not say which revision"),
+    (lambda x: x["parts"]["ca-api"]["properties"]["configuration"]["ingress"]["traffic"][1].update(label="blue"), "ingress.traffic"),
+    (lambda x: x["parts"]["ca-api"]["properties"]["configuration"]["ingress"]["traffic"].pop(1), "ingress.traffic"),
+    (lambda x: x["parts"]["ca-api"]["properties"]["configuration"]["ingress"]["traffic"][1].pop("weight"), "not readable")])
+def test_point_1_the_same_name_is_not_enough(w, change, where):
+    w.edit(change)
+    assert w.run() == 2 and where in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_point_1_a_label_stays_where_it_is_and_its_move_is_noticed(w):
+    """Labels can hang on a revision without visitors."""
+    def labels(x):
+        x["parts"]["ca-api"]["properties"]["configuration"]["ingress"]["traffic"] = [{"revisionName": "ca-api--old", "weight": 100, "label": "green"}, {"revisionName": "ca-api--older", "weight": 0, "label": "blue"}]
+    w.edit(labels)
+    w.plan["parts"]["api"]["start"] = as_it_is(w.load()["parts"]["ca-api"], w.plan["parts"]["api"])
+    assert w.run("-Stage", "1") == 0, w.said
+    now = w.load()["parts"]["ca-api"]["properties"]["configuration"]["ingress"]["traffic"]
+    assert sorted((t["revisionName"], t["weight"], t.get("label")) for t in now) == [("ca-api--old", 0, "green"), ("ca-api--older", 0, "blue"), ("ca-api--r550", 100, None)]
+
+    def moved(x):
+        for t in x["parts"]["ca-api"]["properties"]["configuration"]["ingress"]["traffic"]:
+            if t.get("label") == "blue":
+                t["revisionName"] = "ca-api--r999"
+    w.edit(moved)
+    assert w.go_on() == 2 and "api is not as" in w.receipt["why"] and w.changes == FIRST
+
+
+THEIRS = "$x = [System.IO.FileStream]::new((Join-Path ([Environment]::GetFolderPath('UserProfile')) '.azure-text-to-video-maintenance.lock'), 'OpenOrCreate', 'ReadWrite', 'None')"      # the line of Lane 3's old_entries.ps1
+
+
+@pytest.mark.parametrize("take", [f"Import-Module '{ENGINE}'; $x = Enter-OnlyOne 'another'; if (-not $x) {{ exit 9 }}", THEIRS], ids=["ours", "the old keys' script"])
+def test_point_2_two_scripts_never_run_at_once(w, take):
+    line = take + "; Write-Host 'HELD'; Start-Sleep 60"
+    other = subprocess.Popen(["pwsh", "-NoProfile", "-NoLogo", "-Command", line], stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"], "HOME": str(w.tmp)})
+    try:
+        assert "HELD" in other.stdout.readline()
+        assert w.run() == 2 and "another script of this release is at work" in w.said and w.load()["calls"] == [] and not w.folder.exists()
+    finally:
+        other.kill()                                                     # dies without a word; the system gives the lock back
+        other.wait()
+    assert w.run("-CheckOnly") == 0, w.said
+
+
+def test_point_2_nothing_is_changed_without_admins_word(w):
+    assert w.run(alone=False) == 2 and "-NobodyElse" in w.receipt["why"] and w.load()["calls"] == []
+    assert w.run("-CheckOnly", alone=False) == 0 and w.changes == []
+
+
+def event(w, **over):
+    e = {"from": 0, "category": {"value": "Administrative"}, "operationName": {"value": "Microsoft.App/containerApps/write"}, "resourceId": path_of(w.plan["parts"]["api"]), "correlationId": "11111111-2222-4333-8444-555555555555",
+         "operationId": "x", "eventTimestamp": iso(hours=-1), "status": {"value": "Succeeded"}, "subStatus": {"value": "OK"}}
+    return {**e, **over}
+
+
+@pytest.mark.parametrize("over,why", [
+    ({}, "no script of ours sent"), ({"operationName": {"value": "Microsoft.App/jobs/start/action"}}, "no script of ours sent"), ({"operationName": {"value": "Microsoft.Storage/storageAccounts/listKeys/action"}}, "no script of ours sent"),
+    ({"correlationId": None}, "not readable"), ({"category": None}, "not readable"), ({"category": {"value": "Something"}}, "no script of ours sent")])
+def test_point_2_what_nobody_of_us_sent_stops_it(w, over, why):
+    """Also a change that was undone again between two of our looks: the state is the same, the log is not."""
+    w.edit(lambda x: x.update(activity=[event(w, **over)]))
+    assert w.run() == 2 and why in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_point_2_reading_and_azures_own_remarks_and_the_time_before_are_no_changes(w):
+    w.edit(lambda x: x.update(activity=[event(w, operationName={"value": "Microsoft.App/jobs/getAuthToken/action"}), event(w, category={"value": "Policy"}), event(w, eventTimestamp=iso(hours=2))]))
+    assert w.run("-Stage", "1") == 0, w.said
+    assert w.receipt["activity_confirmed"] is True and w.receipt["nobody_else"] is True
+
+
+@pytest.mark.parametrize("fault,why", [({"how": "refuse", "error": "ERROR: (AuthorizationFailed)", "times": 10**6}, "a read failed: activity log"), ({"how": "lose", "error": "ERROR: (Gone)", "times": 10**6}, "a read failed: activity log")])
+def test_point_2_a_log_that_does_not_answer_is_no_empty_log(w, fault, why):
+    w.edit(lambda x: x["faults"].append({"match": "activity-log", "skip": 0, **fault}))
+    assert w.run() == 2 and why in w.receipt["why"] and w.changes == []
+
+
+def test_point_2_without_our_own_last_change_in_the_log_there_is_no_pass(w):
+    w.edit(lambda x: x.update(activity_late=10**6))
+    w.pace = 0.00001
+    assert w.run("-Stage", "1") == 2 and "does not show our" in w.receipt["why"] and w.receipt["activity_confirmed"] is False
+    assert list(w.folder.glob("activity-open.json"))                       # the next run looks again from the same moment
+    w.edit(lambda x: [e.update({"from": 0}) for e in x["activity"]] and x.update(activity_late=2))
+    w.pace = 0.001
+    changes = w.changes
+    assert w.go_on("-Stage", "1") == 0 and w.changes == changes and w.receipt["activity_confirmed"] is True, w.said
+
+
+def test_point_2_a_look_that_failed_does_not_hold_what_admin_did_before_the_rollout_against_it(w):
+    w.edit(lambda x: x["reports"]["read-services"].update(stopped=False))
+    assert w.run("-CheckOnly") == 2 and list(w.folder.glob("activity-open.json"))
+    w.edit(lambda x: (x["reports"]["read-services"].update(stopped=True), x.update(activity=[*x["activity"], event(w, eventTimestamp=iso())])))
+    import time
+    time.sleep(1.1)
+    assert w.run("-Stage", "1") == 0, w.said
+
+
+def test_point_2_our_own_number_on_something_else_or_twice_stops_it(w):
+    assert w.run("-Stage", "1") == 0
+    ours = next(e for e in w.load()["activity"] if e["operationName"]["value"].endswith("jobs/write"))
+    open_ = w.folder / "activity-open.json"
+    open_.write_text(json.dumps({"since": iso(hours=1)}))
+    for more, why in (({"operationId": "again"}, "twice"), ({"resourceId": path_of(w.plan["parts"]["api"])}, "under the number of our")):
+        w.edit(lambda x, more=more: x["activity"].append({**ours, **more}))
+        assert w.go_on() == 2 and why in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+        w.edit(lambda x, more=more: x["activity"].remove({**ours, **more}))
+
+
+@pytest.mark.parametrize("change,why", [
+    (lambda x: x.update(revision_says={"ca-api--old": {"active": None}}), "does not say whether"), (lambda x: x.update(revision_says={"ca-api--old": {"trafficWeight": None}}), "does not say whether"),
+    (lambda x: x.update(revision_says={"ca-api--old": {"active": "false"}}), "does not say whether"), (lambda x: x.update(revision_says={"ca-api--old": {"trafficWeight": "0"}}), "does not say whether"),
+    (lambda x: x.update(revision_says={"ca-api--old": {"createdTime": iso()}}), "another revision under the same name"), (lambda x: x.update(revision_says={"ca-api--old": {"template": {"containers": [container(NEW)]}}}), "another revision under the same name"),
+    (lambda x: x.update(no_copies_list=True), "no list of the copies")])
+def test_point_3_what_is_missing_is_no_zero_and_no_empty_list(w, change, why):
+    w.edit(change)
+    assert w.run() == 2 and why in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+
+
+def test_point_3_both_proofs_stand_in_the_checkpoint(w):
+    assert w.run("-Stage", "1") == 0, w.said
+    cp = [json.loads(f.read_text()) for f in sorted(w.folder.glob("cp-*.json"))][-1]
+    proof, = cp["stopped"]
+    assert cp["step"] == "api-old-off" and proof["revision"] == "ca-api--old" and proof["who"]["image"] == OLD and proof["first"] < proof["second"] and proof["quiet"] == 300
+
+
+def test_point_3_an_old_program_needs_its_five_minutes_in_every_part(w):
+    w.plan["stages"][0]["steps"][3]["quiet_seconds"] = 60
+    assert w.run() == 2 and "300 s apart" in w.receipt["why"] and w.load()["calls"] == []
+
+
+def test_point_3_a_run_of_the_old_program_that_outlives_the_change_stops_it(w):
+    """It began with the old program right before the change, and nobody saw it then."""
+    late = a_run("job-voice", 9, status="Running", start=iso(), end=None)
+    slow = w.tmp / "late.psm1"
+    text = ENGINE.read_text()
+    line = "    $script:S.base[$part] = $after\n"
+    assert text.count(line) == 1
+    (w.tmp / "late.json").write_text(json.dumps(late))
+    slow.write_text(text.replace(line, f"    $x = Get-Content -Raw '{w.file}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String; $x.parts.'job-voice'.runs += (Get-Content -Raw '{w.tmp / 'late.json'}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String); if ($step.id -ceq 'voice-job') {{ [IO.File]::WriteAllText('{w.file}', ($x | ConvertTo-Json -Depth 60)) }}\n" + line))
+    import test_r55_rollout as me
+    keep, me.ENGINE = me.ENGINE, slow
+    w.pace = 0.0005
+    try:
+        assert w.run() == 2 and "job-voice-00000009 is not over" in w.receipt["why"] and w.changes == ["job-voice"], w.receipt["why"]
+    finally:
+        me.ENGINE = keep
+
+
+def lost_check(w, **more):
+    w.fault("/start", "refuse", error=more.pop("error", "ERROR: connection was reset"), **more)
+    assert w.run("-CheckOnly") == 2
+    return w.receipt["why"]
+
+
+def test_point_4_an_open_question_stays_open_whatever_comes_later(w):
+    """The list shows no run with its number, and the log shows later starts of ours. Neither says that it never ran."""
+    assert "gave no name" in lost_check(w)
+    w.edit(lambda x: x.update(activity=[event(w, operationName={"value": "Microsoft.App/jobs/start/action"}, eventTimestamp=iso(hours=3))]))
+    starts = sum("/start" in c[1] for c in w.load()["calls"])
+    for _ in range(2):
+        assert w.run("-CheckOnly") == 2 and "nobody knows what became of the check" in w.receipt["why"], w.receipt["why"]
+    assert sum("/start" in c[1] for c in w.load()["calls"]) == starts and not list(notes(w).glob("run-*.json"))
+    w.folder = w.tmp / "another-plan"                                       # another rollout of this computer stops at it too
+    w.plan["release"] = "5.5.0, another"
+    assert w.run() == 2 and "nobody knows" in w.receipt["why"] and w.changes == []
+
+
+def test_point_4_azures_own_refusal_closes_it_and_nothing_less(w):
+    assert "was refused by Azure (Conflict)" in lost_check(w, error="ERROR: (Conflict) busy")      # a clear answer at once
+    assert json.loads((notes(w) / "run-0001.json").read_text())["refused"] == "Conflict" and w.run("-CheckOnly") == 0, w.said
+    assert "gave no name" in lost_check(w, logged="Conflict")                                     # the answer was lost; the log has it
+    assert w.run("-CheckOnly") == 0 and "says that it was refused" in w.said, w.said
+    assert "gave no name" in lost_check(w, logged="GatewayTimeout")                                # failed, but not refused
+    assert w.run("-CheckOnly") == 2 and "nobody knows" in w.receipt["why"]
+
+
+def test_point_4_a_run_is_known_by_its_number_and_only_one_may_have_it(w):
+    w.fault("/start", "lose")
+    assert w.run("-CheckOnly") == 2
+    w.edit(lambda x: x["parts"]["job-reader"]["runs"].append({**x["parts"]["job-reader"]["runs"][-1], "name": "job-reader-h9999", "status": "Succeeded", "end": iso()}))
+    assert w.run("-CheckOnly") == 2 and "ran 2 times" in w.receipt["why"], w.receipt["why"]
+    w.edit(lambda x: x["parts"]["job-reader"]["runs"].pop())
+    assert w.run("-CheckOnly") == 0 and "it ran as job-reader-h" in w.said
+    kept = json.loads((notes(w) / "run-0001.json").read_text())
+    assert kept["status"] == "Succeeded" and kept["end"] and kept["id"].endswith(kept["run"])
+
+
+def test_point_4_admins_evidence_is_whole_reviewed_and_approved(w):
+    lost_check(w)
+    ask = (notes(w) / "ask-0001.json").read_text()
+    good = {"note": sha(ask), "number": json.loads(ask)["number"], "outcome": "not accepted", "seen_where": "Azure portal, job-reader, execution history", "what_it_says": "The request with this number ended with 409 before a run was made",
+            "seen_at": iso(minutes=-1), "seen_by": "ADMIN", "reviewed_by": "WorkSpace"}
+    file = notes(w) / "evidence-0001.json"
+    for bad, why in (({"note": "0" * 64}, "not about"), ({"outcome": "probably not"}, "neither"), ({"what_it_says": "it never ran"}, "statement alone"), ({"seen_at": iso(hours=9)}, "not seen after"), ({"reviewed_by": "ADMIN"}, "second reader"), ({"outcome": "ended"}, "does not name the run")):
+        file.write_text(json.dumps({**good, **bad}))
+        assert w.run("-CheckOnly", "-Evidence", sha(file.read_text())) == 2 and why in w.receipt["why"], w.receipt["why"]
+    file.write_text(json.dumps(good))
+    assert w.run("-CheckOnly") == 2 and "needs ADMIN's approval" in w.receipt["why"]
+    assert w.run("-CheckOnly", "-Evidence", sha(file.read_text())) == 0 and "closed by ADMIN's evidence" in w.said, w.said
+    assert w.run("-CheckOnly") == 0
+
+
+def hidden(x, **over):
+    """A run that Azure's list does not show; only the lasting log knows its name."""
+    x["parts"]["job-reader"]["runs"].append({**a_run("job-reader", 50), "start": iso(minutes=2), "end": iso(minutes=1), **over})
+    x["logs"]["job-reader-00000050"] = ["it said something"]
+    x["hide"] = ["job-reader-00000050"]
+
+
+def test_point_5_a_run_that_only_the_log_names_counts_like_any_other(w):
+    w.edit(hidden)
+    assert w.run("-CheckOnly") == 0 and "job-reader-00000050 is missing in Azure's list; it was read by its own name" in w.said, w.said
+
+
+@pytest.mark.parametrize("over", [{"status": "Running", "end": None}, {"status": "Unknown", "end": None}])
+def test_point_5_a_hidden_run_without_a_proven_end_stops_it_although_everything_is_stopped(w, over):
+    w.edit(lambda x: hidden(x, start=iso(hours=2), **over))
+    assert w.run() == 2 and "job-reader-00000050 is not over" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_point_5_an_inventory_that_is_not_whole_stops_it(w):
+    w.edit(lambda x: x["logs"].update({"job-reader-00000077": ["I was here"]}))
+    assert w.run() == 2 and "cannot be read" in w.receipt["why"] and w.changes == []
+    w.edit(lambda x: (x["logs"].pop("job-reader-00000077"), x.update(lasting_cut=True)))
+    assert w.run() == 2 and "no whole answer" in w.receipt["why"] and w.changes == []
+    w.edit(lambda x: (x.pop("lasting_cut"), x["parts"]["job-reader"].update(runs=[a_run("job-reader", n, start=iso(minutes=5), end=iso(minutes=4)) for n in range(1, 101)])))
+    assert w.run() == 2 and "is cut off" in w.receipt["why"] and w.changes == []
+
+
+def test_point_5_the_name_of_another_job_is_not_mistaken(w):
+    w.edit(lambda x: x["logs"].update({"job-reader-two-00000001": ["another job whose name begins the same"]}))
+    assert w.run("-CheckOnly") == 0, w.said
+
+
+def test_point_5_both_logs_say_the_same_or_there_is_no_pass(w):
+    w.edit(lambda x: x.update(lasting={"job-reader-h0101": ['R55CHECK {"pass": true, "run": "job-reader-h0101", "admissionStopped": false}']}))
+    assert w.run("-CheckOnly") == 2 and "says something else about run job-reader-h0101" in w.receipt["why"], w.receipt["why"]
+
+
+def test_point_5_a_report_that_the_lasting_log_never_shows_is_no_pass(w):
+    w.edit(lambda x: x.update(lasting={"job-reader-h0101": []}))
+    w.pace = 0.00001
+    assert w.run("-CheckOnly") == 2 and "has no report of run job-reader-h0101" in w.receipt["why"]
+    w.edit(lambda x: x.pop("lasting"))
+    w.pace = 0.001
+    assert w.run("-CheckOnly") == 0 and not list(w.folder.glob("twice-*.json")), w.said
+
+
+def test_point_6_the_rollout_begins_only_where_the_last_one_ended(w):
+    import test_r55_rollout_plans as tp
+    assert w.run("-Stage", "1") == 0, w.said
+    w.new_plan()
+    assert w.plan["built_on"][-1]["done"]["api-old-off"] == ["ca-api--old"] and w.plan["built_on"][-1]["result"] == "STAGE DONE"
+    for change, why in ((lambda e: e["voice"].update(face="0" * 64), "voice is not as the last rollout left it"), (lambda e: e["api"]["revisions"]["ca-api--r550"].update(made="2026-01-01T00:00:00.000Z"), "api is not as the last rollout left it")):
+        keep = copy.deepcopy(w.plan)
+        change(w.plan["built_on"][-1]["end"])
+        w.folder = w.tmp / f"odd-{why[:3]}"
+        assert w.run() == 2 and why in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+        w.plan = keep
+    w.folder = w.tmp / "next"
+    assert w.run() == 0 and w.changes == ALL, w.said
+    first, second = w.tmp / "run", w.tmp / "next"
+    anchor = w.tmp / "544.json"
+    anchor.write_text('{"result": "PASS"}')
+    mark = sha('{"result": "PASS"}')
+    with pytest.raises(tp.sp.NotWhole, match="other receipts"):                     # the test's plans name another first receipt
+        tp.sp.chain([anchor, first], pace=w.pace, anchor=(mark[:8], mark[-4:]))
+    links = tp.sp.link(first, [ANCHOR], pace=w.pace)
+    assert tp.sp.link(second, [ANCHOR, links], pace=w.pace)["result"] == "PASS"
+
+
+@pytest.mark.parametrize("how,why", [("gone", "is not in its place"), ("changed", "is not in its place"), ("no receipt", "has no receipt"), ("look only", "has no receipt"), ("receipt of something else", "does not belong to its checkpoints"),
+                                     ("plan changed", "is not in its place"), ("one proof", "is not proven stopped twice"), ("too close", "is not proven stopped twice"), ("another before", "other receipts")])
+def test_point_6_each_link_of_the_chain_is_read(w, how, why):
+    import test_r55_rollout_plans as tp
+    assert w.run("-Stage", "1") == 0, w.said
+    cps, before = sorted(w.folder.glob("cp-*.json")), [ANCHOR]
+    receipt = sorted(w.folder.glob("receipt-*.json"))[-1]
+    said = json.loads(receipt.read_text())
+
+    def last(change):
+        doc = json.loads(cps[-1].read_text())
+        change(doc)
+        cps[-1].write_text(canon(doc))
+        receipt.write_text(json.dumps({**said, "last_checkpoint": sha(cps[-1].read_text())}))
+    {"gone": lambda: cps[2].unlink(), "changed": lambda: cps[1].write_text(cps[1].read_text().replace("voice-job", "voice-jub")), "no receipt": receipt.unlink, "look only": lambda: receipt.write_text(json.dumps({**said, "check_only": True})),
+     "receipt of something else": lambda: receipt.write_text(json.dumps({**said, "last_checkpoint": "0" * 64})), "plan changed": lambda: (w.folder / "plan.json").write_text((w.folder / "plan.json").read_text() + " "),
+     "one proof": lambda: last(lambda d: d.update(stopped=[])), "too close": lambda: last(lambda d: d["stopped"][0].update(second=d["stopped"][0]["first"])), "another before": lambda: before.append(ANCHOR)}[how]()
+    with pytest.raises(tp.sp.NotWhole, match=why):
+        tp.sp.link(w.folder, before, pace=w.pace)

@@ -1,5 +1,13 @@
 {
+ "name": "2-ledger-and-jobs",
  "release": "5.5.0, second part: ledger and the other jobs",
+ "after": {
+  "1-mp4": [
+   "voice",
+   "api-old-off",
+   "studio"
+  ]
+ },
  "subscription": "@@SUBSCRIPTION@@",
  "api_version": "2024-03-01",
  "log_workspace": "@@LOG_WORKSPACE@@",
