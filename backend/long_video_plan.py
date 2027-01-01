@@ -334,10 +334,13 @@ def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None, model_
                film=None, references=None, bound=False):
     """Calculate a new quote from current server-side terms only. ``film`` (5.3 redo) and ``references`` (5.4:
     {shot number: stored reference documents}) come from the server's own records, never from the request.
-    ``bound`` (5.5, R204): a HappyWan quote whose digest holds the exact sound text and every shot's payload digest."""
+    ``bound`` (5.5, R204): only a HappyWan quote, whose digest holds the exact sound text and every shot's payload digest;
+    no other model has such a quote, so none could be approved."""
     if type(body) is dict and ("film" in body or "sound_text" in body or "payloads" in body or any(type(s) is dict and "references" in s
                                                      for s in (body["shots"] if type(body.get("shots")) is list else ()))):
         raise PlanRejected("plan_shape_invalid")
+    if bound and not (type(body) is dict and body.get("model_id") == HAPPYWAN):
+        raise PlanRejected("model_unavailable")
     if references:
         body = _with_references(body, references)
     if film is not None:
@@ -448,13 +451,14 @@ def payload_digests(quote):
 def admit_quote(quote, limits, *, bound=False, offered_terms=False):
     """Today's rules for a quote that is about to lead to paid work: every mint, redo, preview, approval and re-entry.
     Refuses what today's limits, offered lengths, text limits or terms would no longer allow as a new quote.
-    ``bound``: whether quotes with their words and payloads in the digest (v3) are switched on. ``offered_terms``: a
+    ``bound``: quotes with their words and payloads in the digest (v3) are switched on, and then nothing else leads to a
+    new approval, also no quote from before the switch. ``offered_terms``: a
     replacement shot already offered at its own frozen price keeps that price; only today's limits are asked."""
     _checked(limits)
     if quote.pricing_version == _HAPPYWAN_V3:
         if not bound or quote.sound_text != SOUND_SENTENCE.get(quote.sound) or quote.payloads != payload_digests(quote):
             raise PlanRejected("quote_pricing_invalid")
-    elif not offered_terms and quote.pricing_version != _current_version(quote.model_id):
+    elif bound or not offered_terms and quote.pricing_version != _current_version(quote.model_id):
         raise PlanRejected("quote_pricing_invalid")        # other words or prices need a new quote and a new approval
     if quote.per_shot:
         _words_unchanged()

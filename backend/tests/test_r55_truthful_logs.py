@@ -131,25 +131,69 @@ def test_the_api_starts_with_the_supported_lifecycle_and_one_event(make, events)
 
 
 # ------------------------------------------------------------------ R252
-FAL = b'{"detail": "User is locked. Reason: private words"}'
+LOCKED = b'{"detail": "User is locked. Reason: private words"}'
+NO_KEY = b'{"detail": "No user found for Key ID and Secret"}'
 
 
 def test_the_worker_and_the_ledger_mean_the_same_statuses():
-    assert lw.FAL_REFUSED == L.FAL_REFUSED
+    assert lw.FAL_REFUSED == L.FAL_REFUSED and set(lw.FAL_REFUSAL_WORDS) <= lw.FAL_REFUSED
 
 
-@pytest.mark.parametrize("body, said", [
-    (FAL, True), (b'{"detail": [{"msg": "x"}]}', True), (b"", False), (b"<html>403 Forbidden</html>", False), (b"[]", False), (b"{}", False),
-    (b'{"detail": ""}', False), (b'{"detail": "x", "request_id": "r"}', False), (b'{"detail": "a", "detail": "b"}', False), (b'{"error": "x"}', False)])
-def test_only_fals_own_error_document_is_a_refusal(body, said):
-    assert lw.fal_said_no(body) is said
+@pytest.mark.parametrize("status, body, said", [
+    (403, LOCKED, True), (401, NO_KEY, True), (403, NO_KEY, False), (401, LOCKED, False), (402, LOCKED, False), (200, LOCKED, False),
+    (403, b'{"detail": "Forbidden"}', False), (403, b'{"detail": [{"msg": "User is locked."}]}', False), (403, b"", False),
+    (403, b"<html>403 Forbidden</html>", False), (403, b"[]", False), (403, b"{}", False), (403, b'{"detail": ""}', False),
+    (403, b'{"detail": "User is locked.", "request_id": "r"}', False), (403, b'{"detail": "User is locked.", "detail": "User is locked."}', False),
+    (403, b'{"error": "User is locked."}', False), (403, b'{"detail": "User is locked.' + b"x" * 4096 + b'"}', False)])
+def test_only_fals_own_known_words_are_a_refusal(status, body, said):
+    assert lw.fal_said_no(status, body) is said
+
+
+def http(status, body, *head, length=None):
+    return b"\r\n".join([b"HTTP/1.1 %d X" % status, *head, b"Content-Length: %d" % (len(body) if length is None else length), b"", body])
+
+
+@pytest.mark.parametrize("answer, got", [
+    (http(403, LOCKED), "status_403"), (http(401, NO_KEY), "status_401"),
+    (b"HTTP/1.1 403 X\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n" % (len(LOCKED), LOCKED), "status_403"),
+    (b"HTTP/1.1 403 X\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(LOCKED), LOCKED), "unproven_403"),     # its end never came
+    (http(403, LOCKED, length=len(LOCKED) + 9), "unproven_403"), (http(403, b""), "unproven_403"),
+    (http(403, LOCKED, b"X-Fal-Request-Id: 0123"), "unproven_403"),                                  # a request exists
+    (http(403, LOCKED, b"Content-Type: application/json"), "status_403"), (http(403, b'{"detail": "Forbidden"}'), "unproven_403"),
+    (http(402, LOCKED), "unproven_402"), (http(403, LOCKED + b" " * 5000), "unproven_403"), (http(500, LOCKED), "status_500"),
+    (http(429, LOCKED), "status_429")])
+def test_the_real_sender_reads_a_refusal_from_a_real_socket(answer, got):
+    import hashlib
+    import socket
+    import threading
+    import time
+    srv = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        conn, _ = srv.accept()
+        data = b""
+        while not data.endswith(b"{}"):
+            data += conn.recv(65536)
+        conn.sendall(answer)
+        conn.close()
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    auth = lw.Authorization({"attempt": "attempt:a", "executionId": "e", "nonce": "n", "ttlSeconds": 20, "endpoint": "wan/v2.6/text-to-video",
+                             "payloadDigest": hashlib.sha256(b"{}").hexdigest()}, started_at=time.monotonic(), tag="vr-op=" + "b" * 24, payload=b"{}")
+    try:
+        out = lw.send_once(auth, fal_key=lambda: "synthetic-key-not-real", post=lw.fal_post_transport(host="127.0.0.1", port=srv.getsockname()[1], tls=False))
+    finally:
+        t.join(5)
+        srv.close()
+    assert out == (lw.SEND_UNKNOWN, got)                              # whatever Fal said, the outcome stays unknown
 
 
 @pytest.mark.parametrize("status, body, reason, log", [
-    (402, FAL, "fal_refused", "fal_refused"), (403, FAL, "fal_refused", "fal_refused"), (401, FAL, "fal_refused", "fal_refused"),
+    (403, LOCKED, "fal_refused", "fal_refused"), (401, NO_KEY, "fal_refused", "fal_refused"),
+    (402, LOCKED, "send_unconfirmed", "send_unconfirmed"), (403, b'{"detail": "Forbidden"}', "send_unconfirmed", "send_unconfirmed"),
     (403, b"<html>proxy</html>", "send_unconfirmed", "send_unconfirmed"), (402, b"", "send_unconfirmed", "send_unconfirmed"),
-    (403, b'{"detail": "x", "request_id": "r"}', "send_unconfirmed", "send_unconfirmed"),
-    (429, FAL, "send_unconfirmed", "send_unconfirmed"), (500, FAL, "send_unconfirmed", "send_unconfirmed")])
+    (403, b'{"detail": "User is locked.", "request_id": "r"}', "send_unconfirmed", "send_unconfirmed"),
+    (429, LOCKED, "send_unconfirmed", "send_unconfirmed"), (500, LOCKED, "send_unconfirmed", "send_unconfirmed")])
 def test_studio_says_refused_only_for_a_proven_refusal_and_nothing_is_sent_again(make, events, status, body, reason, log):
     s = make(shots=2)
     s.fal.refuse, s.fal.refusal_body = {2: status}, body

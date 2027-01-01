@@ -409,6 +409,18 @@ def _body(head, raw):
     return rest
 
 
+def _refusal(head, raw):
+    """R252: the whole, short body of a 401, 402 or 403, or nothing. An answer that names a request in its head, is cut
+    off or is too long proves no refusal."""
+    if _NAMES_A_REQUEST.search(raw[:head.body_start]):
+        return b""
+    try:
+        body = _body(head, raw)
+    except IncompleteResponse:
+        return b""
+    return body if len(body) <= MAX_REFUSAL_BYTES else b""
+
+
 def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clock=time.monotonic):
     """The production transport for the one POST, with an absolute deadline through the last body
     byte (see _DeadlineConnection). Returns (status, body_bytes, sent_path). Raises NotStarted when
@@ -432,6 +444,8 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
             conn.endheaders(message_body=body)                 # headers + body, deadline per piece
             # the request is fully written: ONE total budget for the whole answer (step-3d Medium)
             head, raw = _read_raw_response(conn.sock, clock() + RESPONSE_TOTAL_SECONDS, clock)
+            if head.status in FAL_REFUSED:
+                return head.status, _refusal(head, raw), path  # R252: only whole, short, and without a request
             if head.status not in SUCCESS_STATUSES:
                 return head.status, b"", path                  # no body is decoded for any other status
             return head.status, _body(head, raw), path
@@ -471,11 +485,20 @@ def _strict_json(raw):
 FAL_REFUSED = frozenset({401, 402, 403})       # the ledger's own set (fal_capacity_ledger); a test compares them
 
 
-def fal_said_no(body):
-    """R252: Fal's own refusal is its error document (``{"detail": ...}``) without a request ID. An empty body, a page
-    of something in between, or an answer that names a request is no proof that the request was not taken."""
-    doc = _strict_json(body) if type(body) is bytes and 0 < len(body) <= MAX_FAL_RESPONSE_BYTES else None
-    return type(doc) is dict and bool(doc.get("detail")) and "request_id" not in doc
+MAX_REFUSAL_BYTES = 4096
+_NAMES_A_REQUEST = re.compile(rb"\r\nx-fal-request-id:", re.IGNORECASE)
+# Fal's documented error types name none for a refused account or key. These are the beginnings of Fal's own sentences as
+# its users report them; any other text is not taken for a refusal.
+FAL_REFUSAL_WORDS = {401: ("No user found for Key ID", "Cannot access application"), 403: ("User is locked.", "Cannot access application")}
+
+
+def fal_said_no(status, body):
+    """R252: Fal refused only when its error document says so in Fal's known words and names no request. An empty body, a
+    page of something in between, or a bare ``detail`` is no proof. It only explains the stop: the hold stays and nothing
+    is sent again either way, until Fal's records decide."""
+    doc = _strict_json(body) if type(body) is bytes and 0 < len(body) <= MAX_REFUSAL_BYTES else None
+    return type(doc) is dict and type(doc.get("detail")) is str and "request_id" not in doc \
+        and doc["detail"].startswith(FAL_REFUSAL_WORDS.get(status, ()))
 
 
 def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=None):
@@ -507,7 +530,7 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=No
         headers.clear()
     if sent_path != "/" + authorization.endpoint:
         return SEND_UNKNOWN, "path_rewritten"
-    if status in FAL_REFUSED and not fal_said_no(body):
+    if status in FAL_REFUSED and not fal_said_no(status, body):
         return SEND_UNKNOWN, f"unproven_{status}"               # R252: not Fal's own refusal; nothing is known
     if status not in SUCCESS_STATUSES or len(body) > MAX_FAL_RESPONSE_BYTES:
         return SEND_UNKNOWN, f"status_{status}"
