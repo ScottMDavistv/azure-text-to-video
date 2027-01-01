@@ -1,6 +1,6 @@
 """Release 5.5, R248: a fresh exact estimate from Fal AND a matching valid price card, before approval and before sending."""
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -104,7 +104,7 @@ def approved(make):
 
 
 @pytest.mark.parametrize("change, left", [
-    ("no estimate", "admitted"), ("no card", "admitted"), ("expired", "admitted"), ("dearer estimate", "admitted"), ("another card", "paused_price")])
+    ("no estimate", "admitted"), ("no card", "admitted"), ("expired", "admitted"), ("dearer estimate", "admitted"), ("another card", "admitted")])
 def test_what_changes_before_the_send_stops_it(make, change, left):
     s, q = approved(make)
     if change == "no estimate":
@@ -252,8 +252,9 @@ def test_work_bound_to_a_card_is_never_sent_without_that_card(make, change, when
         s.lane()
     item = s.w.row(f"item:{q['quote_id']}:000")
     assert s.fal.posts == 0 and item["holdNano"] == item["maxChargeNano"] == str(USD // 2)        # what was approved stays as it was
-    assert item["state"] == ("paused_price" if change == "replaced" else "admitted")
-    if change != "replaced":                                         # its own card again: the video is finished
+    paused = change == "replaced" and when != "before the attempt"   # before it, no attempt is made at all and the shot waits
+    assert item["state"] == ("paused_price" if paused else "admitted")
+    if not paused:                                                   # its own card again: the video is finished
         if when != "before the attempt":
             del s.w.ledger.create_intent
         s.w.ledger.cards = mine
@@ -448,7 +449,7 @@ def test_when_its_own_card_has_ended_a_newer_one_does_not_take_its_place(make):
     for _ in range(2):
         s.collector()
         s.lane()
-    assert s.fal.posts == 0 and s.w.row(f"item:{q['quote_id']}:000")["state"] == "paused_price"
+    assert s.fal.posts == 0 and s.w.row(f"item:{q['quote_id']}:000")["state"] == "admitted" and not s.w.ledger._rows("attempt:")
 
 
 @pytest.mark.parametrize("usd, estimate, sent", [("0.15", 0.10, 2), ("0.15", 0.12, 0)])
@@ -541,6 +542,113 @@ def test_build_pressed_again_on_a_stopped_video_does_not_say_approved(make):
     assert s.api.post(s.url(f"quotes/{q['quote_id']}/cancel"), headers=OWNER_H).status_code == 200
     again = s.build(q, hold)
     assert (again.status_code, again.json()["detail"]["code"]) == (409, "approval_exists")
+
+
+# ------------------------------------------------------------------ review V8 round 3, HIGH 1: the shot's own card by itself
+@pytest.mark.parametrize("when", ["before the attempt", "between attempt and send"])
+@pytest.mark.parametrize("why", ["Fal is dearer than it", "its shape was stopped after it"])
+def test_a_newer_card_that_qualifies_never_speaks_for_a_shots_own_card_that_does_not(make, why, when):
+    """The own card is still valid by its dates, and so would be found; it only no longer covers what it has to cover."""
+    s, q = approved(make)
+    own = s.w.row(f"item:{q['quote_id']}:000")["priceCard"]
+
+    def change():
+        s.w.ledger.cards = cards(first(s), card(s.clock, usd="0.10" if why.startswith("its") else "0.12", checked=0))
+        assert s.w.ledger._card("happywan-720p-5s", own) is not None and s.w.ledger._card("happywan-720p-5s")["digest"] != own
+        key = next(k for k in s.w.table.rows if k[1] == "account")
+        row = s.w.table.rows[key]
+        if why.startswith("its"):
+            row["stoppedShapes"] = json.dumps({"happywan-720p-5s": {"at": (s.clock() - timedelta(hours=1)).isoformat(), "billedNano": str(USD // 2)}})
+        else:
+            prices = json.loads(row["prices"])
+            prices["happywan-720p-5s"]["estimateNano"] = str(USD // 2 + 1)       # above the own card, below the new one
+            row["prices"] = json.dumps(prices)
+        s.w.table.versions[key] += 1
+        assert s.w.ledger._price(s.w.acct(), "happywan-720p-5s", L.PRICE_FRESH_SEND) is not None       # the new card alone would do
+        assert s.w.ledger._price(s.w.acct(), "happywan-720p-5s", L.PRICE_FRESH_SEND, card=own) is None
+    s.collector()
+    if when == "before the attempt":
+        change()
+    else:
+        real = s.w.ledger.create_intent
+
+        def then(*a, **k):
+            out = real(*a, **k)
+            change()
+            return out
+        s.w.ledger.create_intent = then
+    s.lane()
+    item = s.w.row(f"item:{q['quote_id']}:000")
+    assert s.fal.posts == 0 and not item["sent"] and item["holdNano"] == str(USD // 2)
+    assert item["state"] == ("admitted" if when == "before the attempt" else "paused_price")
+
+
+# ------------------------------------------------------------------ HIGH 2: one selection from the confirmation to the witness
+def test_one_selection_is_in_the_confirmation_the_shots_and_the_witness(make):
+    s, q = approved(make)
+    item, basis = s.w.row(f"item:{q['quote_id']}:001"), s.w.row("basis:" + q["quote_id"])
+    assert json.loads(basis["selection"]) == {"happywan-720p-5s": [item["priceCard"], item["maxChargeNano"]]}
+    assert s.w.ledger._committed_in_time(item)
+    for bad in ({"priceCard": "0" * 64}, {"maxChargeNano": str(USD)}, {"shape": "another"}):
+        assert not s.w.ledger._committed_in_time({**item, **bad})
+
+
+@pytest.mark.parametrize("what", ["a newer card begins", "the card ends", "the card is replaced", "a dearer estimate"])
+@pytest.mark.parametrize("where", ["while the confirmation is checked", "in the last read"])
+def test_a_selection_that_changes_during_an_approval_holds_nothing(make, what, where):
+    s = switched_on(make)
+    if what == "a newer card begins":
+        later = card(s.clock, checked=0)
+        later["checkedAt"] = (s.clock() + timedelta(seconds=30)).isoformat()
+        s.w.ledger.cards = cards(first(s), later)
+    q = s.quote()
+    hold = s.preview(q).json()
+    led = s.w.ledger
+
+    def change(cur):
+        if what == "a newer card begins":
+            s.w.clock.step(seconds=40)
+        elif what == "the card ends":
+            led.cards = {k: {**v, "expiresAt": s.clock().isoformat()} for k, v in led.cards.items()}
+        elif what == "the card is replaced":
+            led.cards = cards(card(s.clock, checked=0))
+        else:
+            prices = json.loads(cur["prices"])
+            prices["happywan-720p-5s"]["estimateNano"] = str(USD // 2 - 1)
+            cur["prices"] = json.dumps(prices)
+    name = "_owner" if where.startswith("while") else "_capacity"
+    real, seen = getattr(led, name), []
+    terms = led._approve_terms
+    led._approve_terms = lambda cur, **k: (seen.append(cur), terms(cur, **k))[1]
+
+    def slow(*a, **k):
+        if seen:
+            change(seen[-1])
+            seen.clear()
+        return real(*a, **k)
+    setattr(led, name, slow)
+    got = s.build(q, hold)
+    delattr(led, name)
+    del led._approve_terms
+    assert got.status_code in (409, 422) and got.json()["detail"]["code"] in ("price_unavailable", "confirm_mismatch"), got.text
+    assert s.money()[1] == 0 and not [r for r in led._rows("basis:")] and not [r for r in led._rows("item:")]
+
+
+# ------------------------------------------------------------------ MEDIUM: the storage's time is read strictly
+@pytest.mark.parametrize("at, why", [
+    (None, "approval_time_unknown"), ("2026-12-31T00:00:00Z", "approval_time_unknown"), (0, "approval_time_unknown"),
+    (datetime(2020, 1, 1), "approval_time_unknown"), (datetime(2099, 1, 1, tzinfo=timezone.utc), "approval_stored_late"),
+    (datetime(2020, 1, 1, tzinfo=timezone.utc), None)])
+def test_only_a_whole_time_with_its_zone_counts_and_the_log_says_which(make, monkeypatch, at, why):
+    s, q = approved(make)
+    item, key = s.w.row(f"item:{q['quote_id']}:000"), next(k for k in s.w.table.rows if k[1].startswith("basis:"))
+    said = []
+    monkeypatch.setattr(L, "_diag", lambda event, **f: said.append(f))
+    s.w.table.times[key] = at
+    assert s.w.ledger._committed_in_time(item) is (why is None)
+    assert [f["reason"] for f in said] == ([why] if why else [])
+    import r184_observability as obs
+    assert why is None or why in obs._SAFE_REASON
 
 
 # ------------------------------------------------------------------ what the collector says
