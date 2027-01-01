@@ -760,7 +760,8 @@ bill that differs from the one in the ledger, or a request we sent that Fal's li
 disputed fact whole**: what had to be there, what was shown, and the run, claim and read it came from. Each fact is settled by
 itself, only when **two complete reads of two finished runs, each with its own claim,** show exactly that fact as it had to be, with no
 doubt about it in between. A good read of the same time that merely lacks it settles nothing, nor does one that shows the other
-version again, or both. If the ledger has booked the other version of a bill or a tag, Fal's list alone cannot settle it: the row stays
+version again, or both, nor one that is itself refused for any reason: disputes side by side are therefore read apart, in smaller and
+smaller pieces. Every other answer about a disputed fact is kept as well. If the ledger has booked the other version of a bill or a tag, Fal's list alone cannot settle it: the row stays
 open. The last settled fact closes the row once the second run has ended. The row stays, and names both reads (`runs`, `sights`).
 
 ### Receipts
@@ -783,15 +784,17 @@ so is the time before a new model was added: that nothing was billed does not sh
 with `LEDGER_COVERAGE_RESIDUAL` is about late bills in time that **was** read whole. It does not cover such a row.
 
 **With `enforce`, any open row stops at once, however new the last good read is:** nothing new is approved, sent, resumed or given
-back. So does a last run that ended without one of the three lists (`last_read_incomplete`).
+back. So does a last run that ended without one of the three lists, or an earlier run that never ended (`last_read_incomplete`): only
+the newest run may still be under way, for at most 90 seconds. A closed row stays as it is; the next one gets its own.
 
 ### The history the ledger already had
 When all three lists are whole for the first time, they are compared with everything the ledger recorded since the baseline
 (`covhistory`), each source with its own list: every `bill` row, whoever made it, in the list of bills with request, model and
 amount; every `tag` row in the tagged list; every `reqterm` row with the same end; every send and bind in the list of requests;
 and every ID of the older `recon` rows. A billed ID there carries no source: it has to be in the list its own recorded row came
-from. If the ledger has no such row, nothing says what the ID was; finding it again does not either, and it stays open. A row without a time counts as older than the baseline only if that is
-proven. Anything missing: `history_missing`, and nothing new. Activation and Resume compare again each time. The baseline is never set again.
+from. If the ledger has no such row, nothing says what the ID was; finding it again does not either, and it stays open. A row counts as older than the baseline only if it was
+recorded before it; that a later read lacks it is the disagreement itself, and excuses nothing. Anything missing: `history_missing`, and nothing new. Activation and Resume compare again each time, and so does every run that still reads the
+old list too (reader `both`). The baseline is never set again.
 
 ### The way out
 1. **Proof.** Two finished runs show exactly the disputed fact, or the open time is read whole. It then goes on by itself; nobody has to do anything.
@@ -827,7 +830,8 @@ so then there is no way back to its rule, only to a stopped ledger: that is the 
 **Facts for the rollout:** `back` in the read `coverage`. `ok` is true only if all of them are: `fits` (at most 200 IDs in each list),
 `sameRequests` and `sameBills` (the last old `recon` row read whole holds exactly the same IDs), `booked` (every bill and tag is in the ledger's
 own evidence with the same content), `tagsKnown` (no bill of the tagged list without our tag, for which 5.4.4 has no row), `nothingOpen`,
-`explained`, and `idle` (both Stops on, nothing under way). The rollout has to read it right before any change. It is a statement about the
+`explained`, and `idle` (both Stops on, nothing under way). Beside them: `open`, the whole number of open rows (`held` lists at most 20), and
+`oldReadRun` and `oldReadTo`, the run that last read the old list whole and up to when. The rollout has to read it right before any change. It is a statement about the
 data, not a permission: that the old image itself reads everything whole has to be proven separately. If anything is missing, the
 ledger stays stopped and is repaired forward. There is never an automatic way back. The rows stay. The
 first read must happen while the baseline is less than 89 days old (baseline about Dec 22, 2026: before about Mar 20, 2027).

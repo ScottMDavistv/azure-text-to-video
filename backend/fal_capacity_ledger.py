@@ -2781,7 +2781,7 @@ class Ledger:
         known = {r["RowKey"]: r for r in self._between(f"seen:{feed}:{keys[0][:30]}", f"seen:{feed}:{keys[-1][:30]}~")} if keys else {}
         ends = {r["RowKey"]: r for r in self._between(f"seenend:{keys[0]}", f"seenend:{keys[-1]}~")} if keys and feed == "req" else {}
         ops, fresh, stamp, me, mine_keys = [], [], _iso(now), f"{int(epoch)}-{int(gen)}-{int(claim)}", set(keys)
-        rejected = {d["observed"][0] + ":" + d["observed"][1]: d for d in disputes if d["observed"]}
+        doubts = {(d["expected"][0], d["expected"][2]): d for d in disputes} if feed != "req" else {}
         twins = {(k[len(f"seen:{feed}:"):][:30], r["rid"]): r for k, r in known.items() if k[len(f"seen:{feed}:"):] not in mine_keys} if feed != "req" else {}
         for key, fact in zip(keys, facts):
             at, _id, rid, endpoint, a, b = fact
@@ -2793,8 +2793,9 @@ class Ledger:
             else:
                 why, ours = self._not_in_ledger(feed, fact)
                 twin = twins.get((at, rid))
-                if key in rejected and rejected[key]["key"] != key:   # the other version of a disputed bill is shown again
-                    wrong.append({**{k: rejected[key][k] for k in ("key", "why", "expected")}, "observed": fact})
+                doubt = doubts.get((at, rid))
+                if doubt is not None and doubt["key"] != key:         # another version of a disputed bill: it has another key
+                    wrong.append({**{k: doubt[k] for k in ("key", "why", "expected")}, "observed": fact})
                     continue
                 if twin is not None:                                 # the same bill with another amount or tag has another key: the one before is gone
                     was = twin["RowKey"][len(f"seen:{feed}:"):]
@@ -2836,8 +2837,9 @@ class Ledger:
             out = {"state": "refused" if problem else "complete", "problem": problem or None}
         elif keys:
             ops.append(self._put(f"covpart:{feed}:{part:04d}", readId=read_id, lines=json.dumps(lines)))
-        already = {d["key"] for d in disputes}
-        new = sorted((d for d in wrong if d["key"] not in already), key=lambda d: (d["why"] == "missing", d["key"]))
+        version = lambda d: (d["key"], fact_digest(d["observed"]) if d["observed"] else "")      # noqa: E731
+        already = {version(d) for d in disputes}                     # another answer about a disputed fact is kept as well
+        new = sorted((d for d in wrong if version(d) not in already), key=lambda d: (d["why"] == "missing", d["key"]))
         if new:
             ops += self._coverage_issue(acct, feed, problem, new, epoch, gen, claim, read_id, part)
         doubted = bool({d["key"] for d in wrong} & {d["key"] for d in disputes if d["once"]})      # a disputed fact was not as it had to be: what was shown before this counts no more
@@ -3000,7 +3002,7 @@ class Ledger:
         return hole + [self._new("covfact:" + name, **fields), self._new("covissue:" + name, factsDigest=self._hash(fields), state="open", baselineAt=acct["baselineAt"],
                          problem=problem, count=len(disputes), left=len(disputes), loKey=min(d["key"] for d in disputes), hiKey=max(d["key"] for d in disputes),
                          facts=json.dumps([d["key"] for d in disputes[:20]]), at=_iso(self.clock()), epoch=int(epoch), gen=int(gen), claim=str(int(claim)),
-                         readId=read_id, accountFp=self.account, env=self.env, runs="[]", sights="{}", closedBy="", resolvedAt="")]
+                         readId=read_id, accountFp=self.account, env=self.env, runs="[]", sights="{}", closedBy="", final=False, resolvedAt="")]
 
     def _issue_facts(self, row, left=True):
         """The disputed facts of one row, each with its number ``n``; ``left``: only those that two finished runs have not settled."""
@@ -3017,24 +3019,27 @@ class Ledger:
         return {n: [runs[i] for i in at if good[i]] for n, at in json.loads(row["sights"]).items()}
 
     def _issue_rows(self, acct, state, feed=None):
-        """Rows of this state; one that is closing stays open until the run that closed it ended."""
+        """Rows of this state; a resolved one is open until the run that closed it ended."""
         rows = [r for r in self._rows(f"covissue:{feed}:" if feed else "covissue:") if r["baselineAt"] == acct.get("baselineAt")]
-        return [r for r in rows if (r["state"] if r["state"] != "closing" else "resolved" if self._ended(r["closedBy"]) else "open") == state]
+        return [r for r in rows if (r["state"] if r["state"] != "resolved" or r["final"] or self._ended(r["closedBy"]) else "open") == state]
 
     def _hole(self, acct, feed, problem, lo, hi, epoch, gen, claim, read_id):
-        """One row for each list and reason: the time that is not proven whole. It only grows until that time was read."""
-        key = f"covhole:{feed}:{problem}"
-        me = f"{int(epoch)}-{int(gen)}-{int(claim)}"
-        row = self._hole_now(self._get(key), me)
-        was = row is not None and row["state"] == "open" and row["baselineAt"] == acct["baselineAt"]
-        mine = row is not None and row["closedBy"] == me             # closed by this very run: back with the rest, should it not end
-        return self._put(key, state="open", baselineAt=acct["baselineAt"], problem=problem, since=min(lo, row["since"]) if was else lo, to=max(hi, row["to"]) if was else hi,
-                         at=row["at"] if was else _iso(self.clock()), times=int(row["times"]) + 1 if row is not None else 1, readId=read_id if not was or row["readId"] == read_id else "",
-                         epoch=int(epoch), gen=int(gen), claim=str(int(claim)), closedBy=me if mine else "", before=row["before"] if mine else "", beforeTo=row["beforeTo"] if mine else "", resolvedAt="")
+        """One open row for each list and reason: the time that is not proven whole. It only grows until that time was read. A closed
+        one stays as it is and the next gets a row of its own, unless the same run opened and closed it: then nothing had failed."""
+        me, name = f"{int(epoch)}-{int(gen)}-{int(claim)}", f"covhole:{feed}:{problem}:"
+        rows = [r for r in (self._hole_now(x, me) for x in self._rows(name)) if r["baselineAt"] == acct["baselineAt"]]
+        row = next((r for r in rows if r["state"] == "open" or r["closedBy"] == me or r["openedBy"] == r["closedBy"]), None)
+        was, mine = row is not None and row["state"] == "open", row is not None and row["closedBy"] == me      # mine: back with the rest, should this run not end
+        again = was or mine
+        return self._put(row["RowKey"] if row is not None else name + me, state="open", baselineAt=acct["baselineAt"], problem=problem,
+                         since=min(lo, row["since"]) if was else lo, to=max(hi, row["to"]) if was else hi, at=row["at"] if again else _iso(self.clock()),
+                         times=int(row["times"]) + 1 if row is not None else 1, readId=read_id if not was or row["readId"] == read_id else "",
+                         epoch=int(epoch), gen=int(gen), claim=str(int(claim)), openedBy=row["openedBy"] if again else me,
+                         closedBy=me if mine else "", before=row["before"] if mine else "", beforeTo=row["beforeTo"] if mine else "", final=False, resolvedAt="")
 
     def _hole_now(self, row, me=None):
         """The row as it counts: what a run closed of it is open again if that run did not end. For that run itself it is closed."""
-        if row is not None and row["closedBy"] and row["closedBy"] != me and not self._ended(row["closedBy"]):
+        if row["closedBy"] and not row["final"] and row["closedBy"] != me and not self._ended(row["closedBy"]):
             row.update(state="open", since=min(row["since"], row["before"]), to=max(row["to"], row["beforeTo"]))
         return row
 
@@ -3067,7 +3072,7 @@ class Ledger:
         baseline = _fact_time(_utc(acct["baselineAt"]))
         return {k: v for k, v in cov.items() if k not in ("PartitionKey", "RowKey")} if cov is not None else {
             "baselineAt": acct["baselineAt"], "coveredTo": "", "settledTo": baseline, "boundTo": baseline, "newestAt": "", "sweepTo": "", "roundAt": "",
-            "sweptAt": "", "cleanSince": "", "problem": "", "problemAt": "", "step": COVERAGE_STEP_FIRST, "history": "open", "probe": "",
+            "sweptAt": "", "cleanSince": "", "problem": "", "problemAt": "", "step": COVERAGE_STEP_FIRST, "history": "open", "probe": "", "checkMost": 1000,
             "need": 1, "needRun": "", "sweptTo": "", "doubt": "", "run": "", "prior": "{}",
             "models": json.dumps(self._coverage_models())}
 
@@ -3082,16 +3087,18 @@ class Ledger:
             base["boundTo"] = min(base["boundTo"], oldest[:30])
         if kind == "check":
             base["probe"] = hi                                       # the next one looks at the facts after these, then from the first again
-        again = [(r, [str(d["n"]) for d in self._issue_facts(r) if d["key"] in shown]) for r in self._issue_rows(acct, "open", feed)]
+            k = len({d["key"] for r in self._issue_rows(acct, "open", feed) for d in self._issue_facts(r) if lo <= d["key"] < hi})
+            base["checkMost"] = max(1, k // 2) if problem else max(2, 2 * k)      # a refused read settles nothing: each dispute has to be read apart from the others
+        again = [(r, [str(d["n"]) for d in self._issue_facts(r) if d["key"] in shown]) for r in self._issue_rows(acct, "open", feed)] if not problem else []
         for r, facts in [x for x in again if x[1]][:2]:
             run = me + "-" + read_id[:16]
-            sights = {n: [x for x in at if x.split("-")[2] != claim] for n, at in ({} if doubted else self._sights(r)).items()}
+            sights = {n: [x for x in at if x.split("-")[2] != claim] for n, at in self._sights(r).items()}
             for n in facts:
                 sights[n] = [*sights.get(n, []), run][-2:]
             sights = {n: at for n, at in sights.items() if at}
             runs, left = sorted({x for at in sights.values() for x in at}), int(r["count"]) - sum(len(at) == 2 for at in sights.values())
             ops.append(self._upd(r, runs=json.dumps(runs), sights=_canon_json({n: [runs.index(x) for x in at] for n, at in sights.items()}), left=left,
-                                 **(dict(state="closing", closedBy=run, resolvedAt=_iso(now)) if left == 0 else dict(state="open", closedBy="", resolvedAt=""))))
+                                 **(dict(state="resolved", closedBy=run, resolvedAt=_iso(now)) if left == 0 else dict(state="open", closedBy="", resolvedAt=""))))
             base["cleanSince"] = _fact_time(now)                     # a proof for a lost send needs two reads made after this
         if problem:
             base.update(problem=problem, problemAt=_iso(now), **({"cleanSince": _fact_time(now)} if issue else {}))
@@ -3101,8 +3108,12 @@ class Ledger:
             return ops + [self._put("cov:" + feed, **base)]
         for r in [r for r in self._holes(acct, feed, me) if lo <= r["since"] < hi]:
             ops.append(self._upd(r, closedBy=me, before=min(r["since"], r["before"] or r["since"]) if r["closedBy"] == me else r["since"],
-                                 beforeTo=max(r["to"], r["beforeTo"]) if r["closedBy"] == me else r["to"], **({"state": "closing", "resolvedAt": _iso(now)} if r["to"] <= hi else {"since": hi, "readId": ""})))
+                                 beforeTo=max(r["to"], r["beforeTo"]) if r["closedBy"] == me else r["to"], **({"state": "resolved", "resolvedAt": _iso(now)} if r["to"] <= hi else {"since": hi, "readId": ""})))
             base["cleanSince"] = _fact_time(now)
+        if len(just_now) <= 30:                                      # room in this transaction: a row whose closing run ended needs no second look any more
+            closed = [r for p in ("covhole:", "covissue:") for r in self._rows(f"{p}{feed}:") if r["state"] == "resolved" and not r["final"]
+                      and r["RowKey"] not in {o[1]["RowKey"] for o in ops} and self._ended(r["closedBy"])]
+            ops += [self._upd(r, final=True) for r in closed[:2]]
         if kind == "recent" and base["settledTo"] < askable:         # Fal cannot be asked about this time again, and it was never read
             ops += self._aged_out(acct, feed, base["settledTo"], askable, "never_read")
             base["settledTo"] = askable
@@ -3175,7 +3186,7 @@ class Ledger:
           never_read      open, and no read closes it: Fal cannot prove anything about it any more
           new_model       the time before a model was added: open. That nothing was billed does not show that nothing was asked for
           not_read_again  it was read whole once, only not a last time: the late bill that ADMIN's accepted risk is about"""
-        key = f"covaged:{feed}:{why}:{since}"
+        key = f"covaged:{feed}:{why}:{since}:{to}" + (":" + self._hash(more["models"])[:16] if more else "")      # each time and each model has its own row
         if since >= to or self._get(key) is not None:
             return []
         return [self._new(key, state="read_before" if why == "not_read_again" else "open", baselineAt=acct["baselineAt"],
@@ -3200,8 +3211,9 @@ class Ledger:
         feeds[feed] = {"from": lo, "count": len(lines), "digest": _lines_digest(lines), "readId": read_id}
         ops = [self._put("covgen:" + hi, **mine, feeds=json.dumps(feeds, sort_keys=True))]
         history = self._get("covhistory")
-        if set(feeds) == set(COVERAGE_FEEDS) and (history is None or history["baselineAt"] != acct["baselineAt"] or history["state"] == "missing"
-                                                  and self.clock() - _utc(history["at"]) >= COVERAGE_HISTORY_EVERY):
+        old = self._get(f"ev:recon:r-{epoch}-g{gen}")                # the old list of this same run, while it is still read too
+        if set(feeds) == set(COVERAGE_FEEDS) and (history is None or history["baselineAt"] != acct["baselineAt"] or old is not None and old.get("readStatus") == "read"
+                                                  or history["state"] == "missing" and self.clock() - _utc(history["at"]) >= COVERAGE_HISTORY_EVERY):
             lost = self._history_lost(acct, [(feed, f) for f in just_now])                # once: all that the ledger knew before is in the new record
             row = dict(state="missing" if lost else "complete", baselineAt=acct["baselineAt"], problem="history_missing" if lost else "",
                        count=len(lost), digest=self._hash(lost), facts=json.dumps(lost[:20]))
@@ -3219,8 +3231,8 @@ class Ledger:
           attempt      every request we sent, and reqbind, every one bound to a shot: in the list of requests
           ev:recon     every ID an older whole read showed: a request in the list of requests; a billed ID in the list its own
                        recorded row came from. If the ledger has none, nothing says what it was: the ID alone settles nothing
-        A row that carries no time may be older than the baseline. It counts as older only if that is proven: it was recorded
-        before the baseline, or a later whole read since the baseline does not show it."""
+        A row that carries no time may be older than the baseline. It counts as older only if it was recorded
+        before the baseline. That a later read does not show it is the disagreement itself and excuses nothing."""
         baseline, facts = _utc(acct["baselineAt"]), {f: {} for f in COVERAGE_FEEDS}
         ends = {r["RowKey"][len("seenend:"):]: (r["endedAt"], r["status"]) for r in self._rows("seenend:")}
         for feed in COVERAGE_FEEDS:
@@ -3239,16 +3251,12 @@ class Ledger:
                     recons.append((_utc(r["windowEnd"]), set(json.loads(r["requestIds"])), set(json.loads(r["billedIds"]))))
                 except (ValueError, TypeError, KeyError):
                     lost.add("unreadable:" + r["RowKey"])
-        last = max(recons, default=None, key=lambda x: x[0])
-
-        def older(r, n):
-            at = _utc(r["committedAt"]) if r.get("committedAt") else None
-            return at is not None and at <= baseline or last is not None and (at is None or last[0] > at) and all(r["request_id"] not in x[n] for x in recons)
+        older = lambda r: bool(r.get("committedAt")) and _utc(r["committedAt"]) <= baseline       # noqa: E731
         recorded = set()
         for r in filter(mine, self._evidence("bill")):
             f, cost = bills.get(r["RowKey"][len("ev:bill:"):]), r["cost_estimate_nano_usd"]
             recorded.add(r["request_id"])
-            if f is None and older(r, 2):
+            if f is None and older(r):
                 continue
             if f is None or f[2:4] != [r["request_id"], r["endpoint_id"]] or not (f[4] == cost or cost == UNTRUSTED):
                 lost.add("bill:" + r["request_id"] + ":" + r["RowKey"][len("ev:bill:"):])
@@ -3259,7 +3267,7 @@ class Ledger:
                 lost.add("tag:" + r["request_id"] + ":" + r["token"])
         for r in filter(mine, self._evidence("reqterm")):
             f = requests.get(r["request_id"])
-            if f is None and (_utc(r["ended_at"]) < baseline or older(r, 1)):
+            if f is None and (_utc(r["ended_at"]) < baseline or older(r)):
                 continue
             if f is None or f[3] != r["endpoint_id"] or not f[4] or _fact_at(f[4]) != _utc(r["ended_at"]) or f[5] != str(r["status_code"]):
                 lost.add("ended:" + r["request_id"])
@@ -3333,13 +3341,17 @@ class Ledger:
         return None if self._last_mark(acct) is not None else "last_read_incomplete"
 
     def _last_mark(self, acct):
-        """The receipt of the last run that ended, if that run read all three lists; else None. A run that is still going on
-        (no tick yet) does not count, one that ended without a list does."""
+        """The receipt of the last run that ended, if that run read all three lists; else None. Only the newest run may still be
+        going on, and only as long as one can take; any other one without its end died, and what it did not read is not known."""
         epoch, last = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
-        for gen in (last, last - 1, last - 2):
-            if gen > 0 and self._get(f"ev:tick:d-{epoch}-g{gen}") is not None:
-                return self._receipt(acct, self._get(f"ev:obs:e{epoch:010d}-g{gen:012d}"), epoch, gen)
-        return None
+        obs = self._get(f"ev:obs:e{epoch:010d}-g{last:012d}") if last > 0 else None
+        if obs is None:
+            return None
+        if self._get(f"ev:tick:d-{epoch}-g{last}") is None:
+            if last < 2 or self.clock() - _utc(obs["receivedAt"]) > COVERAGE_UNDER_WAY or self._get(f"ev:tick:d-{epoch}-g{last - 1}") is None:
+                return None
+            last, obs = last - 1, self._get(f"ev:obs:e{epoch:010d}-g{last - 1:012d}")
+        return self._receipt(acct, obs, epoch, last)
 
     def _receipt(self, acct, obs, epoch, gen):
         """The whole receipt of one run, or None. It has to carry the claim that ended that run."""
@@ -3386,8 +3398,8 @@ class Ledger:
                 since = max(askable, min([since, *floor]))
             feeds[feed] = {"coveredTo": c["coveredTo"] or None, "from": since, "to": None if live else _fact_time(min(_fact_at(max(c["settledTo"], askable)) + step, now - COVERAGE_LIVE / 2)),
                            "problem": (c["problem"] or None) if cov is not None else "missing", "sweptAt": c["sweptAt"] or None}
-            waiting = [d for r in self._issue_rows(acct, "open", feed) for d in self._issue_facts(r) if d["key"] >= askable and not (live and d["key"] >= since)]
-            waiting = sorted(waiting, key=lambda d: (d["key"] < c["probe"], d["key"]))       # on from where the last look ended
+            waiting = [d for r in self._issue_rows(acct, "open", feed) for d in self._issue_facts(r) if d["key"] >= askable and not (live and d["key"] >= since and not c["problem"])]
+            waiting = sorted(waiting, key=lambda d: (d["key"] < c["probe"], d["key"]))[:int(c["checkMost"])]       # on from where the last look ended
             if waiting:
                 first = _fact_at(waiting[0]["key"][:30])
                 last = max((d for d in waiting if d["key"] >= waiting[0]["key"] and _fact_at(d["key"][:30]) < first + step), key=lambda d: d["key"])
@@ -3416,7 +3428,7 @@ class Ledger:
     def _way_back(self, acct):
         """Facts, not a permission: whether the record of 5.4.4 holds everything this one holds, and nothing is open."""
         if len(self._rows("reqbind:")) > COVERAGE_OLD_LIST:
-            return {"ok": False, "fits": False}
+            return {"ok": False, "fits": False, "open": len(self._held(acct))}
         seen, last = {f: self._rows(f"seen:{f}:") for f in COVERAGE_FEEDS}, None
         ids = {f: {r["rid"] for r in seen[f]} for f in seen}
         for gen in range(int(acct.get("lastObsGeneration", 0)), max(0, int(acct.get("lastObsGeneration", 0)) - 10), -1):
@@ -3431,7 +3443,8 @@ class Ledger:
                  "booked": all(known(f, r) for f in ("bill", "tag") for r in seen[f]),
                  "tagsKnown": all(r["value"] for r in seen["tag"]),          # 5.4.4 has no row for a bill of the tagged list without our tag
                  "nothingOpen": not self._held(acct) and self._coverage_problem(acct) is None, "explained": not self._unbound(acct), "idle": self._idle(acct)}
-        return {"ok": all(facts.values()), **facts}
+        return {"ok": all(facts.values()), **facts, "open": len(self._held(acct)),
+                "oldReadRun": f"{last['epoch']}-{last['gen']}" if last is not None else None, "oldReadTo": last["windowEnd"] if last is not None else None}
 
     def _recon_row(self, acct, obs, epoch, obs_gen):
         """The reconciliation of one generation. With coverage in force it is the mark that all three lists were covered to

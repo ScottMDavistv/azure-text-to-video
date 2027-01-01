@@ -66,11 +66,14 @@ def test_each_fact_of_one_contradiction_is_settled_by_itself(w):
     (row,) = issues(w)
     assert [d["expected"] for d in disputes(w, row)] == facts[5:]        # all 25, each whole: not 20 IDs
     w.clock.step(minutes=1)
-    another_run(w)
-    assert send(w, facts[:-1])["problem"] == "contradicted"
-    another_run(w)
-    w.clock.step(minutes=1)
-    assert send(w, facts[:-1])["problem"] == "contradicted"
+    for _ in range(2):
+        another_run(w)
+        assert send(w, facts[:-1])["problem"] == "contradicted" and issues(w)[0]["left"] == 25      # refused for the last one: proves nothing about the others
+        w.clock.step(minutes=1)
+    for _ in range(2):                                               # the place of the others, read whole by itself
+        another_run(w)
+        assert send(w, facts[:-1], kind="check", end=L._fact_at(facts[-1][0]))["state"] == "complete"
+        w.clock.step(minutes=1)
     (row,) = issues(w)
     assert row["left"] == 1 and [d["expected"] for d in disputes(w, row)] == facts[-1:] and w.problem() == "contradicted"
     for _ in range(2):
@@ -90,7 +93,7 @@ def test_the_same_key_with_another_end_settles_nothing(w):
     assert send(w, facts[:1])["problem"] == "contradicted"
     other = [facts[0], [*facts[1][:5], "500"]]
     w.clock.step(minutes=1)
-    assert send(w, other)["problem"] == "conflict" and [d["expected"] for r in issues(w) for d in disputes(w, r)] == facts[1:]
+    assert send(w, other)["problem"] == "conflict" and all(d["expected"] == facts[1] for r in issues(w) for d in disputes(w, r)) and len(issues(w)) == 2
     for _ in range(2):
         assert issues(w)
         w.clock.step(minutes=1)

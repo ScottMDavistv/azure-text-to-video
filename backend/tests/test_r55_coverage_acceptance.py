@@ -477,7 +477,8 @@ def test_the_facts_for_a_way_back(w):
     w.table.create_entity({"PartitionKey": PK, "RowKey": "attempt:old:000:01", "state": "submitted", "item": "item:old:000", "tagToken": "vr-x", "requestId": rid, "sendingAt": w.clock().isoformat()})
     w.table.rows[(PK, "account")].update(admissionStopped=True, dispatchStopped=True)
     got = back()
-    assert got["ok"] is True and set(got) == {"ok", "fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle"}
+    assert got["ok"] is True and set(got) == {"ok", "fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle", "open", "oldReadRun", "oldReadTo"}
+    assert got["open"] == 0 and got["oldReadRun"].split("-")[0] == str(w.acct()["collectorEpoch"])
     w.table.rows[(PK, "account")]["dispatchStopped"] = False
     assert back()["idle"] is False and back()["ok"] is False
     w.table.rows[(PK, "account")]["dispatchStopped"] = True
@@ -485,4 +486,4 @@ def test_the_facts_for_a_way_back(w):
     assert back()["nothingOpen"] is False and back()["ok"] is False
     for n in range(201):
         w.table.create_entity({"PartitionKey": PK, "RowKey": "reqbind:" + str(uuid.uuid4()), "item": "item:old:000", "attempt": "attempt:old:000:01"})
-    assert back() == {"ok": False, "fits": False}
+    assert back() == {"ok": False, "fits": False, "open": 0}
