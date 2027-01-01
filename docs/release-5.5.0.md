@@ -1,4 +1,4 @@
-# Release 5.5.0: one video file with every language, natural voices, and a content check
+# Release 5.5.0: one video file with every language, and natural voices
 
 **DRAFT. Not merged, not tagged, not installed.** Written while the code is being finished. Lines marked "open" are completed before the merge.
 
@@ -18,7 +18,9 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - **Studio opens more calmly (R238, R239, R245, R250, R253).** It wakes the service by itself and says "Waking up". Old failures leave the list. An emptied translation line keeps its boxes. The key preview waits until its checks are finished. The release is shown next to the name.
 - **Start is green (R237).**
 
-## 2. Content check (R157, R194 to R200, R257, R259)
+## 2. Content check (R157, R194, R195, R197 to R200, R257, R259): not part of 5.5
+**ADMIN moved all content checks to release 5.9 on January 1, 2027. Their code is in this release, switched off, and its switches are not set by the 5.5 install.** With the switches off, this release makes no content check of its own; Fal's own check stays on. The text below describes what the code does for 5.9.
+
 - Prompts, look and style, reference pictures, scripts and translations are checked before anything is paid for. Finished videos are checked before they can be played, downloaded or used: a picture from every second, the first and last picture of every shot, and the sound in each language. The sound is turned into text, and quiet or unclear speech can be missed; ADMIN accepted that on January 1, 2027. The one file with all languages holds only exact copies and uses the results of its parts. Each exact picture, text and sound is asked about at most twice when an answer is lost. The first failure stops every question that was not sent yet; up to seven others may already be under way, and their cost is counted beforehand. If an answer arrives after a video already passed, the video is held back until its result was worked out again with that answer. Right before a video or a voice-over is approved, all its decisions are read once more, together; a finding that was recorded meanwhile stops the approval. The rendering job and the voice job look again before each paid request and send nothing more after a finding. From the beginning of that last look to the request lie at most 20 seconds, usually about one; after that the look proves nothing and nothing is sent. Something that shows only between two of these pictures can be missed; ADMIN accepted that on January 1, 2027, and Studio says it under each checked video.
 - Refused: sexual content, hate and self-harm from "low", violence from "medium". Studio names the place, the kind and the level, never the words.
 - "Could not be checked" is not a refusal and never a pass. It can be checked again without rendering.
