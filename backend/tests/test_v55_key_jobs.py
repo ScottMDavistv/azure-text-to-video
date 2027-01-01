@@ -55,7 +55,7 @@ class Client:
 def test_the_contract_fits_the_code():
     methods = {n for n, f in inspect.getmembers(KeyVersions, inspect.isfunction) if not n.startswith("_")}
     assert set(METHODS) == set(KEY_COMMANDS) | set(KEY_READS)
-    assert set(METHODS.values()) == methods - {"start_values", "read_keys_end"}
+    assert set(METHODS.values()) == methods - {"start_values", "permit_values", "read_keys_end"}
     for name in METHODS:
         given = set(inspect.signature(getattr(KeyVersions, METHODS[name])).parameters)
         row = KEY_COMMANDS.get(name)
@@ -190,3 +190,31 @@ def test_the_services_image_holds_its_own_closure_and_nothing_else():
     line = lambda text: next(x for x in text.splitlines() if x.startswith("FROM "))          # noqa: E731
     assert line(recipe) == line(worker) and "--require-hashes" in recipe and "ffmpeg" not in recipe.lower().split("user")[1]
     assert "\nUSER 10001:10001\n" in recipe and not re.search(r"^(ENV|ARG) .*KEY", recipe, re.M)
+
+
+def _code(name):
+    return "\n".join(line.split("//")[0] if "https://" not in line else line for line in (BACKEND.parent / "infra" / name).read_text().splitlines())
+
+
+def test_the_services_app_is_private_single_and_off_by_default():
+    code = _code("studio-fal-vault-key-service-app.bicep")
+    assert "external: false" in code and "allowInsecure: false" in code and "maxReplicas: 1" in code and "param activate bool = false" in code
+    assert "roleAssignments" not in code and "secrets:" not in code and "secretRef" not in code
+    service = (BACKEND / "fal_key_service" / "service.py").read_text() + (BACKEND / "ledger_identity.py").read_text()
+    for name in re.findall(r"(?:name: '|^  )([A-Z][A-Z_]{5,})", code, re.M):
+        assert f'"{name}"' in service, name
+
+
+def test_the_email_looks_for_exactly_the_services_line():
+    from fal_key_service.service import SAVED_LINE
+    code = _code("studio-fal-vault-key-saved-alert.bicep")
+    assert f'tostring(line.event) == "{SAVED_LINE}"' in code and "param activate bool = false" in code
+    app = re.search(r"param appName string = '([^']+)'", code)[1]
+    assert f"param appName string = '{app}'" in _code("studio-fal-vault-key-service-app.bicep")
+    from test_v55_key_service import KEY, Port, Secrets, URL, packet, permit
+    from fal_key_service.service import KeyService, KeyVault
+    w, lines = World(), []                                                   # the real line, as the alert will read it
+    s = SimpleNamespace(w=w, service=KeyService(Port(w), KeyVault(URL, None, client=Secrets()), log=lambda text, flush: lines.append(text)))
+    one = permit(s)
+    s.service.save({"permit": one, "packet": packet(s.service.open({"permit": one})["key"], one)})
+    assert [json.loads(x) for x in lines] == [{"event": SAVED_LINE, "purpose": "billing"}] and KEY not in lines[0]

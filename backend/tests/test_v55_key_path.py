@@ -80,7 +80,7 @@ class Path:
 
     def permit(self, cid, **claims):
         api = self.client(ROLE_API)
-        values = api.read("key_permit_values", {"check_id": cid}).result
+        values = api.read("key_permit_values", {"check_id": cid}).result["values"]
         return api.command("key_permit_issue", {"check_id": cid}, owner_headers=self.owner("keyPermit", ["keycheck:" + cid], values, **claims))
 
     def save(self, purpose):

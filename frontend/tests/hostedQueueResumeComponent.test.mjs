@@ -104,6 +104,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './StudioAdmin': { StudioAdmin: Admin },
     './StudioStart': { default() { throw new Error('The start page must not mount without the Studio pages') } },
     './LongVideoStudio': { default() { throw new Error('The default-off Long Video draft must not mount') } },
+    './FalKeys': { __esModule: true, default() { throw new Error('The default-off Fal keys page must not mount') } },
     './LedgerSetup': { default() { throw new Error('The default-off Ledger setup must not mount') } },
   }
   const exports = {}

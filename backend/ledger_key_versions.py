@@ -88,6 +88,12 @@ class KeyVersions:
     def _part(slot, name):
         return json.loads((slot or {}).get(name) or "null")
 
+    def _in_use(self, purpose, slot, act):
+        """A new render key is in use from its activation on, before its first paid shot has proven it."""
+        active, cand = self._part(slot, "active"), self._part(slot, "candidate")
+        return cand if (purpose == "render" and cand and act and act.get("state") == "active"
+                        and act["vaultVersion"] == cand["version"]) else active
+
     def _now(self):
         return self.l.clock()
 
@@ -143,17 +149,19 @@ class KeyVersions:
         return result
 
     # ------------------------------------------------------------------ R209: the check, before anything is saved
-    def open_check(self, caller, *, purpose, key_id_fp):
-        """Only the fingerprint of the key's ID. It changes no key, so it needs no new sign-in. One is open at a time."""
+    def open_check(self, caller, *, purpose, key_id_fp=None):
+        """Only the fingerprint of the key's ID. Without one: the key that is in use now (R244). It changes no key, so it
+        needs no new sign-in. One is open at a time."""
         self.l._role(caller, ROLE_API)
-        _purpose(purpose), _fp(key_id_fp)
+        _purpose(purpose)
         acct = self.l._begin()
         slot = self._slot(purpose)
         _need(slot is not None, "keys_not_started")
+        key_id_fp = self._in_use(purpose, slot, self.l._activation(acct))["keyIdFp"] if key_id_fp is None else _fp(key_id_fp)
         cid = secrets.token_hex(16)
         prior = self.l._get("keycheck:" + acct["keyCheckId"]) if acct.get("keyCheckId") else None
         ops = [self.l._new("keycheck:" + cid, purpose=purpose, keyIdFp=key_id_fp, state="open", reason="", at=_iso(self._now()),
-                           recheck=key_id_fp == (self._part(slot, "active") or {}).get("keyIdFp"))]
+                           recheck=key_id_fp == self._in_use(purpose, slot, self.l._activation(acct))["keyIdFp"])]
         if prior is not None and prior["state"] == "open":
             ops.append(self.l._upd(prior, state="superseded"))
         self.l._finish(acct, ops + [self.l._audit("keyCheckOpen", caller, purpose=purpose, check=cid)], keyCheckId=cid)
@@ -233,9 +241,14 @@ class KeyVersions:
             _need(not other.get("candidate"), "key_change_unfinished")
             _need(not other.get("retiring"), "key_change_unfinished")
         open_permit = self.l._get("keypermit:" + acct["keyPermitId"]) if acct.get("keyPermitId") else None
-        _need(open_permit is None or open_permit["state"] in ("done", "refused", "void") or (
-            open_permit["state"] == "issued" and self._now() > _utc(open_permit["expiresAt"])), "key_change_unfinished")
+        # an unused permit ends as soon as a new one is issued: only the newest is ever accepted
+        _need(open_permit is None or open_permit["state"] in ("issued", "done", "refused", "void"), "key_change_unfinished")
         return slot
+
+    def read_permit_preview(self, caller, *, check_id):
+        """For Studio: the values ADMIN confirms, and their confirmation, from the same place as the command's own."""
+        values = self.permit_values(caller, check_id=check_id)
+        return {"values": values, "confirm": confirm_hash("keyPermit", self.l.account, self.l.env, ["keycheck:" + check_id], values)}
 
     def permit_values(self, caller, *, check_id):
         """What ADMIN sees and confirms. Built in one place, used by the preview and by the command."""
@@ -515,6 +528,17 @@ class KeyVersions:
         return min((x["expiresAt"] for x in slots), key=_utc) if all(slots) else ""
 
     # ------------------------------------------------------------------ R212, R244: what Studio shows
+    def _program(self, act):
+        """R244: which program and identity the render key is activated for, and whether its approved rules are in force."""
+        if act is None or act.get("state") != "active":
+            return None
+        try:
+            in_force = bool(self.l._activated_endpoints(act))
+        except LedgerRefused:
+            in_force = False
+        run = json.loads(act["deployment"])
+        return {"image": run["imageDigest"], "identity": run["clientId"], "rulesInForce": in_force}
+
     def read_status(self, caller):
         """Every key by purpose, from the ledger alone. Never a key, never a fingerprint. The end date is Fal's, of the key
         IN USE, so the warning follows a replacement. Vault dates are never used for it."""
@@ -526,14 +550,14 @@ class KeyVersions:
             if slot is None:
                 return {"started": False, "keys": [], "idle": None, "sendingStopped": None, "endsFirst": None}
             active, cand = self._part(slot, "active"), self._part(slot, "candidate")
-            used = cand if (p == "render" and cand and act and act.get("state") == "active"
-                            and act["vaultVersion"] == cand["version"]) else active
+            used = self._in_use(p, slot, act)
+            new_in_use = cand is not None and used["version"] == cand["version"]
             left = _utc(used["expiresAt"]) - now
             hist = self.l._get(f"keyhist:{p}:{int(slot['count']):06d}") if int(slot.get("count", 0)) else None
-            keys.append({"purpose": p, "expiresAt": used["expiresAt"], "daysLeft": max(left.days, 0), "warn": left <= WARN,
-                         "state": ("proving" if used is cand else "waiting_for_activation" if p == "render" else "waiting_for_first_run") if cand else "in_use",
+            keys.append({"purpose": p, "version": used["version"], "program": self._program(act) if p == "render" else None, "expiresAt": used["expiresAt"], "daysLeft": max(left.days, 0), "warn": left <= WARN,
+                         "state": ("proving" if new_in_use else "waiting_for_activation" if p == "render" else "waiting_for_first_run") if cand else "in_use",
                          "failedRuns": int(slot.get("failed", 0)), "oldStillOn": slot.get("retiring") not in (None, ""),
-                         "candidateVersion": cand["version"] if cand and used is not cand else None,
+                         "candidateVersion": cand["version"] if cand and not new_in_use else None,
                          "endOldInFalSince": slot.get("lastOffAt") or None,        # the reminder: ADMIN ends the old key in Fal
                          "replacedAt": hist["savedAt"] if hist else None, "byOwner": hist is not None,
                          "checkedAt": latest.get("checkedAt") if latest is not None and latest["purpose"] == p
@@ -549,5 +573,5 @@ METHODS = {
     "record_key_check": "record_check", "use_key_permit": "use_permit", "record_key_saved": "record_saved",
     "record_key_unclear": "record_unclear", "record_key_switched": "record_switched", "settle_key_save": "settle_unclear",
     "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_status": "read_status", "key_check": "read_check",
-    "key_permit_values": "permit_values", "key_open_check": "read_open_check", "key_permit": "read_permit",
+    "key_permit_values": "read_permit_preview", "key_open_check": "read_open_check", "key_permit": "read_permit",
     "key_switch_off": "read_switch_off", "key_unclear": "read_unclear", "key_version": "read_version"}

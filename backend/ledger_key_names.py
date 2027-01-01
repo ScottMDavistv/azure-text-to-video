@@ -16,7 +16,7 @@ _API, _COLLECT, _ADOPT, _LONG = "Ledger.Api", "Ledger.Collect", "Ledger.AdoptLon
 _ASKED = {"purpose": "str", "entry": "str", "mark": "str"}
 KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the answer)
     "key_start": ((_API,), True, {"operation_id": "str", "versions": "object"}, {}, {"started": "true"}),
-    "key_check_open": ((_API,), False, {"purpose": "str", "key_id_fp": "sha256"}, {}, {"checkId": "str"}),
+    "key_check_open": ((_API,), False, {"purpose": "str"}, {"key_id_fp": "sha256"}, {"checkId": "str"}),
     "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
     "key_discard": ((_API,), False, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
     "record_key_check": ((_COLLECT,), False, {"check_id": "str", "found": "bool", "key_list_digest": "sha256"},
@@ -35,8 +35,7 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
     "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?"}, False),
     "key_check": ((_API,), {"check_id": "str"}, {"purpose": "str", "state": "enum:open|unanswered|superseded|passed|refused|used", "reason": "str?",
                   "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool"}, False),
-    "key_permit_values": ((_API,), {"check_id": "str"}, {"checkId": "str", "purpose": "str", "entry": "str", "keyIdFp": "sha256",
-                          "expiresAt": "iso", "replaces": "str"}, False),
+    "key_permit_values": ((_API,), {"check_id": "str"}, {"values": "object", "confirm": "sha256"}, False),
     "key_open_check": ((_COLLECT,), {}, {"checkId": "str", "keyIdFp": "sha256"}, True),
     "key_permit": ((ROLE_KEYS,), {"permit": "sha256"}, {"purpose": "str", "expiresAt": "iso"}, False),
     "key_switch_off": ((ROLE_KEYS, _COLLECT), {}, {"versions": "any"}, False),

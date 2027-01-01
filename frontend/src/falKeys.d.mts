@@ -1,0 +1,43 @@
+export type KeyPurpose = 'render' | 'billing' | 'requests' | 'clip'
+export interface FalKey {
+  purpose: KeyPurpose; version: string; program: { image: string; identity: string; rulesInForce: boolean } | null
+  expiresAt: string; daysLeft: number; warn: boolean
+  state: 'in_use' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
+  failedRuns: number; oldStillOn: boolean; candidateVersion: string | null; endOldInFalSince: string | null
+  replacedAt: string | null; byOwner: boolean; checkedAt: string | null
+}
+export interface FalKeysStatus { started: boolean; keys: FalKey[]; idle: boolean | null; sendingStopped: boolean | null; endsFirst: string | null }
+export interface KeyCheck {
+  purpose: KeyPurpose; state: 'open' | 'unanswered' | 'superseded' | 'passed' | 'refused' | 'used'; reason: string | null
+  checkedAt: string | null; expiresAt: string | null; permissions: string[] | null; recheck: boolean
+}
+export interface FalKeysApi {
+  status(signal?: AbortSignal): Promise<FalKeysStatus>
+  check(purpose: KeyPurpose, print: string | null, signal?: AbortSignal): Promise<string>
+  result(check: string, signal?: AbortSignal): Promise<KeyCheck>
+  preview(check: string, signal?: AbortSignal): Promise<{ purpose: KeyPurpose; expiresAt: string; confirm: string }>
+  permit(check: string, confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ permit: string; expiresAt: string; key: string }>
+  save(permit: string, packet: string, signal?: AbortSignal): Promise<'saved' | 'unclear'>
+  discard(purpose: KeyPurpose, version: string, signal?: AbortSignal): Promise<{ state: 'discarded' }>
+}
+export interface Paste {
+  forget(): void
+  held(): boolean
+  check(purpose: KeyPurpose, text: string, options?: { signal?: AbortSignal }): Promise<{ ok: true; result: KeyCheck } | { ok: false; text: string }>
+  save(options?: { signal?: AbortSignal }): Promise<'saved' | 'unclear'>
+}
+export const PURPOSES: KeyPurpose[]
+export const KEYS: Record<KeyPurpose, { name: string; about: string; model?: boolean }>
+export const WORDS: Record<string, string>
+export const POLL_MS: number
+export function mayTryAgain(code: unknown): boolean
+export function formProblem(text: string): string
+export function fingerprint(key: string): Promise<string>
+export function seal(key: string, publicKey: string, permit: string): Promise<string>
+export function createFalKeys(options: { request: (path: string, options: object) => Promise<unknown>; project: string }): FalKeysApi
+export function createPaste(options: { api: FalKeysApi; signIn: () => Promise<string> }): Paste
+export function waitForCheck(api: Pick<FalKeysApi, 'result'>, check: string, options: { signal?: AbortSignal }): Promise<KeyCheck>
+export function activate(setup: object, options: { signal: AbortSignal; onProgress?: (text: string | null) => void; runCheck: unknown; checkDone: unknown; previewChecked: unknown; confirmChecked: unknown }): Promise<void>
+export function stateWords(key: FalKey): string
+export function readKeys(data: unknown): FalKeysStatus
+export function readCheck(data: unknown): KeyCheck

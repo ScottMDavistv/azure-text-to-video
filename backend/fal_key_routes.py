@@ -1,0 +1,157 @@
+"""R205 to R212, R244: the API's part of the Fal keys page. Off unless ``STUDIO_FAL_KEYS`` is "1": then every address here
+answers as if it did not exist.
+
+It passes things on and decides nothing: the ledger judges, the key service writes. What ADMIN pasted never comes here in
+the clear: first the SHA-256 of the key's ID, later one packet that only the key service can open. Every call is for the
+project's owner; the permit also needs ADMIN's new sign-in, which the ledger checks itself."""
+import os
+import re
+from uuid import UUID
+
+from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+
+import long_video_routes as lv
+from ledger_client import COMMITTED, REFUSED
+from ledger_key_names import KEY_REFUSALS, PURPOSES
+from ledger_studio import StudioHeld
+
+router = APIRouter(prefix="/projects", tags=["fal-keys"])
+SHA, ID = re.compile(r"[0-9a-f]{64}"), re.compile(r"[0-9a-f]{32}")
+PACKET = re.compile(r"[A-Za-z0-9+/]{512}")             # RSA-3072: always 384 bytes
+SERVICE_WORDS = frozenset({"key_unreadable", "key_not_the_checked_one", "vault_refused", "not_idle", *KEY_REFUSALS})
+
+
+def keys_on(env=None):
+    return (os.environ if env is None else env).get("STUDIO_FAL_KEYS") == "1"
+
+
+def _service_url(env=None):
+    url = (os.environ if env is None else env).get("FAL_KEY_SERVICE_URL", "")
+    if not re.fullmatch(r"https://[a-z0-9.-]{4,200}", url):
+        raise StudioHeld("key_service_unavailable")
+    return url
+
+
+def ask_service(path, body, *, timeout=60, post=None):
+    """One call to the key service over the private network. A lost answer to "save" is never repeated: the ledger and the
+    job that reads the entry find out what happened."""
+    import requests
+    post = post or requests.post
+    try:
+        r = post(_service_url() + path, json=body, timeout=timeout, allow_redirects=False)
+        doc = r.json()
+    except StudioHeld:
+        raise
+    except Exception:
+        raise StudioHeld("key_outcome_unknown" if path == "/v1/save" else "key_service_unavailable") from None
+    if r.status_code == 200 and type(doc) is dict:
+        return doc
+    code = doc.get("code") if type(doc) is dict else None
+    if r.status_code == 422 and code in SERVICE_WORDS:
+        raise StudioHeld(code)
+    raise StudioHeld("key_outcome_unknown" if path == "/v1/save" and r.status_code >= 500 else "key_service_unavailable")
+
+
+def _told(outcome):
+    if outcome.kind == COMMITTED:
+        return outcome.result
+    raise StudioHeld((outcome.code or "refused") if outcome.kind == REFUSED else "ledger_unavailable")
+
+
+async def _run(project, request, fn, *, keys=None, writes=True):
+    if not keys_on():
+        raise lv._problem(404, "not_found")
+    if writes:
+        lv._setup_gate()
+    authorization, body = lv._authorization(request), None
+    if keys is not None:
+        body = await lv._read_plan(request, max_bytes=4096)
+        if type(body) is not dict or not keys[0] <= set(body) <= keys[0] | keys[1]:
+            raise lv._problem(422, "invalid_request")
+
+    def run():
+        lv._setup_owner(str(project), authorization)
+        return fn(lv._setup_client(), body)
+    return JSONResponse(await run_in_threadpool(lv._r184_call, run), headers=lv._NO_STORE)
+
+
+def _need(ok):
+    if not ok:
+        raise StudioHeld("invalid_request")
+
+
+def _check_id(value):
+    if not ID.fullmatch(value):
+        raise lv._problem(404, "not_found")
+    return value
+
+
+@router.get("/{project_id}/fal-keys")
+async def fal_keys(project_id: UUID, request: Request):
+    return await _run(project_id, request, lambda client, _: _told(client.read("key_status")), writes=False)
+
+
+@router.post("/{project_id}/fal-keys/checks")
+async def open_check(project_id: UUID, request: Request):
+    """With a fingerprint: a pasted key. Without: the key in use (R244)."""
+    def run(client, body):
+        fp = body.get("fingerprint")
+        _need(body["purpose"] in PURPOSES and (fp is None or (type(fp) is str and SHA.fullmatch(fp))))
+        return _told(client.command("key_check_open", {"purpose": body["purpose"], **({"key_id_fp": fp} if fp else {})}))
+    return await _run(project_id, request, run, keys=({"purpose"}, {"fingerprint"}))
+
+
+@router.get("/{project_id}/fal-keys/checks/{check_id}")
+async def read_check(project_id: UUID, check_id: str, request: Request):
+    return await _run(project_id, request, lambda client, _: _told(client.read("key_check", {"check_id": _check_id(check_id)})), writes=False)
+
+
+@router.post("/{project_id}/fal-keys/checks/{check_id}/preview")
+async def permit_preview(project_id: UUID, check_id: str, request: Request):
+    """What ADMIN is about to confirm. The fingerprint stays here; the confirmation covers it."""
+    def run(client, _):
+        got = _told(client.read("key_permit_values", {"check_id": _check_id(check_id)}))
+        return {"purpose": got["values"]["purpose"], "expiresAt": got["values"]["expiresAt"], "confirm": got["confirm"]}
+    return await _run(project_id, request, run, keys=(set(), set()))
+
+
+@router.post("/{project_id}/fal-keys/checks/{check_id}/permit")
+async def permit(project_id: UUID, check_id: str, request: Request):
+    """ADMIN's new sign-in and confirmation: one permit, and the key service's public key for exactly this permit."""
+    token = request.headers.get("x-ledger-owner-token")
+
+    def run(client, body):
+        _need(type(body["confirm"]) is str and SHA.fullmatch(body["confirm"]) and type(token) is str and 0 < len(token) <= 8192)
+        got = _told(client.command("key_permit_issue", {"check_id": _check_id(check_id)},
+                                   owner_headers={"X-Ledger-Owner-Token": token, "X-Ledger-Confirm": body["confirm"]}))
+        key = ask_service("/v1/open", {"permit": got["permit"]}).get("key")
+        _need(type(key) is str and 500 <= len(key) <= 700 and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", key))
+        return {"permit": got["permit"], "expiresAt": got["expiresAt"], "key": key}
+    return await _run(project_id, request, run, keys=({"confirm"}, set()))
+
+
+@router.post("/{project_id}/fal-keys/save")
+async def save(project_id: UUID, request: Request):
+    def run(_client, body):
+        _need(all(type(v) is str for v in body.values()) and SHA.fullmatch(body["permit"]) and PACKET.fullmatch(body["packet"]))
+        state = ask_service("/v1/save", body).get("state")
+        if state not in ("saved", "unclear"):
+            raise StudioHeld("key_outcome_unknown")
+        return {"state": state}
+    return await _run(project_id, request, run, keys=({"permit", "packet"}, set()))
+
+
+@router.post("/{project_id}/fal-keys/discard")
+async def discard(project_id: UUID, request: Request):
+    """A saved key that is not in use. The present one stays; the key service then switches the other one off."""
+    def run(client, body):
+        _need(body["purpose"] in PURPOSES and type(body["version"]) is str and ID.fullmatch(body["version"]))
+        got = _told(client.command("key_discard", {"purpose": body["purpose"], "version": body["version"]}))
+        try:
+            ask_service("/v1/tidy", {})
+        except StudioHeld:
+            pass                                          # the balance reader asks again
+        return got
+    return await _run(project_id, request, run, keys=({"purpose", "version"}, set()))

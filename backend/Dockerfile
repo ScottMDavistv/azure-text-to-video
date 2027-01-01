@@ -33,6 +33,8 @@ COPY reference_images.py .
 COPY azure_post.py content_safety.py film_logo.py film_override_routes.py film_versions.py film_version_routes.py film_voice.py film_words.py .
 # R208, R259: the check of ADMIN's new sign-in
 COPY fresh_sign_in.py sign_in_claims.py ledger_key_names.py .
+# R205: the Fal keys page
+COPY fal_key_routes.py .
 COPY ledger_studio.py ledger_builds.py ledger_identity.py ledger_payload_rows.py ledger_client.py ledger_wire_schema.py ledger_inventory.py ledger_setup.py ledger_writer_protocol.json .
 COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py long_video_billing.py long_video_attempt_proof.py .
 # Release 5.0.1: owner-only private export route and its verified-receipt dependencies.

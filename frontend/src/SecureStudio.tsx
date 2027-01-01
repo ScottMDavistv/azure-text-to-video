@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { acquireApiToken, acquireLedgerOwnerToken, getSignedInAccount } from './entraAuth'
+import { acquireApiToken, acquireLedgerOwnerToken, getSignedInAccount, ledgerOwnerScopes, signInAgain } from './entraAuth'
 import { STUDIO_OWNER_V43_ORIGIN } from './entraAuthCore'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import {
@@ -17,6 +17,7 @@ import { StudioAdmin } from './StudioAdmin'
 import StudioStart from './StudioStart'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
+import FalKeys from './FalKeys'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
 import { readProjects, rememberProjects, wakingWait } from './studioProjectCache.mjs'
 
@@ -33,6 +34,7 @@ const longVideoExportEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_EXPORT ===
 const r184Ledger = import.meta.env.VITE_ENABLE_R184_LEDGER === 'true'
 // R184 P11: the owner's ledger setup page (needs the ledger flag too).
 const r184Setup = r184Ledger && import.meta.env.VITE_ENABLE_R184_SETUP === 'true'
+const falKeysPage = r184Setup && import.meta.env.VITE_ENABLE_FAL_KEYS === 'true'      // 5.5 (R205)
 // Release 5.4: Studio as pages, and versions of finished videos. Each has its own switch.
 const studioPages = r184Ledger && import.meta.env.VITE_ENABLE_STUDIO_PAGES === 'true'
 const filmVersions = studioPages && import.meta.env.VITE_ENABLE_FILM_VERSIONS === 'true'
@@ -121,6 +123,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [adminView, setAdminView] = useState(false)
   const [draftProject, setDraftProject] = useState<string | null>(null)
   const [setupProject, setSetupProject] = useState<string | null>(null)
+  const [keysProject, setKeysProject] = useState<string | null>(null)
   const [accessRevision, setAccessRevision] = useState(0)
   const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
   const [selectedScene, setSelectedScene] = useState(0)
@@ -845,6 +848,18 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }, [api, projectId, validHistoryProject, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
+  const falKeys = useMemo(() => falKeysPage && projectId && validHistoryProject ? api.falKeys(projectId) : null, [api, projectId, validHistoryProject])
+  if (falKeys && canOpenLongVideo && keysProject === projectId) return (
+    <FalKeys key={accountIdentity + ':keys:' + projectId} api={falKeys} onClose={() => setKeysProject(null)}
+      openSetup={() => { setKeysProject(null); setSetupProject(projectId) }}
+      signIn={async () => (await signInAgain([...ledgerOwnerScopes])).accessToken}
+      setup={{
+        status: signal => api.ledgerSetupStatus(projectId, signal),
+        preview: (step: Parameters<typeof api.ledgerSetupPreview>[1], args: Record<string, unknown>, signal: AbortSignal) => api.ledgerSetupPreview(projectId, step, args, signal),
+        run: (step: Parameters<typeof api.ledgerSetupRun>[1], args: Record<string, unknown>, preview: Parameters<typeof api.ledgerSetupRun>[3], signal: AbortSignal) => api.ledgerSetupRun(projectId, step, args, preview, signal),
+        stop: signal => api.ledgerSetupStop(projectId, signal),
+      }} />
+  )
   if (r184Setup && canOpenLongVideo && setupProject === projectId) return (
     <LedgerSetup key={accountIdentity + ":setup:" + projectId} projectName={selectedProject?.name ?? projectId}
       onClose={() => setSetupProject(null)}
@@ -887,7 +902,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       oldPrompts={studioPages ? (quoteId, signal) => api.longVideoPrompts(projectId, quoteId, signal) : undefined}
       pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
         services: api.services(projectId), stopLedger: signal => api.ledgerSetupStop(projectId, signal), readLedger: signal => api.ledgerSetupStatus(projectId, signal),
-        openSetup: r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
+        openSetup: falKeys ? () => setKeysProject(projectId) : r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
       onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />
   )
 

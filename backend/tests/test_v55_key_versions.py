@@ -212,6 +212,15 @@ def test_an_old_permit_is_refused_and_does_not_block_the_next(w):
     assert w.k.use_permit(w.keys, permit=second, key_id_fp=H("new"))["state"] == "write"
 
 
+def test_a_new_permit_ends_an_unused_one_at_once(w):
+    first = w.permit(w.check())
+    second = w.permit(w.check(fp=H("other")))
+    refused("key_permit_stale", w.k.read_permit, w.keys, permit=first)
+    refused("key_permit_stale", w.k.use_permit, w.keys, permit=first, key_id_fp=H("new"))
+    assert w.k.use_permit(w.keys, permit=second, key_id_fp=H("other"))["state"] == "write"
+    refused("key_change_unfinished", w.permit, w.check(fp=H("third")))           # a used one never makes room
+
+
 # ---------------------------------------------------------------- an unclear write
 def test_an_unclear_write_is_settled_by_looking_never_by_writing_again(w):
     for found, state in (([NEW], "saved"), ([], "not_saved")):
