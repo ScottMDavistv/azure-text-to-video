@@ -95,8 +95,9 @@ def _lines(rows, languages=None):
 
 
 def _voice(d, *, billed=False):
+    """``billed``: what the server made of a request. Only there may the one file (5.5) be named; nobody asks for it."""
     keys = {"language", "voice"} | ({"billed"} if billed else set())
-    return (type(d) is dict and set(d) - {"together"} == {"script", "languages", "scene_percent", "captions"} and d.get("together", True) is True and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
+    return (type(d) is dict and set(d) - ({"together"} if billed else set()) == {"script", "languages", "scene_percent", "captions"} and d.get("together", True) is True and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
             and type(d["languages"]) is list and 1 <= len(d["languages"]) <= len(LANGUAGES)
             and all(type(r) is dict and set(r) == keys and _language(r["language"]) and type(r["voice"]) is str and _VOICE.fullmatch(r["voice"]) is not None
                     and (not billed or _whole(r["billed"], 10**6)) for r in d["languages"]))

@@ -107,6 +107,11 @@ def test_every_language_that_studio_offers_has_a_name():
 
 
 # ------------------------------------------------------------------ from the price to the download
+@pytest.fixture
+def switched_on(monkeypatch):
+    monkeypatch.setenv("STUDIO_FILM_ONE_FILE", "1")
+
+
 def _made(st, *codes, **more):
     """A voice-over from the owner's request to the finished version, as Studio's own server sees each answer."""
     from test_r54_part3 import TEXT, ask, keep, run, voiced
@@ -118,10 +123,11 @@ def _made(st, *codes, **more):
     return seen, run(st)[1]
 
 
-def test_one_approval_makes_every_language_and_the_one_file(studio):  # noqa: F811
+def test_one_approval_makes_every_language_and_the_one_file(studio, switched_on):  # noqa: F811
     from test_r54_part2 import vid
     st = studio
-    _, report = _made(st, "en", "fr", together=True)
+    seen, report = _made(st, "en", "fr")
+    assert seen.json()["settings"]["voice"]["together"] is True
     assert report["state"] == "ready", report
     got = st.get(f"film-versions/{vid(1)}")
     st.checked("lv-version-read", got)
@@ -132,24 +138,51 @@ def test_one_approval_makes_every_language_and_the_one_file(studio):  # noqa: F8
     assert answer.status_code == 200 and len(answer.content) == size
 
 
-def test_it_costs_nothing_more_and_what_was_approved_before_stays_as_it_was(studio):  # noqa: F811
+def test_it_costs_nothing_more_and_what_was_approved_before_stays_as_it_was(studio, monkeypatch):  # noqa: F811
     from test_r54_part2 import vid
     old, report = _made(studio, "en", "fr")
     assert report["state"] == "ready" and "voice-all.mp4" not in [f["name"] for f in studio.get(f"film-versions/{vid(1)}").json()["files"]]
     assert "together" not in old.json()["settings"]["voice"]
     assert studio.get(f"film-versions/{vid(1)}/file/all").status_code == 404
     from test_r54_part3 import TEXT, ask, keep, voiced
-    asked = ask(studio, "voice", voice=voiced(keep(studio, TEXT).json()["script"], "en", "fr") | {"together": True})
+    asked = ask(studio, "voice", voice=voiced(keep(studio, TEXT).json()["script"], "en", "fr"))
+    monkeypatch.setenv("STUDIO_FILM_ONE_FILE", "1")
     new = studio.preview(asked)
     assert new.json()["maximum_micro"] == old.json()["maximum_micro"] and new.json()["settings_digest"] != old.json()["settings_digest"]
 
 
-@pytest.mark.parametrize("value", [False, None, 1, "yes"])
-def test_only_a_plain_yes_asks_for_it(studio, value):  # noqa: F811
+@pytest.mark.parametrize("on", ["", "0", "true", "1"])
+@pytest.mark.parametrize("value", [True, False, None, 1, "yes"])
+def test_nobody_asks_for_it_the_server_decides(studio, monkeypatch, on, value):  # noqa: F811
     from studio_durable_gateway import versions as gw
-    assert _made(studio, "en", together=value)[0].status_code in (400, 409, 422)
+    monkeypatch.setenv("STUDIO_FILM_ONE_FILE", on)
+    assert _made(studio, "en", together=value)[0].status_code == 422            # also from an old page or without the gateway
     asked = {"script": "a" * 64, "languages": [{"language": "en", "voice": "en-US-JennyNeural"}], "scene_percent": 25, "captions": True}
-    assert gw._voice(asked) and gw._voice(asked | {"together": True}) and not gw._voice(asked | {"together": value})
+    assert gw._voice(asked) and not gw._voice(asked | {"together": value})
+    made = asked | {"languages": [{"language": "en", "voice": "en-US-JennyNeural", "billed": 5}]}
+    assert gw._voice(made, billed=True) and gw._voice(made | {"together": value}, billed=True) is (value is True)
+
+
+def test_off_is_exactly_as_before(studio, monkeypatch):  # noqa: F811
+    from test_r54_part3 import TEXT, ask, keep, voiced
+    doc = ask(studio, "voice", voice=voiced(keep(studio, TEXT).json()["script"], "en", "fr"))
+    answers = []
+    for value in (None, "", "0", "yes"):
+        monkeypatch.delenv("STUDIO_FILM_ONE_FILE", raising=False) if value is None else monkeypatch.setenv("STUDIO_FILM_ONE_FILE", value)
+        got = studio.preview(doc)
+        assert got.status_code == 200 and "together" not in got.text
+        answers.append((got.json()["settings_digest"], got.json()["maximum_micro"], got.json()["settings"]))
+    assert all(a == answers[0] for a in answers)
+
+
+def test_a_price_from_before_the_switch_cannot_be_approved_after_it(studio, monkeypatch):  # noqa: F811
+    from test_r54_part3 import TEXT, ask, keep, voiced
+    doc = ask(studio, "voice", voice=voiced(keep(studio, TEXT).json()["script"], "en"))
+    for before, after in (("0", "1"), ("1", "0")):
+        monkeypatch.setenv("STUDIO_FILM_ONE_FILE", before)
+        seen = studio.preview(doc).json()
+        monkeypatch.setenv("STUDIO_FILM_ONE_FILE", after)
+        assert studio.approve(doc, seen).status_code == 409
 
 
 def test_storage_is_held_for_the_one_file_too():

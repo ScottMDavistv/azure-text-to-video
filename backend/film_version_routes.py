@@ -261,7 +261,9 @@ def _plan(project, authorization, doc):
     if "voice" in parts:
         if script is None or "schema" in script:
             raise voice.VoiceRefused("voice_settings_invalid")
-        settings["voice"] = voice.checked(doc["voice"], script, base["shots"])
+        if type(doc["voice"]) is not dict or "together" in doc["voice"]:      # never asked for: the server's own switch decides
+            raise voice.VoiceRefused("voice_settings_invalid")
+        settings["voice"] = voice.checked({**doc["voice"], **({"together": True} if one_file_on() else {})}, script, base["shots"])
         settings["units"] = {"speech": sum(r["billed"] for r in settings["voice"]["languages"])}
     if "words" in parts:
         if type(doc["words"]) is dict and doc["words"].get("task") == "describe":
@@ -283,6 +285,12 @@ _PARTS = {"film": [{"logo"}], "stills": [{"logo"}], "voice": [{"voice"}, {"voice
 def services_on():
     """The rollout sets this only together with the services, versions and prices that the job has too."""
     return os.environ.get("STUDIO_FINISHING_SERVICES") == "1"
+
+
+def one_file_on():
+    """5.5 (R243): every new voice-over also gets the one file with all its languages. Set only after the job, the gateway and
+    Studio that know it are installed. Off, each answer, digest and price is the one of 5.4.4."""
+    return os.environ.get("STUDIO_FILM_ONE_FILE") == "1"
 
 
 def _notice(project, doc, settings, base):

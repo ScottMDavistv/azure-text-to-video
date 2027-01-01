@@ -125,7 +125,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   const check = () => during('Checking the length and the price…', async signal => {
     const name = await kept(signal, languages)
     const ask: Ask = { kind: 'voice', quote_id: video, logo, words: null,
-      voice: { script: name, languages: languages.map(c => ({ language: c, voice: voiceOf(c, speaker) })), scene_percent: scene, captions, together: true } }
+      voice: { script: name, languages: languages.map(c => ({ language: c, voice: voiceOf(c, speaker) })), scene_percent: scene, captions } }
     setSeen(await prepare(films, project, ask, signal))
   })
   const suggest = (language: Language, line: number, overMs: number) => during('Looking for a shorter wording…', async signal => {
