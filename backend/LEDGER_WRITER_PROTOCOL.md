@@ -758,29 +758,41 @@ again; `dense` (no facts) says that a piece holds more than a run can carry: the
 Something shown before is missing (`contradicted`), or is different now (`conflict`): also an ended request that is open again, a
 bill that differs from the one in the ledger, or a request we sent that Fal's list lacks. It becomes a row of its own
 (`covissue:`, its facts in `covfact:`) in the same moment, also when the rest of that read never arrives. The row keeps **each
-disputed fact whole**: what had to be there, what was shown, and the run, claim and read it came from. Each fact is settled by
-itself, only when **two complete reads of two finished runs, each with its own claim,** show exactly that fact as it had to be, with no
-doubt about it in between. A good read of the same time that merely lacks it settles nothing, nor does one that shows the other
-version again, or both, nor one that is itself refused for any reason: disputes side by side are therefore read apart, in smaller and
-smaller pieces. Every other answer about a disputed fact is kept as well. If the ledger has booked the other version of a bill or a tag, Fal's list alone cannot settle it: the row stays
-open. The last settled fact closes the row once the second run has ended. The row stays, and names both reads (`runs`, `sights`).
+disputed fact whole**: what had to be there, what was shown, and the run, claim and read it came from. Every other answer about a
+disputed fact is a dispute of its own. Many disputes take several rows. What does not fit even then leaves a row that counts them
+(`unrecorded`); no read ever closes that one, and it stops everything until a separate decision.
+
+Each dispute is settled by itself, only when **two complete reads of two finished runs, each with its own claim,** show exactly that
+fact as it had to be, with no doubt about it in between. Each of the two is written down for this one dispute (`covsight:`): the
+dispute's own identity (row, number, expected and shown fact), the exact fact that was shown now, and the lasting receipt of that
+read, whose time has to hold the fact. Proof about another fact, or about a time, settles nothing; nor does a good read that merely
+lacks the fact, one that shows the other version again, or both, or one that is itself refused for any reason. Disputes side by side
+are therefore read apart, in smaller and smaller pieces. If the ledger has booked the other version of a bill or a tag, Fal's list
+alone cannot settle it. The last settled fact closes the row once the second run has ended. The row stays; if one of its receipts is
+ever gone or changed, it is open again.
 
 ### Receipts
 Every complete read of history, of a disputed place or with a doubt in it leaves one row (`covpiece:`) that is created once and never
-changed: list, time, number and digest of all facts, models, account, baseline, run (epoch, generation, claim), result, and a digest of the
-receipt itself. The facts are in their own rows. An ordinary read up to now leaves `covgen:`, one for each run, also never replaced. What
-a run covered or closed counts only when that run has ended (its `tick` with the same claim); otherwise the next run starts from
-where it was before. Activation and Resume need receipts that join from the baseline to the end of the last round, for each list.
+changed: list, time, number and digest of all facts, models, account, baseline, run (epoch, generation, claim), result, and a digest
+of the receipt itself. Its name says what it was: a piece of one numbered round, a look at a doubt, or a refused read. The facts are in
+their own rows. An ordinary read up to now leaves `covgen:`, one for each run, also never replaced. What a run covered or closed counts
+only when that run has ended (its `tick` with the same claim); otherwise the next run starts from where it was before.
 
 ### The start
-The record is ready for the first time only when all of the time since the baseline was read whole **twice, by different runs**
-(`not_read_again` until then). After that one complete, new run is enough for ordinary work, while nothing is open. A new model
-needs everything Fal still shows read twice again.
+The record is ready for the first time only when all of the time since the baseline was read whole **in two rounds** (`not_read_again`
+until then). Each round has its own row (`covround:`) and its own receipts, which have to join by themselves from the baseline to its
+end, and no claim may be in both. The record rests on these two for good: if a receipt of either is missing or changed, it is
+`start_unproven`, however whole the other round and all later ones are. Once every run of a round has ended, the round is sealed with a
+digest of its receipts, so that the usual check needs only those; activation and Resume look every run up again, and also need all
+receipts together to join up to the end of the last round. After the start one complete, new run is enough for ordinary work, while
+nothing is open. A new model needs everything Fal still shows read in two rounds again.
 
 ### Time that is not proven whole
-A read that stopped halfway (`unfinished`), one that starts too late (`gap`), one for other models (`scope_changed`) and a bill or a
+A wanted read that failed, was too large for one run, or was not taken by the writer (`read_failed`), a read that stopped halfway (`unfinished`), one that starts too late (`gap`), one for other models (`scope_changed`) and a bill or a
 tag the ledger does not have (`bill_not_recorded`, `tag_not_recorded`) leave an open row with that time (`covhole:`). Only a complete
-read of that time closes it. Time that was never read and is too old for Fal now is `covaged:` with the state `open` (`aged_out`);
+read of exactly that list and time closes it. The reader tells of a failed read before anything else (`kind` `failed` or `dense`, no
+facts); if even that cannot be written, its run does not end as a good one. What is read again is cut to what fits, by the facts already
+known from there, so that a busy day is no gap each time. Time that was never read and is too old for Fal now is `covaged:` with the state `open` (`aged_out`);
 so is the time before a new model was added: that nothing was billed does not show that nothing was asked for. The risk ADMIN accepts
 with `LEDGER_COVERAGE_RESIDUAL` is about late bills in time that **was** read whole. It does not cover such a row.
 
@@ -791,10 +803,11 @@ the newest run may still be under way, for at most 90 seconds. A closed row stay
 ### The history the ledger already had
 When all three lists are whole for the first time, they are compared with everything the ledger recorded since the baseline
 (`covhistory`), each source with its own list: every `bill` row, whoever made it, in the list of bills with request, model and
-amount; every `tag` row in the tagged list; every `reqterm` row with the same end; every send and bind in the list of requests;
+amount; every `tag` row in the tagged list; every `reqterm` row with the same end; every send and bind in the list of requests, and there as
+exactly what was sent: the same shot and attempt in both of our rows, its model, its time (within 10 minutes) and, where billed, its tag;
 and every ID of the older `recon` rows. A billed ID there carries no source: it has to be in the list its own recorded row came
 from. If the ledger has no such row, nothing says what the ID was; finding it again does not either, and it stays open. A row counts as older than the baseline only if it was
-recorded before it; that a later read lacks it is the disagreement itself, and excuses nothing. Anything missing: `history_missing`, and nothing new. Activation and Resume compare again each time, and so does every run that still reads the
+recorded before it. A time that Fal gave it is no proof of that; that a later read lacks it is the disagreement itself, and excuses nothing. Anything missing: `history_missing`, and nothing new. Activation and Resume compare again each time, and so does every run that still reads the
 old list too (reader `both`). The baseline is never set again.
 
 ### The way out
