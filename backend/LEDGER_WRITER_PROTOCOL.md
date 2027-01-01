@@ -707,7 +707,7 @@ against today's spending limit. `approve` holds only the maximum that was prepar
 
 **The real commit decides.** `approve` writes a row `basis:` with the end of its price basis in the same transaction, and never
 changes it. Before every attempt and every send the ledger compares that end with the storage's own time of the row. Later, or
-unknown: `approval_inactive`, never sent, also when the answer to the approval was lost. The hold stays until ADMIN stops the
+unknown: `item_not_admitted` for an attempt, `approval_inactive` for a send; never sent, also when the answer to the approval was lost. The hold stays until ADMIN stops the
 video or its cutoff ends it.
 
 A bill above an item's approved maximum is posted in full and sets both stops, as before. It also stops that shape, for work
