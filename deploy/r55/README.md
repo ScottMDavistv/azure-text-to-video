@@ -13,8 +13,9 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | `plans/3-saved-clips.json` | The library, when it is to be switched on |
 | `plans/4-voice-every-minute.json` | The voice job looks every minute instead of every five. Last, and only as described below |
 | `plans/5-content-check.json` | The content check, first in the voice job, then in the API; then ADMIN's release of a held item, which stays left out until his fresh sign-in was proven live |
+| `back/r246.json` | The way back from the lasting Fal record (R246), when it was switched on. Never automatic |
 | `voice_job.ps1` | Watches what the voice job really costs; the way back to every five minutes |
-| `checks/*.py` | Five programs that only read. They run inside existing jobs and print one line |
+| `checks/*.py` | Six programs that only read. They run inside existing jobs and print one line |
 | `keys/` | Lane 3: the Fal keys |
 | `../../tools/rollout/seal_plan.py` | Fills a plan with the real values and seals it |
 | `../../tools/rollout/rehearsal/` | The stand-in for Azure, and the comparison of old and new programs (`wire_compat.py`) |
@@ -53,6 +54,8 @@ Azure has no limit for what the job's starts cost in a day. ADMIN's limit is $11
 `back-<step>.json` holds each part exactly as it was. Going back is never automatic. It is its own decision and its own plan, because some steps have no safe way back (`v5.5-design.md`, section 4): the ledger writer never goes back, and Studio and API not to plain 5.4.4 once a video with the one file exists.
 
 **The content check (plan 5).** Before it, with approvals of their own: Azure's Content Safety service exists, and the identities of the API **and** of the voice job may use it. `SAFETY_ADDRESS` is its address, the prices are in millionths of a dollar (texts and pictures for a thousand, sound for an hour). `SAFETY_SINCE` is the moment in which ADMIN pressed Stop for the voice services before this plan, with offset: every video finished after it needs a check, so it must lie neither in the future nor before the last finished video. It is kept for good. The first step tries the new settings in the voice job and asks the service about one harmless sentence, which costs less than a tenth of a cent; **it is the only paid call of the rollout.** Whether the API's identity may use the service is seen only at the first new video; until then a wrong right refuses new work and lets nothing through. To leave ADMIN's release out: `--leave-out api-release api-release-visitors api-release-old-off`. It is added later with the same plan, leaving out the first four steps; sealing proves that they are installed.
+
+**The way back from R246 (`back/r246.json`).** Switches only; no program goes back. First the balance reader reads the old list of every ID beside the record. Then the writer's own facts (`back` in the read `coverage`) must all be true, read twice, under both stops. Then the reader goes back to the old list alone and must read it whole three times in a row. Only then does the writer go back to the old rule. Any fact that is false or missing ends it: the ledger stays stopped and is repaired forward. To install the programs of 5.4.4 again is not part of it and would need its own proof and review.
 
 **The bin (plan 3).** Every API of 5.5 reads one lasting row before a saved clip goes into a new plan, whatever its setting says. An API of 5.4.4 does not know that row. So plan 3 first proves that the API that runs is of 5.5 and the only active one. A way back to an API of 5.4.4 needs a plan in which `checks/bin.py` says `"safe": true`: no clip is in the bin.
 

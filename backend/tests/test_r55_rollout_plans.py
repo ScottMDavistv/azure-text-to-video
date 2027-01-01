@@ -15,6 +15,7 @@ import seal_plan as sp  # noqa: E402
 import voice_job_schedule as vs  # noqa: E402
 
 PLANS = sorted((ROOT / "deploy/r55/plans").glob("*.json"))
+BACK = ROOT / "deploy/r55/back/r246.json"
 MP4 = ROOT / "deploy/r55/plans/1-mp4.json"
 JOB = {"properties": {"provisioningState": "Succeeded",
                       "configuration": {"triggerType": "Event", "replicaRetryLimit": 0, "replicaTimeout": 900, "secrets": None, "scheduleTriggerConfig": None, "eventTriggerConfig": {
@@ -265,3 +266,15 @@ def test_older_revisions_are_switched_off_one_by_one_and_never_the_visited_one()
     v["START"]["api"]["properties"]["configuration"]["ingress"]["traffic"] = [{"latestRevision": True, "weight": 100}]
     with pytest.raises(sp.NotWhole, match="not clear which revision"):
         sealed(plan, v)
+
+
+# ------------------------------------------------------------------ the way back from R246
+def test_the_way_back_from_the_lasting_record_proves_first_and_never_changes_a_program():
+    plan = json.loads(BACK.read_text())
+    s = [x for g in plan["stages"] for x in g["steps"]]
+    assert [x["id"] for x in s] == ["reader-both", "reader-old-list", "writer-old-rule"] and not any("image" in x for x in s)       # switches only: the writer's program never goes back
+    assert s[1]["before"] == ["coverage"] and s[1]["watch"]["runs"] == 3 and s[1]["watch"]["equals"]["matched.read_status"] == "read"     # the old rule reads everything by itself before the writer follows
+    assert all(s[n]["needs"] == [s[n - 1]["id"]] for n in (1, 2)) and s[2]["quiet_seconds"] == 300
+    want = plan["probes"]["coverage"]["equals"]
+    assert all(want[k] is True for k in ("ok", "fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle")) and want["open"] == 0
+    sealed(plan, values(plan))

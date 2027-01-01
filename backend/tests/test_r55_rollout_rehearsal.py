@@ -7,7 +7,7 @@ import pytest
 
 import test_r55_rollout as base
 from test_r55_rollout import World, a_run, app, job, page  # noqa: F401
-from test_r55_rollout_plans import JOB, PLANS, ROOT, sp, values
+from test_r55_rollout_plans import BACK, JOB, PLANS, ROOT, sp, values
 
 pytestmark = pytest.mark.skipif(not shutil.which("pwsh"), reason="needs PowerShell 7")
 SCHEDULED = {"settlement": {"job": "settlement", "report": {"payloadCleanup": {"kept": 3, "deleted": 0}}}, "clip": {"job": "adopter", "shots": []}, "render": {"lane": "long-video", "idle": "stopped"}}
@@ -45,6 +45,8 @@ class Real(World):
             box["resources"] = {"cpu": 2.0, "memory": "4Gi"}
             if k in SINGLE:
                 doc["properties"]["configuration"]["activeRevisionsMode"] = "Single"
+            if path == BACK and k in ("reader", "writer"):
+                box["env"].append({"name": "LEDGER_COVERAGE", "value": {"reader": "only", "writer": "enforce"}[k]})
             if k == "voice":
                 doc["properties"]["configuration"] = json.loads(json.dumps(JOB["properties"]["configuration"]))
                 box["env"] = [dict(e) for e in p["start"]["properties"]["template"]["containers"][0]["env"]] + box["env"]
@@ -77,7 +79,7 @@ def real(tmp_path, page):  # noqa: F811
     return lambda path, **kw: Real(tmp_path, path, page, **kw)
 
 
-@pytest.mark.parametrize("path", PLANS, ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", [*PLANS, BACK], ids=lambda p: p.stem)
 def test_the_real_plan_runs_stage_by_stage_from_the_first_read_to_the_receipt(real, path):
     w = real(path)
     before = w.load()["parts"]
@@ -95,7 +97,10 @@ def test_the_real_plan_runs_stage_by_stage_from_the_first_read_to_the_receipt(re
     for g in w.plan["stages"]:
         for s in g["steps"]:
             have = {e["name"]: e["value"] for e in after[w.plan["parts"][s["part"]]["name"]]["properties"]["template"]["containers"][0]["env"]}
-            assert all(have[k] == v for k, v in s.get("env", {}).items())
+            if path != BACK:                                                          # there one setting is changed twice
+                assert all(have[k] == v for k, v in s.get("env", {}).items())
+    if path == BACK:
+        assert "LEDGER_COVERAGE" not in json.dumps({k: after[k]["properties"]["template"] for k in ("job-r184-collector", "ca-vr-prod-ledger-writer")})
     print(json.dumps({"plan": path.stem, "calls": len(w.load()["calls"]), "phases": [[p["name"], p["az_calls"]] for p in w.receipt["phases"]]}))
 
 

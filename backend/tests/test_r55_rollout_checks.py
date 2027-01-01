@@ -159,3 +159,22 @@ def test_the_content_checks_settings_are_tried_with_one_harmless_sentence(st, mo
     assert ask("safety")[0]["keptOk"] is False                                            # another date than the one that was kept
     monkeypatch.setenv("STUDIO_SAFETY_SINCE", "2999-01-01T00:00:00+00:00")
     assert ask("safety")[0]["sinceOk"] is False                                           # videos finished until then would escape the check
+
+
+FACTS = ("fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle")
+
+
+@pytest.mark.parametrize("change,good", [({}, True), *(({"back": {k: False}}, False) for k in FACTS), *(({"back": {k: None}}, False) for k in FACTS), ({"problem": "gap"}, False), ({"held": [{"row": "x"}]}, False), ({"moves": 1}, False), ({"kind": "refused"}, False)])
+def test_the_lasting_record_is_switched_off_only_when_every_fact_is_proven(monkeypatch, change, good):
+    """The writer's answer as Lane 2 names it in its plan, section 4. Anything missing, open, unclear or moving is a no."""
+    n = []
+
+    def read(kind):
+        n.append(kind)
+        facts = {**dict.fromkeys(FACTS, True), **change.get("back", {})}
+        back = {k: v for k, v in {"ok": all(facts.values()), **facts}.items() if v is not None}
+        held = change.get("held", []) + [{"row": str(i)} for i in range(change.get("moves", 0) * len(n))]
+        return SimpleNamespace(kind=change.get("kind", "committed"), result={"problem": change.get("problem"), "held": held, "back": back})
+    monkeypatch.setattr(ledger_identity, "connect", lambda env: SimpleNamespace(read=read))
+    got, code = ask("coverage")
+    assert (got["pass"], code) == (good, 0 if good else 1) and set(n) == {"coverage"}
