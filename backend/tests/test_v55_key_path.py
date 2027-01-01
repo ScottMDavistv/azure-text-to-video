@@ -173,8 +173,8 @@ def test_the_sign_in_comes_from_the_token_and_from_nowhere_else(p):
 
 
 # ---------------------------------------------------------------- the balance reader
-def _as_recorded(real, client, purpose, version, fp, proof):
-    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof, **jobs._loaded_with(purpose, version)})
+def _as_recorded(real, client, purpose, version, fp, proof, claim=None):
+    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof, **({} if claim is None else {"claim": claim}), **jobs._loaded_with(purpose, version)})
     assert o.kind == COMMITTED and o.result["state"] == "right_key", o.code
     return o.result["useId"]
 
@@ -214,13 +214,14 @@ def reader_run(p, source, *, said=None, code=0, post=None, listing=None, keys=No
     if keys is None:                                                          # the vault's keys are the recorded ones
         held = {p.w.slot(x)[part]["version"]: p.w.slot(x)[part]["keyIdFp"] for x in ("billing", "requests") for part in ("active", "candidate") if p.w.slot(x)[part]}
         real = jobs.begin_use
-        p.monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof: _as_recorded(real, client, purpose, version, held[version], proof))
+        p.monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof, claim=None: _as_recorded(real, client, purpose, version, held[version], proof, claim))
     if source.ok and source.read == "read" and not said:
         source.publish = lambda: p.w.full_run(claimed=True)
 
     def run(*, env, connect, out, source, state):
         used.update(env)
         p.w.take_over()                                                       # the real job takes its claim before it reads any key
+        source.run_claim = p.w.claim
         try:
             list(source.rows())
         except RuntimeError:
@@ -442,7 +443,7 @@ def clips(p, shots, monkeypatch, key=None, work=lambda: None, fal_says=None):
     monkeypatch.setattr(ledger_adopter_main, "_production", deps)
     if key is None:                                                           # the vault's key is the recorded one
         real = jobs.begin_use
-        monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, fp, *, proof: _as_recorded(real, client, purpose, version, fp, proof))
+        monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, fp, *, proof, claim=None: _as_recorded(real, client, purpose, version, fp, proof))
     code = ledger_adopter_main.main([], env={"LEDGER_KEY_VERSIONS": "1"}, connect=lambda e: p.client(ROLE_ADOPT_LONG), out=out)
     return code, seen.get("STUDIO_FAL_ADOPTER_SECRET_VERSION"), json.loads(out.getvalue()).get("falKeys")
 
@@ -617,3 +618,158 @@ def test_the_rendering_job_names_its_key_use_before_its_first_attempt_and_every_
     assert sent.kind == COMMITTED and sent.result["state"] == "sending", sent.code
     row = w.row(got.result["attempt"])
     assert {c: row[c] for c in w.named(uses[0])} == w.named(uses[0]) and row["keyExecution"] == RUN["render"] and asked.count("key_use_lane") == 2
+
+
+# ---------------------------------------------------------------- WorkSpace, V11 round 5: the real balance reader, its claim, and work that goes on after a time limit
+class Whole(Source):
+    """The evidence source as the real job drives it: this epoch, this generation, and the run's own rows for the ledger."""
+
+    def __init__(self, w, before=lambda: None):
+        super().__init__()
+        self.w, self.before = w, before
+
+    def rows(self, epoch, next_generation):
+        self.before()
+        self.reader.read_keys()
+        w, rows = self.w, []
+        w.epoch, w.gen = epoch, next_generation
+        w.clock.step(seconds=1)
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(w, "publish", lambda *r: rows.extend(r))
+            w.observe(w.current_balance(), gen=next_generation)
+            w.recon(gen=next_generation, start=w.acct().get("baselineAt") or w.clock().isoformat())
+            w.end_tick()
+        return rows
+
+
+def real_reader(p, source, state=None):
+    """``balance_reader_main`` with the real ``collector_main``. Only the vault's keys are the ledger's recorded ones."""
+    from ledger_jobs_main import collector_main
+    from test_r184_ledger_runners import MemState
+    out, plain = io.StringIO(), jobs.begin_use
+    with pytest.MonkeyPatch.context() as m:
+        def held(client, purpose, version, key, *, proof, claim=None):
+            slot = p.w.slot(purpose)
+            fp = next(x["keyIdFp"] for x in (slot["active"], slot["candidate"]) if x and x["version"] == version)
+            return _as_recorded(plain, client, purpose, version, fp, proof, claim)
+        m.setattr(jobs, "begin_use", held)
+        code = jobs.balance_reader_main({"LEDGER_KEY_VERSIONS": "1", "LEDGER_PROTOCOL": "2"}, connect=lambda env: p.client(ROLE_COLLECT), out=out,
+                                        run=lambda *, env, connect, out, source, state: collector_main(env=env, connect=connect, source=source, state=state, out=out),
+                                        production=lambda env: {"source": source, "state": MemState({} if state is None else state)}, post=lambda url: 503, listing=lambda entry: [])
+    return code, [json.loads(x) for x in out.getvalue().splitlines()]
+
+
+def test_the_real_balance_reader_loads_its_keys_under_its_own_claim_and_proves_the_new_one(p):
+    new, state, asked = p.save("billing"), {}, []
+    source = Whole(p.w, before=lambda: asked.append(source.run_claim))
+    code, said = real_reader(p, source, state)
+    assert code == 0 and said[-1].get("proof") == "active", said
+    uses = [r for r in p.w.ledger._rows("keyrun:") if r["claim"] == str(asked[0])]
+    assert asked == [p.w.claim] and {r["purpose"] for r in uses} == {"billing", "requests"} and {r["state"] for r in uses} == {"over"}
+    assert p.w.slot("billing")["active"]["version"] == new and open_runs(p, "billing") == {}
+
+
+def test_a_real_run_that_another_one_replaced_before_it_loaded_a_key_gets_none(p):
+    new = p.save("billing")
+    source = Whole(p.w, before=lambda: p.w.take_over())                          # the other run takes its claim while this one reads the vault
+    code, said = real_reader(p, source)
+    assert code == 2 and "proof" not in said[-1] and p.w.slot("billing")["candidate"]["version"] == new
+    assert open_runs(p, "billing") == open_runs(p, "requests") == {}
+
+
+def stuck(monkeypatch, wait=0.1):
+    """Time limits of a moment in place of minutes. Gives the event that lets the work in the background end."""
+    import threading
+    real = ledger_worker_main._bounded
+    monkeypatch.setattr(ledger_worker_main, "_bounded", lambda fn, seconds, cap=None: real(fn, min(seconds, wait), None))
+    monkeypatch.setattr(jobs, "WAIT_FOR_WORK", wait)
+    return threading.Event()
+
+
+def finish(go):
+    import threading
+    go.set()
+    for t in threading.enumerate():
+        if t.name == jobs.WORK_THREAD:
+            t.join(10)
+    assert jobs.still_at_work(0) is False
+
+
+@pytest.mark.parametrize("in_time", [False, True])
+def test_a_balance_reader_that_ran_out_of_time_keeps_its_uses_open_while_its_work_goes_on(p, monkeypatch, in_time):
+    go = stuck(monkeypatch, 0.1 if not in_time else 5.0)
+
+    class Slow(Whole):
+        def rows(self, *a):
+            self.reader.read_keys()
+            if not in_time:
+                go.wait(30)                                                      # the read goes on, with the key in hand
+            self.reader.read_keys = lambda: self.keys
+            return super().rows(*a)
+    try:
+        code, said = real_reader(p, Slow(p.w))
+        if in_time:
+            assert code == 0 and open_runs(p, "billing") == open_runs(p, "requests") == {}
+            return
+        assert code == 2 and said[0]["halted"] == "evidence source timed out"
+        held = open_runs(p, "billing")
+        assert len(held) == len(open_runs(p, "requests")) == 1 and p.w.k._held_by_runs("billing", V["billing"]) == list(held)
+        new = p.save("billing")                                                  # a new key proves itself, and the old version stays on all the same
+        finish(go)
+        assert real_reader(p, Whole(p.w))[1][-1]["proof"] == "active" and p.w.slot("billing")["active"]["version"] == new
+        assert p.w.k.read_switch_off(p.w.keys) == {"versions": []}
+        row = p.w.row("keyrun:" + next(iter(held)))
+        assert row["state"] == "open" and row["execution"] == RUN["billing"]     # ADMIN can end it with Azure's record
+    finally:
+        finish(go)
+
+
+@pytest.mark.parametrize("in_time", [False, True])
+def test_a_rendering_job_that_ran_out_of_time_keeps_its_use_open_while_its_work_goes_on(p, monkeypatch, in_time):
+    go = stuck(monkeypatch)
+    monkeypatch.setattr(jobs, "after_work", lambda client, env, listing=None: None)
+    monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof, claim=None, real=jobs.begin_use: _as_recorded(real, client, purpose, version, H("r"), proof))
+
+    def work(client, lane, env, may_send, source, read_fal_key, post, out):
+        read_fal_key()
+        with pytest.raises(ledger_worker_main.PreflightTimeout) if not in_time else __import__("contextlib").nullcontext():
+            ledger_worker_main._bounded(lambda: in_time or go.wait(30), 30)
+        assert len(open_runs(p, "render")) == 1
+        return 0
+    monkeypatch.setattr(ledger_worker_main, "_lane_main", work)
+    p.w.resume(vault=V["render"])
+    try:
+        assert ledger_worker_main.main([], env={"LEDGER_LANE": "long-video", "LEDGER_KEY_VERSIONS": "1", "LEDGER_DEPLOYMENT_IMAGE_DIGEST": "sha256:" + H("d"), "LEDGER_DEPLOYMENT_REVISION": "lane--r1",
+                                                "AZURE_CLIENT_ID": str(uuid.UUID(int=7)), "STUDIO_FAL_VAULT_NAME": "kv-made-up"}, connect=lambda e: p.client(ROLE_DISPATCH["long-video"]),
+                                       source=object(), read_fal_key=lambda: KEY, out=io.StringIO()) == 0
+        assert len(open_runs(p, "render")) == (0 if in_time else 1)
+    finally:
+        finish(go)
+
+
+def test_the_clip_job_says_it_is_over_only_when_nothing_of_it_is_still_at_work(p, monkeypatch):
+    go = stuck(monkeypatch)
+
+    def slow():
+        with pytest.raises(ledger_worker_main.PreflightTimeout):
+            ledger_worker_main._bounded(lambda: go.wait(30), 30)
+    try:
+        assert clips(p, [], monkeypatch, work=slow)[0] == 0 and len(open_runs(p, "clip")) == 1
+    finally:
+        finish(go)
+    assert clips(p, [], monkeypatch)[0] == 0 and len(open_runs(p, "clip")) == 1  # the next run closes its own use, and only its own
+
+
+def test_every_time_limit_of_the_three_jobs_is_the_one_that_is_looked_for():
+    """No job may hand a key to a thread that ``still_at_work`` does not know. The one other thread, a name lookup, holds no key."""
+    import ast
+    from pathlib import Path as File
+    root = File(jobs.__file__).parent
+    assert jobs.WORK_THREAD == ledger_worker_main.WORK_THREAD
+    made = []
+    for name in ("ledger_worker_main", "ledger_worker", "ledger_jobs_main", "ledger_collector", "ledger_evidence_source", "ledger_adopter_main", "ledger_adopter", "fal_key_jobs", "studio_vault_credentials",
+                 "ledger_client"):
+        for node in ast.walk(ast.parse((root / f"{name}.py").read_text())):
+            if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] in ("Thread", "Timer", "ThreadPoolExecutor", "ProcessPoolExecutor", "start_new_thread"):
+                made.append((name, ast.unparse(node)))
+    assert [n for n, _ in made] == ["ledger_worker_main", "ledger_worker"] and "name=WORK_THREAD" in made[0][1] and "target=lookup" in made[1][1]

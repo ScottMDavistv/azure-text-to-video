@@ -22,7 +22,7 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
     "key_discard": ((_API,), True, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
     "key_close": ((_API,), True, {}, {}, {"state": "enum:closed"}),
-    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool", "execution": "str"}, {"vault_end": "str"},
+    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool", "execution": "str"}, {"vault_end": "str", "claim": "int"},
                       {"state": "enum:right_key|wrong_key", "useId": "str?"}),
     "key_use_lane": ((_LONG,), False, {"use_id": "str"}, {}, {"bound": "true"}),
     "key_run_end": ((_API,), True, {"record": "object"}, {}, {"state": "enum:over"}),
@@ -44,7 +44,7 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "record_key_switched": ((ROLE_KEYS,), False, {"purpose": "str", "version": "str"}, {}, {"off": "true"}),
     "settle_key_save": ((_COLLECT, _ADOPT, _LONG), False, {"mark": "str", "versions": "fresh_render"}, {}, {"state": "enum:saved|unclear"}),
     "record_key_proof": ((_COLLECT, _ADOPT), False, {"use_id": "str", "worked": "bool"}, {"item": "str"},
-                         {"state": "enum:active|candidate|discarded"}),
+                         {"state": "enum:active|candidate|discarded|ended"}),
     "prove_render_key": ((_ADOPT,), False, {}, {}, {"state": "enum:active|waiting"}),
 }
 KEY_READS = {      # name: (roles, arguments, the answer, whether null means "none")
