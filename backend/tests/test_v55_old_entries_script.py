@@ -1,15 +1,19 @@
 """R258: old_entries.ps1, really run in PowerShell against a stand-in for ``az``. It is never run against Azure by a test."""
 import copy
+import io
 import json
 import os
 import re
 import shutil
+import socketserver
 import subprocess
-import sys
+import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,8 +28,8 @@ OLD = {"fal-render": "id-v501-prod-render", "fal-billing-read": "id-v501-prod-se
 NOW = {"teams-fal-happy-render": "id-vr-prod-lane-long", "team-fal-billing-read": "id-vr-prod-ledger-collector", "team-fal-requests-read": "id-vr-prod-ledger-collector", "fal-adopter-read": "id-vr-prod-lv-adopter"}
 WHO = {n: f"00000000-0000-4000-8000-{i:012d}" for i, n in enumerate(sorted({*OLD.values(), *NOW.values()}), 1)}
 AZ = '''
-import json, os, sys
-path, a = os.environ["AZ_STATE"], sys.argv[1:]
+import json
+path, a = STATE, sys.argv[1:]
 assert not any(c in x for x in a for c in "()&|<>^%\\"'"), a
 st = json.load(open(path))
 if st["other"] and len(st["writes"]) == st["other"][0]:           # somebody else changes something after so many writes
@@ -56,10 +60,15 @@ if a[:3] == ["role", "assignment", "delete"]:
     st["before"] = [r for r in st["rights"] if r["id"] == arg("--ids")]
     if not st["ignore"]: st["rights"] = [r for r in st["rights"] if r["id"] != arg("--ids")]
     done(write=["right-", arg("--ids").split("/")[-1]])
-if a[:3] == ["role", "assignment", "create"]:
-    st["rights"].append({"id": arg("--scope") + "/r/new", "scope": arg("--scope"), "principalId": arg("--assignee-object-id"), "principalType": arg("--assignee-principal-type"),
-                         "roleDefinitionId": "/x/" + arg("--role"), "roleDefinitionName": "Key Vault Secrets User", **({"condition": "@x"} if st["odd_right"] else {})})
-    done({}, write=["right+", arg("--scope").split("/")[-1]])
+if a[0] == "rest" and arg("--method") == "put":
+    at = arg("--url").replace("https://management.azure.com", "").partition("?")[0]
+    had, scope = json.load(open(arg("--body")[1:], encoding="utf-8"))["properties"], at.partition("/r/")[0]
+    st["rights"].append({"condition": None, "conditionVersion": None, "delegatedManagedIdentityResourceId": None, "description": None, **had, "id": at, "name": at.split("/")[-1], "scope": scope, "type": "T",
+                         "roleDefinitionName": "Key Vault Secrets User", "createdBy": "now", "createdOn": "now", "updatedBy": "now", "updatedOn": "now", **st["odd_right"]})
+    done({}, write=["right+", scope.split("/")[-1]])
+if a[:4] == ["containerapp", "job", "logs", "show"]:
+    if st["own_log"] is not True: sys.exit("no log yet")
+    print("\\n".join("2027-01-01T00:00:00Z " + l for l in st["logs"][arg("--execution")])); done()
 if a[:2] == ["keyvault", "secret"]:
     if not st["open"]: sys.exit("no network")
     pre = st["vid"] + "/secrets/"
@@ -83,6 +92,10 @@ if a[0] == "rest" and arg("--method") == "post" and arg("--url").endswith("/star
     for n, over in st["ledger_over"]:
         if n == len(st["asked"]): say.update(over)
     if say.pop("other_image", None): c["image"] = "another"
+    if say.pop("other_size", None): c["resources"] = {"cpu": 4}
+    if say.pop("other_setting", None): c["env"] = c["env"] + [{"name": "X", "value": "1"}]
+    if say.pop("late_run", None): st["arm"][st["vid"].partition("/Microsoft.KeyVault")[0] + "/Microsoft.App/jobs/job-v501-prod-render/executions"]["value"].append({"name": "late", "properties": {"status": "Succeeded"}})
+    if say.pop("late_right", None): st["rights"].append({**st["rights"][0], "id": "/later"})
     st["arm"][job + "/executions/" + run] = {"name": run, "properties": {"status": "Succeeded", "template": body}}
     if not st.get("hides"): st["arm"][job + "/executions"]["value"].append({"name": run, "properties": {"status": "Succeeded"}})
     st["logs"][run] = ["starting", "R55CHECK " + json.dumps(say)] * 2
@@ -91,7 +104,12 @@ if a[0] == "rest" and "api.loganalytics.io" in arg("--url"):
     run = json.load(open(arg("--body")[1:], encoding="utf-8"))["query"].split("startswith '")[1].split("-'")[0]
     done({"tables": [{"columns": [{"name": "t"}, {"name": "l"}], "rows": [["x", l] for l in st["logs"][run]]}]})
 if a[0] == "rest":
-    url = arg("--url").replace("https://management.azure.com", "").partition("?")[0]
+    at = arg("--url")
+    if at.startswith("@"): at = open(at[1:], encoding="utf-8").read()                 # the next page
+    elif "--uri-parameters" in a:
+        q = json.load(open(arg("--uri-parameters")[1:], encoding="utf-8"))
+        assert q == ({"api-version": "2020-10-01", "$filter": "atScope()"} if "roleEligibility" in at else {"api-version": "2022-10-01"}), q
+    url = at.replace("https://management.azure.com", "").partition("?")[0]
     if url not in st["arm"]: sys.exit(st["no_licence"] if "roleEligibility" in url else "404")
     if arg("--method") == "get": done(st["arm"][url])
     if arg("--method") == "patch":
@@ -101,6 +119,12 @@ if a[0] == "rest":
         done({}, write=["enabled=" + str(body["properties"]["attributes"]["enabled"]), url.split("/")[-1]])
 sys.exit("unexpected: " + repr(a))
 '''
+
+
+ELIGIBLE = "{}/providers/Microsoft.Authorization/roleEligibilityScheduleInstances".format
+ELIGIBLE = lambda n, at=ELIGIBLE: at(f"{VID}/secrets/{n}")                                       # noqa: E731
+DELEGATED = [f"/subscriptions/{SUB}{x}/providers/Microsoft.ManagedServices/registrationAssignments" for x in ("", "/resourceGroups/rg-video-render-prod-foundation")]
+MORE = {"condition": None, "conditionVersion": None, "delegatedManagedIdentityResourceId": None, "description": None, "createdBy": "a", "createdOn": "b", "updatedBy": "c", "updatedOn": "d"}
 
 
 def iso(hours):
@@ -114,10 +138,15 @@ def program(kind, name, env, trigger="Schedule", runs=()):
             **({at + "/revisions": {"value": [{"properties": {"active": False, "template": {"containers": [{"env": [{"name": "X", "value": "fal-render"}]}]}}}]}} if kind == "containerApps" else {})}
 
 
+JOB = {"billing": "job-r184-collector", "requests": "job-r184-collector", "clip": "job-r184-adopter", "render": "job-r184-lane-long"}
+RUNS_AS = {"billing": "id-vr-prod-ledger-collector", "requests": "id-vr-prod-ledger-collector", "clip": "id-vr-prod-lv-adopter", "render": "id-vr-prod-lane-long"}
+DID = {p: {"use": "e" * 32, "execution": j + "-abc1234", "job": f"{RG}/Microsoft.App/jobs/{j}", "identity": WHO[RUNS_AS[p]], "evidence": "ev:tick:d-1-g9", "keyIdFp": "f" * 64} for p, j in JOB.items()}
+
+
 def ledger(worked=0):
     """What the three jobs say about the ledger."""
     stop = {"check": "keys-stops", "pass": True, "asOf": iso(0), "admissionStopped": True, "dispatchStopped": True, "stopVersion": 7, "planOpen": False, "idle": True, "keyFence": ""}
-    use = lambda *ps: {"check": "keys-used", "pass": True, **{p: {"version": "a" * 32, "confirmed": True, "execution": "job-1", "workedAt": iso(worked)} for p in ps}}      # noqa: E731
+    use = lambda *ps: {"check": "keys-used", "pass": True, **{p: {"version": "a" * 32, "confirmed": True, "workedAt": iso(worked), **DID[p]} for p in ps}}      # noqa: E731
     return {"stops": {"": stop}, "used": {"billing": use("billing", "requests"), "clip": use("clip"), "render": use("render")}}
 
 
@@ -137,31 +166,66 @@ def state():
     for j in ("job-v501-prod-render", "job-v501-prod-settlement", "job-r51-api-probe"):
         arm |= program("jobs", j, {}, "Manual", ["Succeeded", "Failed"])
     rights = [{"id": f"{VID}/secrets/{n}/r/{i}", "scope": f"{VID}/secrets/{n}", "principalId": WHO[w], "principalType": "ServicePrincipal", "roleDefinitionId": "/x/" + READER,
-               "roleDefinitionName": "Key Vault Secrets User"} for i, (n, w) in enumerate((OLD | NOW).items())]
+               "roleDefinitionName": "Key Vault Secrets User", "name": str(i), "type": "T", **MORE} for i, (n, w) in enumerate((OLD | NOW).items())]
     for role, acts in {"owner": [], "ours": ["Microsoft.KeyVault/vaults/secrets/*"], "almost": ["Microsoft.KeyVault/vaults/secrets/readMetadata/action"]}.items():
         arm["/x/" + role] = {"properties": {"permissions": [{"actions": ["*"] if role == "owner" else [], "notActions": [], "dataActions": acts, "notDataActions": []}]}}
     arm["/x/" + READER] = {"properties": {"roleName": "Key Vault Secrets User", "permissions": [{"actions": [], "notActions": [], "dataActions": ["Microsoft.KeyVault/vaults/secrets/getSecret/action"], "notDataActions": []}]}}
-    arm[f"{VID}/providers/Microsoft.Authorization/roleEligibilityScheduleInstances"] = {"value": []}
-    rights.append({"id": "/sub/r/9", "scope": f"/subscriptions/{SUB}", "principalId": "00000000-0000-4000-8000-0000000000dd", "principalType": "User", "roleDefinitionId": "/x/owner", "roleDefinitionName": "Owner"})
-    return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID, "older_on": False, "asked": [], "logs": {}, "ledger_over": [], "no_licence": "other", "odd_right": False, "ids": f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/",
+    for n in (*OLD, *NOW):
+        arm[ELIGIBLE(n)] = {"value": []}
+    for at in DELEGATED:
+        arm[at] = {"value": []}
+    rights.append({"id": "/sub/r/9", "scope": f"/subscriptions/{SUB}", "principalId": "00000000-0000-4000-8000-0000000000dd", "principalType": "User", "roleDefinitionId": "/x/owner", "roleDefinitionName": "Owner", "name": "9", "type": "T", **MORE})
+    return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID, "older_on": False, "asked": [], "logs": {}, "ledger_over": [], "no_licence": "other", "odd_right": {}, "own_log": False, "ids": f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/",
             "ledger": ledger(), "other": None, "others": [], "kept": 90,
             "runs_as": {"job-v501-prod-render": "id-v501-prod-render", "job-v501-prod-settlement": "id-v501-prod-settlement", "job-r184-lane-long": "id-vr-prod-lane-long"}}
 
 
+PERSON = "00000000-0000-4000-8000-0000000000e1"
 GO = ["-LogWorkspace", "00000000-0000-4000-8000-0000000000cc", "-NobodyElse"]
+
+
+CLIENT = r"""#!/bin/bash
+exec 3<>/dev/tcp/127.0.0.1/PORT
+printf '%s\0' "$@" >&3; printf '\1' >&3
+read -r code <&3; cat <&3; exit "$code"
+"""
+
+
+class Az(socketserver.StreamRequestHandler):
+    """``az`` as a small shell script that asks this process: a new Python for each of some hundred questions would take minutes."""
+    code = compile(AZ, "az", "exec")
+
+    def handle(self):
+        sent = b""
+        while not sent.endswith(b"\1"):
+            sent += self.connection.recv(65536)
+        out, left = io.StringIO(), 1
+
+        def leave(code=0):
+            raise SystemExit(code)
+        try:
+            exec(self.code, {"STATE": self.server.state, "sys": SimpleNamespace(argv=["az", *sent[:-1].decode().split("\0")[:-1]], exit=leave), "print": lambda x: out.write(str(x) + "\n")})  # noqa: S102
+        except SystemExit as end:
+            left = end.code if type(end.code) is int else 1
+        except Exception:                                    # the stand-in's own failed check is an error of az
+            left = 1
+        self.wfile.write(f"{left}\n{out.getvalue() if left == 0 else ''}".encode())
 
 
 class Shell:
     def __init__(self, at):
         self.at = at
         shutil.copy(SCRIPT, at / SCRIPT.name), shutil.copy(SCRIPT.with_name("check.py"), at / "check.py")
-        (at / "az").write_text(f"#!{sys.executable} -IS\n{AZ}")
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Az)
+        self.server.daemon_threads, self.server.state = True, str(at / "state.json")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        (at / "az").write_text(CLIENT.replace("PORT", str(self.server.server_address[1])))
         (at / "az").chmod(0o755)
 
     def __call__(self, st, step, *flags):
         (self.at / "state.json").write_text(json.dumps({**st, "writes": [], "asked": [], "logs": {}}))
         got = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-File", str(self.at / SCRIPT.name), "-Step", step, *flags], capture_output=True, text=True, timeout=180, check=False, cwd=self.at,
-                             env={**os.environ, "PATH": f"{self.at}{os.pathsep}{os.environ['PATH']}", "AZ_STATE": str(self.at / "state.json"), "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1", "R258_TEST": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+                             env={**os.environ, "PATH": f"{self.at}{os.pathsep}{os.environ['PATH']}", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1", "R258_TEST": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1", "PYTHONDONTWRITEBYTECODE": "1"})
         return got.returncode, json.loads((self.at / "state.json").read_text()), got.stdout + got.stderr
 
     def file(self, step, kind):
@@ -181,6 +245,20 @@ class Shell:
             assert code == 0 and same["writes"] == [] and "nothing was changed" in said, said
             plan = self.file(step, "undo-plan" if back else "plan")
         return self(st, step, *(["-Undo"] if back else []), "-Apply", *GO, *plan)
+
+    done = {}
+
+    def after(self, step):
+        """Right after this step, done well. Really run once for all tests; each test gets its own copy of the state and of the files."""
+        if step not in self.done:
+            first = Shell(Path(tempfile.mkdtemp()))
+            code, st, said = first.apply(state() if step == "rights" else first.after("rights"), step)
+            assert code == 0, said
+            self.done[step] = (first.at, st)
+        at, st = self.done[step]
+        for f in at.glob("r258-*.json"):
+            shutil.copy(f, self.at / f.name)
+        return copy.deepcopy(st)
 
     def day_later(self, st, step="off"):
         """A full day after the switching off: its receipt is a day old, and every job has worked since."""
@@ -206,11 +284,12 @@ def test_the_three_steps_in_order_and_each_way_back(run):
     assert code == 0, said
     assert [w[0] for w in st["writes"]] == ["right-"] * 4 and {r["scope"].split("/")[-1] for r in st["rights"]} == {*NOW, SUB}
     receipt = json.loads(Path(run.file("rights", "receipt")[1]).read_text())
-    assert receipt["result"] == "PASS" and len(receipt["stops"]) == 5 and st["asked"] == [["job-r184-collector", "stops"]] * 5     # before each, and at the end
+    assert receipt["result"] == "PASS" and len(receipt["stops"]) == 9 and st["asked"] == [["job-r184-collector", "stops"]] * 9     # before and after each, and at the end
     notes = sorted(run.at.glob("r258-rights-change-*.json"))
     assert [json.loads(n.read_text())["change"]["entry"] for n in notes] == list(OLD) and all(n.stat().st_mode & 0o222 == 0 for n in notes)
     code, back, said = run.apply(st, "rights", back=True)
-    assert code == 0 and sorted((r["scope"], r["principalId"]) for r in back["rights"]) == sorted((r["scope"], r["principalId"]) for r in first["rights"]), said
+    same = lambda s: sorted((r["id"], r["scope"], r["principalId"]) for r in s["rights"])                  # noqa: E731
+    assert code == 0 and same(back) == same(first), said
     assert run.dry(first, "off")[0] != 0                                           # still readable
     code, st, said = run.apply(st, "off")
     assert code == 0 and [secret(st, n)["properties"]["attributes"]["enabled"] for n in (*OLD, *NOW)] == [False] * 4 + [True] * 4, said
@@ -220,7 +299,7 @@ def test_the_three_steps_in_order_and_each_way_back(run):
     code, same, _ = run.dry({**st, "open": False}, "delete")
     assert code != 0 and same["writes"] == [] and not same["deleted"]               # the vault cannot be reached from here
     code, gone, said = run.apply(st, "delete")
-    assert gone["asked"].count(["job-r184-lane-long", "used", "render"]) == 4 and len(gone["asked"]) == 4 * 4 + 1
+    assert gone["asked"].count(["job-r184-lane-long", "used", "render"]) == 4 and len(gone["asked"]) == 4 * 5 + 1
     assert code == 0 and sorted(gone["deleted"]) == sorted(OLD) and all(f"{VID}/secrets/{n}" in gone["arm"] for n in NOW), said
     code, same, said = run.dry({**st, "older_on": True}, "delete")
     assert code != 0 and "older version that is still on" in said
@@ -247,7 +326,8 @@ def test_everything_is_looked_at_again_before_each_change_and_at_the_end(run, ot
 
 @pytest.mark.parametrize("over, n, writes", [
     ({"dispatchStopped": False}, 1, 0), ({"admissionStopped": False}, 1, 0), ({"planOpen": True}, 1, 0), ({"idle": False}, 1, 0), ({"keyFence": "retire"}, 1, 0), ({"pass": False}, 1, 0), ({"asOf": iso(-1)}, 1, 0),
-    ({"check": "keys-used"}, 1, 0), ({"run": "another"}, 1, 0), ({"other_image": True}, 1, 0), ({"stopVersion": 8}, 3, 2), ({"planOpen": True}, 4, 3), ({"stopVersion": 8}, 5, 4)])
+    ({"check": "keys-used"}, 1, 0), ({"run": "another"}, 1, 0), ({"other_image": True}, 1, 0), ({"other_size": True}, 1, 0), ({"other_setting": True}, 1, 0), ({"asOf": iso(-11 / 60)}, 1, 0), ({"late_run": True}, 1, 0), ({"late_right": True}, 1, 0),
+    ({"stopVersion": 8}, 2, 1), ({"planOpen": True}, 3, 1), ({"stopVersion": 8}, 6, 3), ({"stopVersion": 8}, 9, 4), ({"late_run": True}, 9, 4)])
 def test_the_ledger_itself_is_asked_before_each_change_and_at_the_end(run, over, n, writes):
     assert run(state(), "rights")[0] == 0
     code, st, said = run({**state(), "ledger_over": [[n, over]]}, "rights", "-Apply", *GO, *run.file("rights", "plan"))
@@ -257,7 +337,7 @@ def test_the_ledger_itself_is_asked_before_each_change_and_at_the_end(run, over,
 
 
 def test_deleting_needs_work_done_after_the_switching_off_and_a_real_way_back(run):
-    st = run.apply(run.apply(state(), "rights")[1], "off")[1]
+    st = run.after("off")
     code, same, said = run.dry({**st, "open": True}, "delete")
     assert code != 0 and "less than a full day" in said                            # the receipt is of today, whatever Azure's date says
     st = run.day_later(st)
@@ -276,7 +356,7 @@ def test_deleting_needs_work_done_after_the_switching_off_and_a_real_way_back(ru
 
 
 def test_a_plan_back_is_made_from_todays_facts(run):
-    st = run.apply(state(), "rights")[1]
+    st = run.after("rights")
     plan = run.file("rights", "plan")
     assert run(st, "rights", "-Undo", "-Apply", *GO, *plan)[0] != 0       # a plan forward is no plan back
     changed = copy.deepcopy(st)
@@ -292,9 +372,6 @@ def _job(st, name):
 def _env(st, name, drop=None, **over):
     c = _job(st, name)["template"]["containers"][0]
     c["env"] = [e for e in c["env"] if e["name"] != drop] + [{"name": k, "value": v} for k, v in over.items()]
-
-
-ELIGIBLE = f"{VID}/providers/Microsoft.Authorization/roleEligibilityScheduleInstances"
 
 
 def _reader(st, **over):
@@ -334,9 +411,21 @@ def test_a_wider_role_that_cannot_read_values_does_not_stop_it(run):
     (lambda s: s["arm"][f"{RG}/Microsoft.App/jobs/job-r184-lane-long/executions"]["value"].append({"properties": {"status": "Running"}}), "does not show its settings"),
     (lambda s: s["arm"][f"{RG}/Microsoft.App/jobs/job-r184-lane-long/executions"]["value"].append({"properties": {"status": "Running", "template": {"containers": [{"env": [{"name": "X", "value": "team-fal-render"}]}]}}}), "still names"),
     (lambda s: s["arm"][VID]["properties"].pop("softDeleteRetentionInDays"), "how long"),
-    (lambda s: s["arm"][ELIGIBLE]["value"].append({"properties": {"roleDefinitionId": "/x/" + READER, "principalId": "p", "principalType": "User", "scope": VID}}), "could still turn on"),
-    (lambda s: s["arm"].pop(ELIGIBLE), "could not be read"),
-    (lambda s: s["arm"][ELIGIBLE].update(nextLink="https://x"), "not complete"),
+    (lambda s: s["arm"][ELIGIBLE("fal-adopter-read")]["value"].append({"id": "/e/1", "properties": {"roleDefinitionId": "/x/" + READER, "principalId": "p", "principalType": "User", "scope": VID}}), "could still turn on"),
+    (lambda s: s["arm"].pop(ELIGIBLE("team-fal-render")), "could not be read whole for team-fal-render"),
+    (lambda s: s["arm"][ELIGIBLE("fal-render")].update(nextLink="https://x"), "could not be read whole for fal-render"),
+    (lambda s: s["arm"][ELIGIBLE("fal-render")].update(nextLink="https://management.azure.com/gone"), "could not be read whole for fal-render"),
+    (lambda s: (s["arm"][ELIGIBLE("fal-render")].update(nextLink="https://management.azure.com/two?x=1&y=%2F"), s["arm"].update({"/two": {"value": [{"id": "/e/2", "properties": {
+        "roleDefinitionId": "/x/" + READER, "principalId": "p", "principalType": "User", "scope": VID}}]}})), "could still turn on"),
+    (lambda s: s["arm"][DELEGATED[0]]["value"].append({"id": "x"}), "delegated to somebody outside"), (lambda s: s["arm"][DELEGATED[1]]["value"].append({"id": "x"}), "delegated to somebody outside"),
+    (lambda s: s["arm"].pop(DELEGATED[1]), "could not be read whole whether access was delegated"),
+    (lambda s: _reader(s, scope=f"{VID}/secrets/fal-adopter-read", roleDefinitionId="/x/ours"), "another reader than its own job"),
+    (lambda s: _reader(s, scope=f"{VID}/secrets/fal-adopter-read", principalType="Group", principalId="g"), "another reader than its own job"),
+    (lambda s: _reader(s, scope=f"{VID}/secrets/fal-adopter-read", principalType="User", principalId=PERSON), "a person"),
+    (lambda s: _reader(s, scope=VID, principalType="User", principalId=PERSON, roleDefinitionId="/x/ours"), "a person"),
+    (lambda s: next(r for r in s["rights"] if r["scope"].endswith("fal-adopter-read")).update(condition="@x"), "only under a condition"),
+    (lambda s: s["rights"][0].update(news="x"), "does not know"), (lambda s: s["rights"][0].pop("conditionVersion"), "does not show its conditionVersion"),
+    (lambda s: s["arm"]["/x/" + READER]["properties"]["permissions"][0].pop("notDataActions"), "could not be read whole"), (lambda s: s["arm"]["/x/owner"]["properties"].update(permissions=[]), "could not be read"),
     (lambda s: s["arm"].update({f"{RG}x/Microsoft.ManagedIdentity/userAssignedIdentities/id-v501-prod-render": {"properties": {"principalId": "00000000-0000-4000-8000-0000000000ee"}}}), "not exactly one identity"),
     (lambda s: _reader(s, scope=f"{VID}/secrets/teams-fal-happy-render"), "another reader than its own job"),
     (lambda s: s["rights"][0].update(delegatedManagedIdentityResourceId="/elsewhere"), "readers are not exactly"),
@@ -406,10 +495,68 @@ def test_the_script_names_four_entries_to_change_and_never_reads_a_value():
     assert "kv-v43" not in code
 
 
-def test_without_the_licence_for_rights_that_can_be_turned_on_there_are_none(run):
+def test_a_refusal_for_lack_of_a_licence_is_no_proof_that_there_are_none(run):
     st = {**state(), "no_licence": "ERROR: (AadPremiumLicenseRequired) synthetic"}
-    st["arm"].pop(ELIGIBLE)
-    assert run(st, "rights")[0] == 0
+    st["arm"].pop(ELIGIBLE("fal-render"))
+    code, same, said = run(st, "rights")
+    assert code != 0 and same["writes"] == [] and "no proof that there are none" in flat(said)
+
+
+def test_a_person_who_can_read_counts_only_when_admin_names_exactly_him(run):
+    st = state()
+    _reader(st, scope=VID, principalType="User", principalId=PERSON, roleDefinitionId="/x/ours")
+    assert run(st, "rights")[0] != 0 and run(st, "rights", "-PersonMayRead", "00000000-0000-4000-8000-0000000000e2")[0] != 0
+    code, _, said = run(st, "rights", "-PersonMayRead", PERSON)
+    assert code == 0 and "PERSON who can read values, named by ADMIN: " + PERSON in said, said
+    code, done, said = run.apply(st, "rights", run.file("rights", "plan"))
+    assert code == 0 and json.loads(Path(run.file("rights", "receipt")[1]).read_text())["persons"] == [PERSON], said
+
+
+def test_the_ledgers_word_may_be_nine_minutes_old_and_the_runs_own_log_is_read_first(run):
+    assert run(state(), "rights")[0] == 0
+    st = {**state(), "own_log": True, "ledger_over": [[1, {"asOf": iso(-9 / 60)}]]}
+    code, done, said = run(st, "rights", "-Apply", *GO, *run.file("rights", "plan"))
+    assert code == 0 and len(done["writes"]) == 4, said
+
+
+def test_two_of_our_scripts_never_work_at_once(run):
+    assert run(state(), "rights")[0] == 0
+    other = subprocess.Popen([PWSH, "-NoProfile", "-Command", "$f = [System.IO.FileStream]::new('maintenance.lock', 'OpenOrCreate', 'ReadWrite', 'None'); 'held'; Start-Sleep 60"], cwd=run.at, stdout=subprocess.PIPE, text=True)
+    try:
+        assert other.stdout.readline().strip() == "held"
+        code, same, said = run(state(), "rights", "-Apply", *GO, *run.file("rights", "plan"))
+        assert code != 0 and same["writes"] == [] == same["asked"] and "another script of ours" in flat(said)
+    finally:
+        other.kill()
+    assert run(state(), "rights", "-Apply", *GO, *run.file("rights", "plan"))[0] == 0
+
+
+@pytest.mark.parametrize("fact", [*DID["clip"]])
+def test_a_deletion_needs_all_facts_about_the_work_of_each_present_key(run, fact):
+    st = run.day_later(run.after("off"))
+    assert run.dry(st, "delete")[0] == 0
+    plan = run.file("delete", "plan")
+    for who, value in (("requests", ""), ("render", None), ("clip", "another"), ("render", DID["billing" if fact != "use" else "clip"][fact] if fact in ("execution", "job", "identity") else 7)):
+        bad = copy.deepcopy(st)
+        bad["ledger"]["used"]["billing" if who == "requests" else who][who].update({fact: value})
+        if fact == "evidence" and value == "another":
+            continue                                                                # its name is the ledger's own word
+        code, same, said = run.apply(bad, "delete", plan)
+        assert code != 0 and same["writes"] == [] and f"{who} key" in flat(said), (who, said)
+
+
+def test_a_program_that_changed_since_step_one_needs_a_new_first_step(run):
+    st = run.after("rights")
+    _env(st, "job-r184-adopter", NEW="1")
+    code, same, said = run.dry(st, "off")
+    assert code != 0 and same["writes"] == [] and "begin again with step rights" in flat(said)
+
+
+@pytest.mark.parametrize("change", [{"id": "/another"}, {"description": "x"}, {"conditionVersion": "2.0"}, {"condition": "@x"}, {"principalType": "Group"}, {"delegatedManagedIdentityResourceId": "/x"}, {"type": "U"}, {"news": "x"}])
+def test_the_right_comes_back_with_every_attribute_or_it_is_not_called_good(run, change):
+    st = run.after("rights")
+    code, back, said = run.apply({**st, "odd_right": change}, "rights", back=True)
+    assert code != 0 and len(back["writes"]) == 1, said
 
 
 def test_a_run_of_an_old_job_or_a_changed_role_stops_the_next_change(run):
@@ -434,7 +581,7 @@ def test_a_list_of_runs_that_hides_our_own_run_proves_nothing_and_stops(run):
 
 
 def test_a_receipt_about_other_entries_or_another_first_step_does_not_count(run):
-    st = run.apply(run.apply(state(), "rights")[1], "off")[1]
+    st = run.after("off")
     rights, off = (Path(run.file(s, "receipt")[1]) for s in ("rights", "off"))
     day = run.day_later(st)
     good = off.read_text()
@@ -448,14 +595,14 @@ def test_a_receipt_about_other_entries_or_another_first_step_does_not_count(run)
 
 
 def test_the_way_back_gives_the_whole_right_or_says_so(run):
-    st = run.apply(state(), "rights")[1]
-    code, back, said = run.apply({**st, "odd_right": True}, "rights", back=True)
+    st = run.after("rights")
+    code, back, said = run.apply({**st, "odd_right": {"condition": "@x"}}, "rights", back=True)
     assert code != 0 and len(back["writes"]) == 1, said
     assert json.loads(Path(run.file("rights", "undo-receipt")[1]).read_text())["result"] == "NOT COMPLETE"
 
 
 def test_every_version_comes_back_or_the_way_back_is_not_called_good(run):
-    st = run.day_later(run.apply(run.apply(state(), "rights")[1], "off")[1])
+    st = run.day_later(run.after("off"))
     code, gone, said = run.apply(st, "delete")
     assert code == 0, said
     code, back, said = run.apply({**gone, "older_on": True}, "delete", back=True)
