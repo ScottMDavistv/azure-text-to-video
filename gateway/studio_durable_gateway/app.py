@@ -19,7 +19,7 @@ import re
 import secrets
 
 from studio_owner_gateway import pins, routes
-from . import billing, fal_keys, money, segments, timeline, versions
+from . import billing, fal_keys, money, price_basis, segments, timeline, versions
 from studio_owner_gateway.app import SECURITY_HEADERS, OwnerGateway
 from studio_owner_gateway.config import OwnerBinding, canonical_uuid
 from studio_owner_gateway.tokens import (
@@ -870,7 +870,8 @@ def _r184_receipt(spec, doc, sent):
         return {"quote_id": spec.job, "project_id": spec.project, "confirm": doc["confirm"], "cutoff": doc["cutoff"],
                 "quote_digest": v["quoteDigest"], "endpoints": endpoints, "quote_expires_at": v["quoteExpiresAt"],
                 "max_charge_nano": v["maxChargeNano"], "shot_count": len(v["shots"]),
-                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items()))}
+                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items())),
+                **({"price_basis": price_basis.read(v["prices"], shapes, endpoints, v["maxChargeNano"])} if "prices" in v else {})}   # 5.5 (R248)
     states = R184_APPROVE_STATES if spec.name == "lv-approve" else R184_CANCEL_STATES
     if set(doc) != {"state", "approval_id"} or doc["state"] not in states or doc["approval_id"] != spec.job:
         raise ValueError("unexpected ledger answer")

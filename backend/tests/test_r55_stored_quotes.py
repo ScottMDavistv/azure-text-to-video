@@ -266,3 +266,57 @@ def test_switched_on_the_whole_video_is_built_and_redone(make, monkeypatch):
     monkeypatch.delenv(SWITCH)                                       # switching off never closes what was made
     assert s.play(q).status_code == 200
     assert s.redo(q, {1: "another lake"}).json()["pricing_version"] == "r64-happywan-720p-v2"
+
+
+# ------------------------------------------------------------------ review V8, HIGH 3: switched on, nothing else is approved
+@pytest.mark.parametrize("name", sorted(STORED))
+def test_switched_on_no_older_quote_leads_to_a_new_approval(name):
+    with pytest.raises(plan.PlanRejected, match="quote_pricing_invalid"):
+        plan.admit_quote(snapshot(name), LIMITS, bound=True)
+    with pytest.raises(plan.PlanRejected, match="quote_pricing_invalid"):
+        plan.admit_quote(snapshot(name), LIMITS, bound=True, offered_terms=True)
+
+
+@pytest.mark.parametrize("model", [{}, {"model_id": "wan26-720p"}])
+def test_switched_on_a_model_without_such_a_quote_is_not_offered(model):
+    args = dict(project_id=STORED["happy2"]["row"]["projectId"], owner_id=STORED["happy2"]["row"]["ownerId"], limits=LIMITS, now=NOW, model_quotes=True)
+    body = {**model, "shared_brief": "", "concurrency": 1, "shots": [{"prompt": "a", "duration_s": 5}]}
+    assert plan.make_quote(body, **args)
+    with pytest.raises(plan.PlanRejected, match="model_unavailable"):
+        plan.make_quote(body, bound=True, **args)
+
+
+def test_a_quote_from_before_the_switch_is_seen_but_needs_a_new_one(make, monkeypatch):
+    s = make(shots=2, seconds=5)
+    s.collector()
+    q = s.quote()
+    hold = s.preview(q).json()                                       # seen, its price read, not approved
+    monkeypatch.setenv(SWITCH, "1")
+    for got in (s.preview(q), s.build(q, hold)):
+        assert got.status_code == 409 and got.json()["detail"]["code"] == "quote_policy_or_snapshot_changed", got.text
+    assert s.money() == (0, 0) and not s.w.ledger._rows("approval:") and s.fal.posts == 0
+    assert s.status(q["quote_id"]).status_code == 200
+    new_one, _ = start(s)
+    assert until(s, new_one, ("ready", "failed", "stopped"), 240)["phase"] == "ready" and s.fal.posts == 2
+
+
+def test_a_video_approved_before_the_switch_is_finished_and_never_approved_twice(make, monkeypatch):
+    from fal_capacity_ledger import ROLE_API
+    s = make(shots=2, seconds=5)
+    s.collector()
+    q, other = s.quote(), s.quote()
+    hold = s.preview(q).json()
+    assert s.build(q, hold).json()["state"] == "approved"
+    held = s.money()
+    monkeypatch.setenv(SWITCH, "1")
+    s.build(q, hold)                                                 # the first answer was lost
+    assert s.money() == held
+    client = s.client(ROLE_API)
+    from types import SimpleNamespace as NS
+    asked = lambda doc, digest=None: st.approved_before(client, NS(quote_id=doc["quote_id"], quote_digest=digest or doc["quote_digest"]))  # noqa: E731
+    assert asked(q) == {"state": "approved", "approval_id": q["quote_id"]}
+    assert asked(other) is None and asked(q, "0" * 64) is None
+    with pytest.raises(st.StudioHeld, match="ledger_unavailable"):   # no answer is not "nothing was approved"
+        st.approved_before(NS(read=lambda *_a: NS(kind="unavailable", code=None, result=None)), NS(quote_id="q", quote_digest="d"))
+    assert until(s, q["quote_id"], ("ready", "failed", "stopped"), 240)["phase"] == "ready" and s.fal.posts == 2
+    settled(s, q["quote_id"])

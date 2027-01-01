@@ -9,7 +9,7 @@ import fal_capacity_ledger as L
 import ledger_evidence_source as les
 import test_r184_capacity_ledger as base
 from fal_capacity_ledger import LedgerRefused, price_cards
-from r53_synthetic import HAPPYWAN, SyntheticStudio
+from r53_synthetic import OWNER_H
 from test_r53_acceptance import make, pytestmark, settled, start, until  # noqa: F401
 
 USD = base.USD
@@ -55,7 +55,17 @@ def test_both_are_there_the_plan_names_them_and_the_video_is_made(make):
     assert basis["card"] == next(iter(s.w.ledger.cards.values()))["digest"] and basis["cardUsdPerUnit"] == "0.10"
     assert basis["cardSource"] and basis["cardCheckedAt"] and basis["estimateNano"] == str(USD // 2)
     spec = gw._mutation("POST", s.url(f"quotes/{q['quote_id']}/ledger-preview"), long_video=True, ledger=True)
-    assert gw._r184_receipt(spec, hold, {})["max_charge_nano"] == str(USD)        # the gateway of 5.4.4's rules take it
+    got = gw._r184_receipt(spec, hold, {})                             # what ADMIN's page gets, in plain values
+    assert got["max_charge_nano"] == str(USD) and got["price_basis"] == [{
+        "shots": 2, "endpoint": "alibaba/happy-wan/text-to-video", "resolution": "720p", "unit": "second", "units": 5, "usd_per_unit": "0.10",
+        "source": basis["cardSource"], "checked_at": basis["cardCheckedAt"], "expires_at": basis["cardExpiresAt"],
+        "estimate_nano": str(USD // 2), "shot_max_nano": str(USD // 2)}]
+    for bad in ({"shotMaxNano": "1"}, {"resolution": ""}, {"endpoint": "another/model"}, {"extra": "x"}, {"units": "5"}):
+        prices = {k: {**v, **bad} for k, v in hold["values"]["prices"].items()}
+        with pytest.raises(ValueError):
+            gw._r184_receipt(spec, {**hold, "values": {**hold["values"], "prices": prices}}, {})
+    changed = {**hold["values"], "prices": {k: {**v, "shotMaxNano": "1"} for k, v in hold["values"]["prices"].items()}}
+    assert L.confirm_hash("approve", s.w.ledger.account, s.w.ledger.env, hold["objects"], changed) != hold["confirm"]
     s.collector()                                                      # a newer reading of the same price changes nothing
     assert s.build(q, hold).json()["state"] == "approved"
     item = s.w.row(f"item:{q['quote_id']}:000")
@@ -160,6 +170,9 @@ def test_switched_off_nothing_differs_from_5_4_4(make):
     q = s.quote()
     hold = s.preview(q).json()
     assert sorted(hold["values"]) == L.OWNER_CONFIRM["approve"]["values"]
+    from studio_durable_gateway import app as gw
+    spec = gw._mutation("POST", s.url(f"quotes/{q['quote_id']}/ledger-preview"), long_video=True, ledger=True)
+    assert "price_basis" not in gw._r184_receipt(spec, hold, {})
     s.build(q, hold)
     assert not {"priceCard", "estimateNano", "estimateAt"} & set(s.w.row(f"item:{q['quote_id']}:000"))
     s.fal.price = 120_000_000
@@ -208,6 +221,191 @@ def test_a_malformed_card_is_refused(over):
     c = card(base.Clock())
     with pytest.raises(ValueError):
         cards(c, c)
+
+
+# ------------------------------------------------------------------ review V8, HIGH 1: a policy that outlives the switch
+def expired(s):
+    s.w.ledger.cards = {k: {**v, "expiresAt": s.clock().isoformat()} for k, v in s.w.ledger.cards.items()}
+
+
+CARDS_LATER = {"switched off": lambda s: setattr(s.w.ledger, "cards", None), "missing": lambda s: setattr(s.w.ledger, "cards", cards(card(s.clock, resolution="480p"))),
+               "expired": expired, "replaced": lambda s: setattr(s.w.ledger, "cards", cards(card(s.clock, checked=0)))}
+
+
+@pytest.mark.parametrize("change", sorted(CARDS_LATER))
+@pytest.mark.parametrize("when", ["before the attempt", "between attempt and send"])
+def test_work_bound_to_a_card_is_never_sent_without_that_card(make, change, when):
+    s, q = approved(make)
+    mine = s.w.ledger.cards
+    if when == "before the attempt":
+        CARDS_LATER[change](s)
+    else:
+        real = s.w.ledger.create_intent
+
+        def then(*a, **k):
+            out = real(*a, **k)
+            CARDS_LATER[change](s)
+            return out
+        s.w.ledger.create_intent = then
+    for _ in range(3):
+        s.collector()
+        s.lane()
+    item = s.w.row(f"item:{q['quote_id']}:000")
+    assert s.fal.posts == 0 and item["holdNano"] == item["maxChargeNano"] == str(USD // 2)        # what was approved stays as it was
+    assert item["state"] == ("paused_price" if change == "replaced" else "admitted")
+    if change != "replaced":                                         # its own card again: the video is finished
+        if when != "before the attempt":
+            del s.w.ledger.create_intent
+        s.w.ledger.cards = mine
+        assert until(s, q["quote_id"], ("ready", "failed", "stopped"), 240)["phase"] == "ready" and s.fal.posts == 2
+
+
+@pytest.mark.parametrize("approved_with, billed_with", [(False, True), (True, False), (True, True)])
+def test_a_bill_above_the_maximum_stops_its_shape_for_older_work_too(make, approved_with, billed_with):
+    s = switched_on(make)
+    mine = s.w.ledger.cards
+    s.w.ledger.cards = mine if approved_with else None
+    s.collector()
+    q = s.quote()
+    assert s.build(q, s.preview(q).json()).json()["state"] == "approved"
+    s.w.ledger.cards = mine
+    s.fal.price = 120_000_000
+    for _ in range(20):
+        if s.fal.posts:
+            break
+        s.minutes(1)
+    assert s.fal.posts
+    s.w.ledger.cards = mine if billed_with else None
+    until(s, q["quote_id"], ("failed", "stopped"), 60)
+    a = s.w.acct()
+    assert json.loads(a["stoppedShapes"])["happywan-720p-5s"]["billedNano"] == str(600_000_000) and a["dispatchStopped"] and a["admissionStopped"]
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_once_cards_were_used_the_stop_is_written_for_work_without_a_card_as_well(make, used):
+    s = switched_on(make)
+    if used:                                                         # one approval with cards, called off, then the way back
+        q = s.quote()
+        s.build(q, s.preview(q).json())
+        assert s.api.post(s.url(f"quotes/{q['quote_id']}/cancel"), headers=OWNER_H).status_code == 200
+        s.minutes(10)
+        assert s.w.acct()["priceCardsUsed"] is True
+    s.w.ledger.cards = None
+    s.collector()
+    q = s.quote()
+    got = s.build(q, s.preview(q).json())
+    assert got.json()["state"] == "approved", got.text
+    s.fal.price = 120_000_000
+    until(s, q["quote_id"], ("failed", "stopped"), 60)
+    a = s.w.acct()
+    assert a["dispatchStopped"] and ("stoppedShapes" in a) is used and ("priceCardsUsed" in a) is used
+
+
+# ------------------------------------------------------------------ review V8, HIGH 2: nothing outlasts what its price rests on
+def ending(s, **later):
+    """The one card of this world now ends ``later``; its digest stays, so only time decides."""
+    s.w.ledger.cards = {k: {**v, "expiresAt": (s.clock() + timedelta(**later)).isoformat()} for k, v in s.w.ledger.cards.items()}
+
+
+@pytest.mark.parametrize("seconds, code", [(8, "price_unavailable"), (60, None)])
+def test_an_approval_is_not_written_when_the_card_could_end_during_the_write(make, seconds, code):
+    s = switched_on(make)
+    ending(s, seconds=seconds)
+    q = s.quote()
+    got = s.build(q, s.preview(q).json())
+    assert (got.json().get("detail") or {}).get("code") == code, got.text
+    assert (s.money()[1] == 0) is (code is not None)
+
+
+@pytest.mark.parametrize("what", ["card", "estimate", "quote"])
+def test_time_that_passes_in_the_reads_of_an_approval_ends_it(make, what):
+    s = switched_on(make)
+    if what == "estimate":                                           # a minute old when the quote is made
+        s.w.clock.step(seconds=60)
+    q = s.quote()
+    if what == "card":
+        ending(s, minutes=2)
+    hold = s.preview(q).json()
+    led, real = s.w.ledger, s.w.ledger._capacity
+
+    def slow(cur):                                                   # the last check before the write; the clock runs in it
+        s.w.clock.step(seconds={"card": 111, "estimate": 532, "quote": 592}[what])
+        return real(cur)
+    if what == "quote":
+        led._basis_ends = lambda *_a: s.clock() + timedelta(days=1)
+    led._capacity = slow
+    got = s.build(q, hold)
+    del led._capacity
+    assert got.status_code == 422 and got.json()["detail"]["code"] == ("quote_expired" if what == "quote" else "price_unavailable"), got.text
+    assert s.money()[1] == 0 and s.w.row("approval:" + q["quote_id"])["state"] == "cancelled"        # "nothing was approved", for good
+
+
+@pytest.mark.parametrize("seconds, sent", [(24, 0), (26, 1)])
+def test_a_send_right_is_given_only_if_its_whole_length_fits_before_the_card_ends(make, seconds, sent):
+    s, q = approved(make)
+    s.collector()
+    ending(s, seconds=seconds)
+    s.lane()
+    assert s.fal.posts == sent
+    if not sent:
+        attempt = [a for a in s.w.ledger._rows("attempt:")][-1]
+        assert (attempt["state"], attempt["reason"]) == ("aborted_unsent", "price_stale") and s.w.row(f"item:{q['quote_id']}:000")["state"] == "admitted"
+
+
+@pytest.mark.parametrize("seconds, sent", [(97, 0), (80, 1)])
+def test_and_before_fals_estimate_is_too_old(make, seconds, sent):
+    s, _ = approved(make)
+    s.collector()
+    s.w.clock.step(seconds=seconds)
+    s.lane()
+    assert s.fal.posts == sent
+
+
+@pytest.mark.parametrize("where, slow, sent", [("the ledger's write", 19, 0), ("the key", 19, 0), ("the ledger's write", 60, 0), ("the key", 60, 0), ("the ledger's write", 5, 1), ("the key", 5, 1)])
+def test_a_send_right_is_never_used_after_the_card_ended(make, where, slow, sent):
+    """One clock for the ledger and the worker. It runs while the right is being stored or the request prepared."""
+    s, q = approved(make)
+    s.collector()
+    ending(s, seconds=26)
+    ends = s.clock() + timedelta(seconds=26)
+    led, real, at, seen = s.w.ledger, s.w.ledger._finish, [], {}
+
+    def finish(acct, ops, **kw):
+        out = real(acct, ops, **kw)
+        if where == "the ledger's write" and any(o[1].get("state") == "sending" for o in ops if type(o[1]) is dict):
+            s.w.clock.step(seconds=slow)
+        return out
+
+    def key():
+        if where == "the key":
+            s.w.clock.step(seconds=slow)
+        return "synthetic-key-not-real"
+
+    def post(url, headers, body, deadline):
+        at.append(s.clock())
+        seen["deadline"] = deadline
+        return s.fal.post(url, headers, body, deadline)
+    led._finish = finish
+    monotonic = lambda: s.clock().timestamp()  # noqa: E731
+    import ledger_worker_main as lwm
+    kept = lwm.run_shot
+    lwm.run_shot = lambda *a, **k: kept(*a, **{**k, "clock": monotonic, "post": post, "fal_key": key})
+    try:
+        s.lane()
+    finally:
+        lwm.run_shot = kept
+    assert len(at) == sent == s.fal.posts and all(t < ends for t in at)
+    if sent:
+        assert seen["deadline"] < ends.timestamp()                   # the last byte too
+
+
+def test_switched_off_the_times_are_those_of_5_4_4(make):
+    s = make(shots=2, seconds=5)
+    start(s)
+    s.collector()
+    s.w.clock.step(seconds=115)                                      # five seconds before the estimate is too old
+    s.lane()
+    assert s.fal.posts == 1
 
 
 # ------------------------------------------------------------------ what the collector says
