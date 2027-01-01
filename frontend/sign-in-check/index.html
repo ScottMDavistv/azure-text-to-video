@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign-in check</title>
+<style>
+body{font:17px/1.5 system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;color:#1b1b1b;background:#fff}
+button{font:inherit;padding:.6rem 1rem;margin:.3rem .5rem .3rem 0}
+li{margin:.3rem 0}pre{background:#f2f2f2;padding:1rem;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>Sign-in check (R208)</h1>
+<p>This page runs only on this computer. It signs in at Microsoft and reads when and how you signed in.
+It changes nothing, starts nothing and costs nothing. It never shows or saves a token.</p>
+<ol>
+<li><button id="first">1. Sign in</button></li>
+<li><button id="again" disabled>2. Sign in again</button> Watch what Microsoft asks for.</li>
+<li>In step 2, did Microsoft ask for your second factor (phone, app, code or passkey)?
+<button id="yes" disabled>Yes, it asked</button><button id="no" disabled>No, it did not</button></li>
+</ol>
+<p id="status" role="status">Ready.</p>
+<pre id="result" hidden></pre>
+<script type="module" src="./main.ts"></script>
+</body>
+</html>
