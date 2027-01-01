@@ -210,6 +210,18 @@ def open_build(client, quote):
     return None
 
 
+def approved_before(client, quote):
+    """5.5 (R204): with bound quotes switched on, Build pressed again on an older quote that was already approved still gets
+    its answer; that video is finished under its own terms. Reads only. None: nothing was approved, the refusal stands."""
+    got = client.read("approval", {"key": "approval:" + quote.quote_id})
+    if got.kind == COMMITTED:
+        same = got.result.get("quoteDigest") == quote.quote_digest and got.result.get("state") != "cancelled"
+        return {"state": "approved", "approval_id": quote.quote_id} if same else None
+    if got.kind == REFUSED and got.code == "not_found":
+        return None
+    raise StudioHeld("ledger_unavailable")
+
+
 def _register(client, command, quote, **shown):
     """Idempotent, and it holds nothing. Returns only once the ledger has said it is on record."""
     import time

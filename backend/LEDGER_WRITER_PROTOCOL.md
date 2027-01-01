@@ -691,10 +691,21 @@ checked and its end, at most 30 days later. No exact estimate, no valid card, or
 `price_unavailable` before an approval or an attempt, `price_stale` before a send. A different card than the approved one:
 `price_changed`. No new refusal code exists, so an older client reads each of them as it does today.
 
-`approve` then confirms `cardValues`: today's inputs and `prices`, one entry a shape with the card's digest, rate, source and
-dates, and Fal's rate and estimate. Each item keeps the card's digest and the estimate with its time.
+`approve` then confirms `cardValues`: today's inputs and `prices`, one entry a shape with the model, resolution and length, one
+shot's maximum, the card's digest, rate, source and dates, and Fal's rate and estimate. Each item keeps the card's digest and the estimate with its time.
 
-A bill above an item's approved maximum is posted in full and sets both stops, as before. With a card it also stops that
-shape: nothing of it is approved or sent, also after Resume, until a newer card covers the billed amount.
+**An item with a card's digest needs exactly that card until it is closed.** Without it (missing, expired, or cards switched
+off) no attempt and no send is possible; the item and its hold stay as approved. Another card: `price_changed`.
+
+**Nothing outlasts its price basis.** Right before its write, `approve` needs the card, Fal's estimate (10 minutes) and the quote
+to be valid for 10 seconds more. Right before its write, `mark_sending` needs the card, the estimate (2 minutes) and the
+approval's cutoff to be valid for the whole life of the send right (20 seconds, unchanged) and 5 seconds more; if not, it
+answers `price_stale` or `cutoff_passed` and gives no right. The quote's own end limits the approval, not a send.
+
+A bill above an item's approved maximum is posted in full and sets both stops, as before. It also stops that shape, for work
+with and without a card, as soon as cards are or ever were in use (`priceCardsUsed` on the account): nothing of it is approved or
+sent, also after Resume and also without cards, until a newer card covers the billed amount.
+
+Change or remove cards only while no video is being built. One that is being built waits for its card until its cutoff.
 
 Order of switching on: writer and collector of 5.5 first, then `LEDGER_PRICE_EXACT=1`, then `LEDGER_PRICE_CARDS`.
