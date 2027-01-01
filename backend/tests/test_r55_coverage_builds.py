@@ -1,4 +1,5 @@
 """Release 5.5, R246: whole builds while the lasting record decides, with the real collector (r55_cover) and a simulated Fal."""
+import json
 from datetime import timedelta
 
 import pytest
@@ -104,6 +105,8 @@ def test_a_lost_send_is_given_back_only_after_the_proof_and_never_sent_again(mak
     s.quiet(4)
     assert until(s, q, ("failed",), 30)["phase"] == "failed" and s.fal.posts == 2
     assert settled(s, q)["shots"][1]["state"] == "never_received"
+    (kept,) = [json.loads(r["absenceReads"]) if "absenceReads" in r else None for r in s.w.table.rows.values() if r.get("absenceProvenAt")]
+    assert kept is None if coverage is None else len(set(kept)) == 2 and all(len(x) == 64 for x in kept)      # the two receipts stay with the shot
 
 
 @pytest.mark.parametrize("doubt", ["an unexplained request", "the lists failed all day", "a contradiction at the end"])

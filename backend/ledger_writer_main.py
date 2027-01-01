@@ -55,7 +55,8 @@ def build_app():
                     owner_oids=list(cfg.owner_oids), tag_secret=secret,
                     cards=price_cards(os.environ["LEDGER_PRICE_CARDS"]) if "LEDGER_PRICE_CARDS" in os.environ else None,
                     coverage=os.environ.get("LEDGER_COVERAGE"),        # set but empty is refused, as any other wrong value
-                    residual_accepted=os.environ.get("LEDGER_COVERAGE_RESIDUAL"))      # the terms the read ``coverage`` names; anything else is refused
+                    residual_accepted=os.environ.get("LEDGER_COVERAGE_RESIDUAL"),      # the terms the read ``coverage`` names; anything else is refused
+                    reconciled=os.environ["LEDGER_COVERAGE_RECONCILED"].split(",") if "LEDGER_COVERAGE_RECONCILED" in os.environ else ())      # digests of ``held``
     init = os.environ.get("LEDGER_INIT_ACCOUNT")
     if init is not None:
         if init != cfg.account:

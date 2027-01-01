@@ -185,7 +185,7 @@ def test_a_pause_is_closed_while_fal_still_answers_and_never_assumed_after(w, pa
         w.caught_up()
         assert w.problem() is None and [r["rid"] for r in w.facts("req")] == [rid]
     else:
-        assert ended(got)["req:history"] == "gap" and w.problem() == "gap" and usable(w) == (False, False)
+        assert ended(got)["req:history"] == "complete" and w.problem() == "aged_out" and usable(w) == (False, False)
         aged = {r["RowKey"].split(":")[1]: r for r in w.ledger._rows("covaged:")}
         assert set(aged) == set(L.COVERAGE_FEEDS) and all(r["why"] == "never_read" and r["since"] < r["to"] for r in aged.values())      # on record
 
@@ -601,7 +601,7 @@ def test_the_report_says_apart_whether_the_record_is_complete(w):
     assert w.minutes()["coverage"]["complete"] is True
     w.fal.broken.add("tag")
     got = w.minutes()                                                 # exit code 0 and a good balance, as asserted by the helper
-    assert got["coverage"]["complete"] is False and got["coverage"]["problem"] is None
+    assert got["coverage"]["complete"] is False and got["coverage"]["problem"] == "last_read_incomplete"
     w.fal.broken.clear()
     w.ledger.coverage = None                                          # a writer that does not know it
     assert w.minutes()["coverage"] == {"reads": [], "complete": False, "problem": "unconfirmed"}

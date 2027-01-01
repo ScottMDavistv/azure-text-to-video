@@ -1106,6 +1106,7 @@
   "coverage": [
    "baselineAt",
    "feeds",
+   "held",
    "next",
    "oldList",
    "problem",
@@ -1264,6 +1265,7 @@
   "coverage": {
    "baselineAt": "iso",
    "feeds": "object",
+   "held": "list[object]",
    "next": "list[object]",
    "oldList": "bool",
    "problem": "str?",
@@ -1521,6 +1523,7 @@
    "fields": [
     "baselineAt",
     "feeds",
+    "held",
     "next",
     "oldList",
     "problem",
