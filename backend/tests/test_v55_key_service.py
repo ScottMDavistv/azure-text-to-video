@@ -264,6 +264,7 @@ def test_only_the_image_makes_it_listen_to_more_than_its_own_computer(monkeypatc
     assert signature(make_server).parameters["address"].default == ("127.0.0.1", 8080)
     monkeypatch.setattr("ledger_identity.connect", lambda env: None)
     monkeypatch.setattr("ledger_identity.managed_identity_credential", lambda *a: None)
+    monkeypatch.setattr(service, "KeyVault", lambda *a: None)
     monkeypatch.setattr(service, "make_server", lambda made, address: address)
     env = {"FAL_KEY_SERVICE": "1", "FAL_KEY_VAULT_URL": "https://synthetic.vault.azure.net", "AZURE_CLIENT_ID": "x"}
     image = (Path(service.__file__).parents[1] / "Dockerfile.keys").read_text()
