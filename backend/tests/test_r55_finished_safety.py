@@ -163,9 +163,9 @@ def test_arabic_that_was_checked_as_text_is_trusted_and_only_then(on, monkeypatc
 
 
 def test_a_finding_at_any_second_is_found_and_weighs_more_than_a_gap(world):  # noqa: F811
-    def go(sha, frames, listen=lambda s, c: "", language=None, azure=None):
+    def go(sha, frames, listen=lambda s, c: "", language=None, azure=None, sound=b"s"):
         conf = {**world.conf, "daily": 10**9}
-        return cs.look_at(sha, frames, b"s", 9, language, project="p", store=world.store, client=cs.Client(conf, lambda: "t", azure or Azure()), conf=conf, listen=listen)
+        return cs.look_at(sha, frames, sound, 9, language, project="p", store=world.store, client=cs.Client(conf, lambda: "t", azure or Azure()), conf=conf, listen=listen)
     fine = [(n, b"frame%d" % n) for n in range(9)]
     for n in (0, 4, 8):
         assert go(f"{n:064x}", [(at, j + BAD.encode() if at == n else j) for at, j in fine]) == cs.REFUSED
@@ -174,9 +174,9 @@ def test_a_finding_at_any_second_is_found_and_weighs_more_than_a_gap(world):  # 
 
     def deaf(s, c):
         raise cs.NoAnswer
-    assert go("c" * 64, fine, deaf) == cs.UNCHECKED and go("c" * 64, fine) == cs.PASSED                       # checked again, and passes
+    assert go("c" * 64, fine, deaf, sound=b"c") == cs.UNCHECKED and go("c" * 64, fine, sound=b"c") == cs.PASSED                       # checked again, and passes
     assert go("a" * 64, [(0, BAD.encode())]) == cs.PASSED                                                    # final for these bytes: nothing is asked
-    assert go("d" * 64, [(0, BAD.encode())], deaf) == cs.REFUSED
+    assert go("d" * 64, [(0, BAD.encode())], deaf, sound=b"d") == cs.REFUSED
     assert refused(lambda: go("e" * 64, []))[0] == "safety_unavailable"
 
 

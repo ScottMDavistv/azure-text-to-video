@@ -227,6 +227,7 @@ class SyntheticStudio:
         for k, v in FINISHING_ENV.items():
             p.setenv(k, v)
         p.setenv("STUDIO_FINISHING_PRICES_READ", self.clock().date().isoformat())
+        p.setenv("STUDIO_VERSIONS_TABLE", "FilmVersions")       # 5.5: an empty table is the proof that no content check was ever used
         p.setattr(film_version_routes, "_versions_table", lambda: self.versions)
         store = api_world.World(self.root, p)
         self.container = store.container

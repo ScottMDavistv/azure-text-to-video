@@ -426,9 +426,8 @@ def _aside(project, base, settings, kind, version):
     spoken = [r["language"] for r in settings["voice"]["languages"]] if "voice" in settings else []
     films = len(spoken) or (1 if kind == "film" else 0)
     if films:
-        return lv.set_aside(f"version:{version}", project, base["seconds"], len(base["shots"]), films=films, write=version is not None,
+        lv.set_aside(f"version:{version}", project, base["seconds"], len(base["shots"]), films=films, write=version is not None,
                      scene=bool(spoken) and settings["voice"]["scene_percent"] > 0 and bool(set(spoken) & cs.BY_TEXT))
-    return lambda: None
 
 
 def _before(doc, now):
@@ -458,14 +457,9 @@ async def approve_version(project_id: UUID, request: Request):
         limits.current(store.clock())
         if not fv._uuid(doc["version_id"]):
             raise fv.VersionRefused("version_invalid")
-        put_back = _aside(pid, base, settings, doc["kind"], doc["version_id"])
-        try:
-            v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
-            return _view(_send(store, v, limits))
-        except fv.VersionRefused:                                    # not made by this press, for certain;
-            if store.get(doc["version_id"]) is None:                 # and no other one with the same ID made it beside this one
-                put_back()
-            raise
+        _aside(pid, base, settings, doc["kind"], doc["version_id"])
+        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
+        return _view(_send(store, v, limits))
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
 
 
@@ -560,11 +554,21 @@ def _copied(checks, project, v):
 
 
 def _made(project, v):
-    """When the content of ``v`` was finished. The one file made later from a finished voice-over holds only copies, so its date
-    is the one of that voice-over."""
-    if v["kind"] == "one":
-        v = fv.Store(_versions_table()).owned(project, v["owner"], v["settings"]["one"]["from"])
+    """When the files of ``v`` were finished. The one file made later from a finished voice-over has its own date too: it holds
+    only copies, but it is a new file, and what it copies is checked first when that was never done (V10, round 3)."""
     return datetime.fromisoformat(v["endedAt"])
+
+
+def _stills_may_be_seen(project, v):
+    """Each of these pictures was checked by itself, by its exact bytes, unless they are from before the check began."""
+    began = lv.check_began()
+    if began is None:
+        return
+    store = cs.Store(_versions_table())
+    if lv.from_before(store, began, _made(project, v)):
+        return
+    for f in v["receipt"]["files"]:
+        store.picture_may_be_seen(project, f["sha256"])
 
 
 def _version_may_be_seen(project, v, name=None):
@@ -758,6 +762,7 @@ async def version_stills(project_id: UUID, version_id: UUID, request: Request):
         import base64
         v = _finished(pid, authorization, vid, "stills")
         _base(pid, authorization, v["base"]["quote_id"])             # pictures of a film that is held back are held back too
+        _stills_may_be_seen(pid, v)
         with _versions_container() as container:
             return {"version_id": vid, "stills": [{"name": f["name"], "jpeg": base64.b64encode(_whole(container, f)).decode()} for f in v["receipt"]["files"]]}
     return JSONResponse(await _run(read), headers=_NO_STORE)
