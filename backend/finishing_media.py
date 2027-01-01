@@ -141,3 +141,26 @@ def make_stills(film, logo, seconds, *, root, deadline):
             if abs((v - 16) * 255 / 219 - logo["light"]) < TOO_ALIKE:
                 notes["hard_to_see"].append({"appearance": i, "at_ms": n * 1000 // fl.FPS})
     return paths, notes
+
+
+def samples_of(path, seconds, shots, *, root, deadline):
+    """5.5 (R197): ([(second, JPEG)], FLAC) of a finished video for the content check: a picture in the middle of every second, and
+    the first and last picture of every shot, so a shot of any length is seen. Something shorter than a second can still be
+    missed between them; Studio says so."""
+    film_facts(path, seconds, root=root, deadline=deadline)
+    edges, at = set(), 0
+    for s in shots:
+        edges |= {at * fl.FPS, (at + s) * fl.FPS - 1}
+        at += s
+    wanted = sorted({n * fl.FPS + fl.FPS // 2 for n in range(seconds)} | {n for n in edges if 0 <= n < seconds * fl.FPS})
+    folder = Path(root) / (path.name + "-frames")
+    folder.mkdir()
+    pick = "+".join(f"eq(n,{n})" for n in wanted)
+    _run([*_MOV_INPUT, "-i", path.name, "-map", "0:v:0", "-vf", f"select='{pick}',scale=640:360", "-fps_mode", "passthrough", "-q:v", "4", "-map_metadata", "-1", "-f", "image2", f"{folder.name}/%04d.jpg"],
+         root=root, deadline=deadline)
+    got = sorted(folder.glob("*.jpg"))
+    if len(got) != len(wanted):                                 # never "nothing found" only because a picture is missing
+        raise MediaRefused("media_refused")
+    sound = Path(root) / (path.name + ".flac")
+    _run([*_MOV_INPUT, "-i", path.name, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-map_metadata", "-1", "-c:a", "flac", sound.name], root=root, deadline=deadline)
+    return [(n // fl.FPS, p.read_bytes()) for n, p in zip(wanted, got, strict=True)], sound.read_bytes()

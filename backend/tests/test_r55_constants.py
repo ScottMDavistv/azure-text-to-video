@@ -54,7 +54,7 @@ def test_logo_limits(browser):
 
 
 def test_kinds_tones_texts_and_sizes(browser):
-    assert set(gwv.KINDS) == fv.KINDS == set(routes._PARTS) | {"one"}
+    assert set(gwv.KINDS) | {"check"} == fv.KINDS == set(routes._PARTS) | {"one", "check"}                # a check never leaves the server
     assert set(browser["tones"]) == set(voice.TONES) == set(gwv.TONES)
     assert browser["script"] == voice.MAX_SCRIPT and (sound.HEAD, sound.TAIL) == (voice.HEAD, voice.TAIL)
 
@@ -64,7 +64,7 @@ def test_the_content_checks_words(browser):
     for category, name in cs.SHOWN.items():
         row = {"field": "shot", "number": 1, "language": None, "category": name, "level": cs.REFUSED_FROM[category]}
         assert gw._where([row])
-    assert cs.LESS_SURE <= set(voice.LANGUAGES)
+    assert cs.LESS_SURE <= set(voice.LANGUAGES) and set(cs.HEARD) <= set(voice.LANGUAGES)
 
 
 def test_every_reason_that_can_end_a_version_has_its_own_words(browser):

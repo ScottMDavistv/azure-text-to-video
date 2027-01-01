@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { safetyText } from '../src/contentSafety.mjs'
-import { versionProblem } from '../src/filmVersions.mjs'
+import { checkText, createFilmChecks, mayBeSeen, readFilmCheck, safetyText } from '../src/contentSafety.mjs'
+import { createAutoDownload, versionProblem } from '../src/filmVersions.mjs'
 import { createVideoApi, VideoApiError } from '../src/secureJourney.mjs'
 
 const row = over => ({ field: 'shot', number: 3, language: null, category: 'violence', level: 4, ...over })
@@ -23,4 +23,47 @@ test('the reason and its fields come through the real request path', async () =>
   const where = [row({})], answer = { detail: 'x', code: 'content_refused', where }
   const api = createVideoApi({ apiOrigin: '', tokenProvider: async () => 't', fetcher: async () => new Response(JSON.stringify(answer), { status: 422, headers: { 'content-type': 'application/json' } }) })
   await assert.rejects(api.films('00000000-0000-4000-8000-000000000001').describe('00000000-0000-4000-8000-000000000002'), e => e.code === 'content_refused' && e.where[0].number === 3)
+})
+
+test('a held video says where and what, and never what was said or seen', () => {
+  const t = checkText({ state: 'refused', findings: [{ field: 'frame', number: 68, language: null, category: 'violence', level: 4 }, { field: 'sound', number: null, language: 'fr', category: 'hate', level: 2 }] })
+  assert.equal(t, 'Held back by the content check. Picture at 1:07: violence, medium. Sound, French: hate, low. It cannot be played, downloaded or used. Nothing was deleted.')
+  assert.equal(checkText({ state: 'passed', findings: [] }), null)
+  assert.match(checkText({ state: 'unchecked', findings: [] }), /not mean that anything is wrong/)
+  for (const s of ['checking', 'refused', 'unchecked', 'waiting', undefined]) assert.equal(mayBeSeen(s && { state: s, findings: [] }), false)
+  for (const s of ['before', 'passed', 'released']) assert.equal(mayBeSeen({ state: s, findings: [] }), true)
+})
+test('an answer about another video or with an unknown state is refused', () => {
+  const good = { quote_id: 'a', version_id: null, state: 'passed', findings: [] }
+  assert.equal(readFilmCheck(good, 'a', null).state, 'passed')
+  for (const [d, v] of [[{ ...good, quote_id: 'b' }, null], [good, 'v'], [{ ...good, state: 'ok' }, null], [{ ...good, findings: [{ field: 'x' }] }, null], [null, null]]) assert.throws(() => readFilmCheck(d, 'a', v))
+})
+test('each video is asked about until it is final, and again only when somebody asks', async () => {
+  const answers = { a: ['checking', 'passed'], b: ['unchecked', 'checking', 'passed'], c: [null, 'refused'] }, asked = [], timers = []
+  let seen
+  const settle = async () => { for (let i = 0; i < 20; i++) await null }
+  const mine = createFilmChecks({ publish: m => { seen = m }, setTimer: f => timers.push(f), clearTimer: () => { timers.length = 0 },
+    check: async (quote, version, again) => { asked.push(quote + (again ? '!' : '')); const s = answers[quote].shift(); if (!s) throw new Error('lost'); return { state: s, findings: [] } } })
+  const items = ['a', 'b', 'c'].map(k => ({ key: k, quote: k, version: null }))
+  mine.feed(items); await settle()
+  assert.deepEqual([...seen].map(([k, v]) => k + v.state), ['achecking', 'bunchecked', 'cwaiting'])
+  mine.feed([...items]); await settle()
+  assert.equal(asked.length, 3)                                      // the same list again asks nothing
+  timers.pop()(); await settle()
+  assert.deepEqual(asked.slice(3), ['a', 'c'])
+  assert.equal(timers.length, 0)                                     // everything is final: no more questions
+  mine.again('b'); await settle()
+  assert.deepEqual(asked.slice(5), ['b!'])
+  timers.pop()(); await settle()
+  assert.deepEqual(asked.slice(6), ['b'])
+  assert.equal(seen.get('b').state, 'passed')
+  mine.close()
+})
+test('what is held back does not download by itself, and is not forgotten', async () => {
+  const claimed = [], saved = [], book = { baseline: async () => false, isOn: async () => true, claim: async id => (claimed.push(id), id), done: async () => true, release: async () => {} }
+  const auto = createAutoDownload({ ledger: Promise.resolve(book), saveFile: (b, name) => saved.push(name) })
+  await auto.offer('build', [{ id: 'x', name: 'x', held: true, get: async () => 1 }])
+  assert.deepEqual([claimed, saved], [[], []])
+  await auto.offer('build', [{ id: 'x', name: 'x', held: false, get: async () => 1 }])
+  assert.deepEqual(saved, ['x'])
 })

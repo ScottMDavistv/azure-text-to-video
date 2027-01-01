@@ -806,6 +806,17 @@ def safe(project_id, items):
         cs.check(items(), project=project_id, store=store, client=client, conf=conf)
 
 
+def may_be_seen(project_id, shas, made_at):
+    """5.5 (R199): a finished file is played, downloaded or worked on only when its own check passed or ADMIN released it.
+    Files from before the check began stay as they are. ``shas``: a function. This does not ask whether the check is switched
+    on now: what was held back stays held back."""
+    import content_safety as cs
+    began = cs.since(os.environ)
+    if began is not None and made_at >= began:
+        from film_version_routes import _versions_table
+        cs.Store(_versions_table()).may_be_seen(project_id, shas())
+
+
 def _safe_quote(project_id, quote):
     def items():
         import content_safety as cs
@@ -831,7 +842,7 @@ def _r184_call(fn):
     try:
         return fn()
     except SafetyRefused as refused:
-        raise HTTPException(422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
+        raise HTTPException(409 if str(refused) in ("content_held", "content_not_checked") else 422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
     except StudioHeld as error:
         code = str(error)
         raise _problem({"confirm_mismatch": 409, "approval_exists": 409, "lane_fenced": 409,
@@ -968,6 +979,7 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
         try:
             client, _ = _r184_deps()
             final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
+            may_be_seen(project_id, lambda: [final["sha256"]], quote.issued_at)
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None

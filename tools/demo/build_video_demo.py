@@ -61,13 +61,40 @@ def finishing(studio, patch, folder):
     return films
 
 
+def content_check(films, patch):
+    """5.5: the content check before work and after it, with a stand-in for Azure that says what the demo is told to."""
+    import content_safety as cs
+    import long_video_routes as lv
+    import test_r55_content_safety as made
+    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000"}
+    for k, v in env.items():
+        patch.setenv(k, v)
+    films.env.update(env)
+    azure, conf = made.Azure(), cs.settings(env)
+    store, client = cs.Store(films.table, clock=films.s.clock), cs.Client(conf, lambda: "synthetic", azure)
+    patch.setattr(lv, "_safety", lambda project: (store, client, conf))
+    films.says = "fine"
+
+    def inspect(project, sha, frames, sound, seconds, language):
+        azure.broken = (503, b"") if films.says == "down" else None
+        bad = made.BAD.encode() if films.says == "violence" else b""
+        try:
+            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
+        finally:
+            azure.broken = None
+    films.also = {"inspect": inspect, "safety": lambda project, items: cs.check(items, project=project, store=store, client=client, conf=conf)}
+
+
 class Demo:
     """The synthetic world behind a small web server on this computer, with its jobs on a fast clock."""
 
-    def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0, balance=40):
+    def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0, balance=40, safety=False):
         self.syn, self.studio = world(folder, patch, shots, seconds, balance)
         self.fast = 0                                              # minutes still to pass quickly after a deposit
         self.films = finishing(self.studio, patch, folder)
+        self.films.also = {}
+        if safety:
+            content_check(self.films, patch)
         self.lock, self.minute, self.stopping = threading.RLock(), minute, threading.Event()
         self.studio.collector()
         demo = self
@@ -104,6 +131,9 @@ class Demo:
                 self.studio.balance_nano += 25 * 10**9
                 self.studio.minutes(1)
                 self.fast = 2
+            return reply({"ok": True})
+        if method == "POST" and path in ("/projects/demo-check-fine", "/projects/demo-check-down", "/projects/demo-check-violence"):
+            self.films.says = path.rpartition("-")[2]                 # what the next look at a finished video finds
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
@@ -161,7 +191,7 @@ class Demo:
             with self.lock:
                 idle += self.minute
                 if any(r["at"] <= self.studio.clock() for r in self.films.queue.rows):
-                    self.films.run(services=self.films.azure.services)
+                    self.films.run(services=self.films.azure.services, **self.films.also)
                 if self.busy() or self.fast > 0 or idle >= 60:                     # otherwise a real minute takes a minute
                     idle, self.fast = 0.0, max(self.fast - 1, 0)
                     self.studio.minutes(1)
@@ -206,11 +236,11 @@ def check(folder, patch):
         demo.close()
 
 
-def serve(folder, patch, shots, balance=40):
+def serve(folder, patch, shots, balance=40, safety=False):
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)                    # leave nothing running behind
-    demo = Demo(folder, patch, shots=shots, balance=balance)
+    demo = Demo(folder, patch, shots=shots, balance=balance, safety=safety)
     env = {"PATH": os.environ["PATH"], "HOME": folder, "DEMO_CACHE_DIR": str(Path(folder) / "vite")}
     page = subprocess.Popen(["node", str(ROOT / "frontend/e2e/serve-demo-studio.mjs"), str(demo.port)], cwd=ROOT / "frontend",
                             env=env, stdout=subprocess.PIPE, text=True)
@@ -234,6 +264,7 @@ def main(argv=None):
     args.add_argument("--check", action="store_true", help="one build without a browser")
     args.add_argument("--shots", type=int, default=12, choices=range(1, 13), metavar="1-12")
     args.add_argument("--balance", type=int, default=40, help="US dollars in the synthetic Fal account")
+    args.add_argument("--safety", action="store_true", help="with the content check, answered by a stand-in")
     args = args.parse_args(argv)
     sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend" / "tests")]
     logging.disable(logging.CRITICAL)
@@ -248,7 +279,7 @@ def main(argv=None):
             return 2
         only_this_computer(patch)
         with tempfile.TemporaryDirectory(prefix="build-video-demo-") as folder:
-            return check(folder, patch) if args.check else serve(folder, patch, args.shots, args.balance)
+            return check(folder, patch) if args.check else serve(folder, patch, args.shots, args.balance, args.safety)
     finally:
         patch.undo()
         os.chdir(cwd)

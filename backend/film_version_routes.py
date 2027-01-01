@@ -213,7 +213,7 @@ def _script(container, project, name):
 
 
 # ------------------------------------------------------------------------------- versions
-def _base(project, authorization, quote_id):
+def _base(project, authorization, quote_id, *, seen=True):
     """(owner, the exact original film) from the plan and the ledger's own receipt, never from the request."""
     import ledger_studio
     quote = lv._r184_quote(project, authorization, quote_id)
@@ -222,6 +222,8 @@ def _base(project, authorization, quote_id):
         final = ledger_studio.delivery_receipt(client, os.environ, project, quote_id)
     except ledger_studio.StudioHeld as held:
         raise fv.VersionRefused("film_missing" if str(held) == "export_unavailable" else "unavailable") from None
+    if seen:                                                         # nothing is made from a film that is held back
+        lv.may_be_seen(project, lambda: [final["sha256"]], quote.issued_at)
     return quote.owner_id, {"quote_id": quote_id, "blob_key": final["blobKey"], "blob_etag": final["blobEtag"], "size_bytes": final["sizeBytes"],
                             "sha256": final["sha256"], "seconds": quote.film_seconds, "shots": [s.duration_s for s in quote.film_slots]}
 
@@ -275,7 +277,7 @@ def _plan(project, authorization, doc):
     if doc["kind"] == "one":
         return _one(project, authorization, doc)
     parts = {k for k in ("logo", "voice", "words") if doc[k] is not None}
-    if doc["kind"] not in fv.KINDS or parts not in _PARTS[doc["kind"]] or type(doc["quote_id"]) is not str \
+    if doc["kind"] not in fv.KINDS or parts not in _PARTS.get(doc["kind"], []) or type(doc["quote_id"]) is not str \
             or ("logo" in parts and (type(doc["logo"]) is not dict or set(doc["logo"]) != {"image", "appearances"})):
         raise fv.VersionRefused("invalid_request")
     try:
@@ -502,6 +504,87 @@ def _send(store, v, limits):
     return store.approve(v["id"], limits)
 
 
+# ------------------------------------------------------------------------------- is a finished video safe to show (R197 to R199)
+LOOKS_AT_MOST = 6
+
+
+def _films_of(v):
+    """[(name, size, SHA-256, language)] of every MP4 that has to pass before ``v`` may be seen. The one file with all languages
+    holds only copies of the others, so they decide for it."""
+    if v["kind"] == "one":
+        return [(f["name"], f["size_bytes"], f["sha256"], f["name"][6:-4]) for f in v["settings"]["one"]["files"] if f["name"].endswith(".mp4")]
+    return [(f["name"], f["size_bytes"], f["sha256"], f["name"][6:-4] if v["kind"] == "voice" else None) for f in v["receipt"]["files"]
+            if f["type"] == "video/mp4" and f["name"] != "voice-all.mp4"]
+
+
+def _version_may_be_seen(project, v, name=None):
+    """``name``: one language's file alone. Otherwise, and for the one file, all of them."""
+    def shas():
+        files = _films_of(v)
+        mine = [s for n, _, s, _ in files if n == name]
+        return mine or [s for _, _, s, _ in files]
+    lv.may_be_seen(project, shas, datetime.fromisoformat(v["endedAt"]))
+
+
+@router.post("/{project_id}/film-checks", status_code=202)
+async def check_film(project_id: UUID, request: Request):
+    """Studio asks this by itself for every finished video and version. It answers with the state; if there is none yet, it
+    puts one look into the queue. Its compute counts against the daily limit, Azure's check against its own. What could
+    not be checked may be looked at again, ``LOOKS_AT_MOST`` times in all, without rendering or speaking again."""
+    import content_safety as safety
+    limits = _on(project_id)
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), {"quote_id", "version_id", "again"})
+
+    def look():
+        ids = [doc["quote_id"]] + ([doc["version_id"]] if doc["version_id"] is not None else [])
+        if not all(fv._uuid(i) for i in ids) or type(doc["again"]) is not bool:
+            raise fv.VersionRefused("invalid_request")
+        if safety.since(os.environ) is None:
+            raise fv.VersionRefused("versions_off")
+        owner, base = _base(pid, authorization, doc["quote_id"], seen=False)
+        store, checks = fv.Store(_versions_table()), safety.Store(_versions_table())
+        made, files, source = lv._r184_quote(pid, authorization, doc["quote_id"]).issued_at, [("film.mp4", base["size_bytes"], base["sha256"], None)], None
+        if doc["version_id"] is not None:
+            v = store.owned(pid, owner, doc["version_id"])
+            if v["state"] != fv.READY or v["kind"] not in ("film", "voice", "one") or v["base"] != base:
+                raise fv.VersionRefused("version_missing")
+            made, files, source = datetime.fromisoformat(v["endedAt"]), _films_of(v), v["settings"]["one"]["from"] if v["kind"] == "one" else v["id"]
+
+        def answer(state, findings=()):
+            return {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+        if made < safety.since(os.environ):
+            return answer("before")
+        seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
+        if held := [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]:
+            return answer("refused", held)
+        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or s["state"] != safety.PASSED)]
+        if not open_:
+            return answer("released" if any(free for _, free in seen) else "passed")
+        unsure = any(s is not None for s, free in seen if not free and (s is None or s["state"] != safety.PASSED))
+        settings = {"check": {"version": source, "files": [{"name": n, "size_bytes": size, "sha256": sha, "language": code} for n, size, sha, code in open_]}}
+        for n in range(1, LOOKS_AT_MOST + 1):
+            vid = str(uuid5(NAMESPACE_URL, f"film-check:{safety.POLICY}:{pid}:{doc['quote_id']}:{doc['version_id']}:{n}"))
+            have = store.get(vid)
+            if have is not None and store._open(have, store.clock()):
+                if have["state"] == fv.INTENT and store.clock() < datetime.fromisoformat(have["intentEndsAt"]) - fv.SURE:
+                    _send(store, have, limits)                       # its message or its approval was lost
+                return answer("checking")
+            if have is not None:
+                continue
+            if (n > 1 or unsure) and not doc["again"]:                # a second look only when somebody asks for it
+                return answer("unchecked")
+            if safety.settings(os.environ) is None:                  # switched off later: held back stays held back
+                return answer("unchecked")
+            limits.current(store.clock())
+            v = store.begin(vid, project=pid, owner=owner, kind="check", base=base, settings=settings, limits=limits)
+            _send(store, v, limits)
+            return answer("checking")
+        return answer("unchecked")
+    return JSONResponse(await _run(look), status_code=202, headers=_NO_STORE)
+
+
 _NOT_INSTALLED = {"installed": False}
 
 
@@ -522,7 +605,7 @@ def _services(store, project, owner):
     """What the owner sees next to Stop and Start."""
     held, waiting = store.open_work(project)
     now, mine = store.clock(), store.listed(project, owner)
-    failed = [v for v in mine if v["state"] == fv.FAILED and v["endedAt"] and now - datetime.fromisoformat(v["endedAt"]) < timedelta(days=1)]
+    failed = [v for v in mine if v["state"] == fv.FAILED and v["kind"] != "check" and v["endedAt"] and now - datetime.fromisoformat(v["endedAt"]) < timedelta(days=1)]
     try:
         money = store.money(project, _on(project))
     except HTTPException:                                           # nothing new can be approved then; Stop does not need them
@@ -574,7 +657,8 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
+        out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner) if v["kind"] != "check"], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
+        out |= {"safety": True} if cs.since(os.environ) is not None else {}
         return out | ({"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else {}) | ({"tones": {c: tones_on() for c in sorted(voice.TONED)}} if hd_on(limits) and tones_on() else {}) | ({"one_file": True} if one_file_on() else {}) \
             | ({"prices": {"film": fv.MAX_RUNS["film"] * limits.run}} if os.environ.get("STUDIO_FILM_PRICES") == "1" else {})     # 5.5 (R241): an estimate for the page; only a preview can be approved
     return JSONResponse(await _run(read), headers=_NO_STORE)
@@ -600,6 +684,7 @@ async def version_stills(project_id: UUID, version_id: UUID, request: Request):
     def read():
         import base64
         v = _finished(pid, authorization, vid, "stills")
+        _base(pid, authorization, v["base"]["quote_id"])             # pictures of a film that is held back are held back too
         with _versions_container() as container:
             return {"version_id": vid, "stills": [{"name": f["name"], "jpeg": base64.b64encode(_whole(container, f)).decode()} for f in v["receipt"]["files"]]}
     return JSONResponse(await _run(read), headers=_NO_STORE)
@@ -633,6 +718,7 @@ async def version_captions(project_id: UUID, version_id: UUID, request: Request)
 
     def read():
         v = _finished(pid, authorization, vid, "voice")
+        _version_may_be_seen(pid, v)
         files = {f["name"]: f for f in v["receipt"]["files"]}
         with _versions_container() as container:
             return {"version_id": vid, "captions": [{"language": c, **{k: _whole(container, files[f"captions-{c}.{k}"]).decode() for k in ("vtt", "srt")}}
@@ -664,6 +750,7 @@ async def _video(project_id, version_id, request, name, *kinds):
         _, base = _base(pid, authorization, v["base"]["quote_id"])
         if base != v["base"]:
             raise fv.VersionRefused("film_missing")
+        _version_may_be_seen(pid, v, name)
         mine = [f for f in v["receipt"]["files"] if f["name"] == name and f["type"] == "video/mp4"]
         if len(mine) != 1:
             raise fv.VersionRefused("file_missing")

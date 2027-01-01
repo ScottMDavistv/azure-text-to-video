@@ -3,7 +3,8 @@ import { LANGUAGES } from './filmVersions.mjs'
 
 const CATEGORY = { sexual: 'sexual content', hate: 'hate', self_harm: 'self-harm', violence: 'violence' }, LEVEL = { 2: 'low', 4: 'medium', 6: 'high' }
 export const SAFETY_CODES = Object.freeze(['content_refused', 'content_unchecked', 'safety_unavailable', 'safety_limit_reached'])
-const place = r => r?.field === 'look' ? 'Look and style' : r?.field === 'shot' ? `Shot ${r.number}, the prompt` : r?.field === 'picture' ? `Shot ${r.number}, a reference image`
+const at = n => `${Math.floor((n - 1) / 60)}:${String((n - 1) % 60).padStart(2, '0')}`
+const place = r => r?.field === 'frame' ? (Number.isInteger(r.number) ? `Picture at ${at(r.number)}` : 'A picture') : r?.field === 'sound' ? (r.language ? `Sound, ${LANGUAGES[r.language]}` : 'Sound') : r?.field === 'look' ? 'Look and style' : r?.field === 'shot' ? `Shot ${r.number}, the prompt` : r?.field === 'picture' ? `Shot ${r.number}, a reference image`
   : r?.field === 'description' ? 'Your description' : r?.field === 'line' ? `${LANGUAGES[r.language] ?? 'The script'}${Number.isInteger(r.number) ? `, line ${r.number}` : ''}` : null
 
 /** Each field once, with its worst finding, in the order they came. */
@@ -19,13 +20,66 @@ function fields(where) {
 /** The message for a refusal of the content check, or null when it is about something else. */
 export function safetyText(cause) {
   const found = fields(cause?.where), named = found.slice(0, 12), more = found.length > named.length ? ` And ${found.length - named.length} more.` : ''
+  const what = () => named.map(([at, r]) => `${at}: ${CATEGORY[r.category] ?? 'not allowed'}${LEVEL[r.level] ? `, ${LEVEL[r.level]}` : ''}.`).join(' ')
   switch (cause?.code) {
+    case 'content_held': return `Held back by the content check.${named.length ? ' ' + what() : ''}${more} It cannot be played, downloaded or used. Nothing was deleted.`
+    case 'content_not_checked': return 'This video has not passed the content check yet, so it cannot be played, downloaded or used. Open it on the Watch page to see where the check is.'
     case 'content_refused':
-      return `Not allowed by the content check. ${named.map(([at, r]) => `${at}: ${CATEGORY[r.category] ?? 'not allowed'}${LEVEL[r.level] ? `, ${LEVEL[r.level]}` : ''}.`).join(' ')}${more} Change it, then try again. Nothing was made or charged.`
+      return `Not allowed by the content check. ${what()}${more} Change it, then try again. Nothing was made or charged.`
     case 'content_unchecked':
       return `Could not be checked, so nothing was made or charged. ${named.map(([at]) => at).join('; ')}${named.length ? '.' : ''}${more} This does not mean that anything is wrong with it. Try again in a minute.`
     case 'safety_unavailable': return 'The content check is not available, so nothing was made or charged. Try again later. If it stays, tell the administrator.'
     case 'safety_limit_reached': return 'Today’s limit for content checks is used up, so nothing was made or charged. It starts again at midnight UTC.'
     default: return null
+  }
+}
+
+// ---- finished videos (R197 to R199): Studio asks for the check by itself and shows where it is
+const STATES = ['before', 'checking', 'passed', 'released', 'refused', 'unchecked'], FREE = ['before', 'passed', 'released']
+export function readFilmCheck(d, quoteId, versionId) {
+  if (d?.quote_id !== quoteId || (d.version_id ?? null) !== versionId || !STATES.includes(d.state) || !Array.isArray(d.findings) || !d.findings.every(r => place(r) && CATEGORY[r.category] && LEVEL[r.level])) throw new Error('The answer could not be read.')
+  return { state: d.state, findings: d.findings }
+}
+/** May it be played and saved? Without an answer: no. */
+export const mayBeSeen = check => FREE.includes(check?.state)
+
+/** The state in words, or null when there is nothing to say. */
+export function checkText(check) {
+  switch (check?.state) {
+    case 'passed': return null
+    case 'before': return 'Made before the content check began, so it was not checked.'
+    case 'released': return 'The content check held this back, and the administrator released it.'
+    case 'refused': return safetyText({ code: 'content_held', where: check.findings })
+    case 'unchecked': return 'This video could not be checked, so it stays private. This does not mean that anything is wrong with it. Checking again renders nothing and has no text to video charge.'
+    case 'waiting': return 'The content check did not answer, so this video stays private. Studio asks again by itself.'
+    default: return 'Studio is checking this video. It can be played when it has passed. This usually takes a few minutes, and you can close this page.'
+  }
+}
+
+/** ``feed(items)``: every finished video and version ({ key, quote, version }). Each is asked about until its state is final
+ *  for this page; then only when ``again`` is pressed. Asking twice never makes a second check. */
+export function createFilmChecks({ check, publish, setTimer = (f, ms) => setTimeout(f, ms), clearTimer = id => clearTimeout(id), visible = () => true, wait = 20000 }) {
+  const known = new Map(), ask = new Set(), task = new AbortController()
+  let items = [], closed = false, busy = false, more = false, timer = null
+  const open = x => ask.has(x.key) || ['checking', 'waiting', undefined].includes(known.get(x.key)?.state)
+  async function run() {
+    if (closed) return
+    if (busy) { more = true; return }
+    clearTimer(timer)
+    busy = true
+    for (const x of items.filter(open)) {
+      const again = ask.delete(x.key)
+      let got
+      try { got = await check(x.quote, x.version, again, task.signal) } catch { got = { state: 'waiting', findings: [] }; if (again) ask.add(x.key) }
+      if (closed) return
+      if (known.get(x.key)?.state !== got.state) { known.set(x.key, got); publish(new Map(known)) }
+    }
+    busy = false
+    if (more) { more = false; void run() } else if (items.some(open)) timer = setTimer(function tick() { if (visible()) void run(); else timer = setTimer(tick, wait) }, wait)
+  }
+  return {
+    feed(next) { const isNew = next.some(x => !items.some(y => y.key === x.key)); items = next; if (isNew) void run() },
+    again(key) { ask.add(key); known.set(key, { state: 'checking', findings: [] }); publish(new Map(known)); void run() },
+    close() { closed = true; clearTimer(timer); task.abort() },
   }
 }

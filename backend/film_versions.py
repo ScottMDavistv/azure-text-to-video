@@ -50,14 +50,16 @@ from uuid import UUID
 PARTITION = "film-versions-v1"
 INTENT, APPROVED, EXPIRED, READY, FAILED = "intent", "approved", "expired", "ready", "failed"
 FINAL = frozenset({EXPIRED, READY, FAILED})
-KINDS = frozenset({"film", "stills", "voice", "words", "one"})      # "one" (5.5, R243): a finished voice-over's languages in one file
+KINDS = frozenset({"film", "stills", "voice", "words", "one", "check"})      # "check" (5.5, R197): finished files are looked at again; "one" (5.5, R243): a finished voice-over's languages in one file
 LOOKS = frozenset({"stills", "words"})        # previews and suggestions: they have a smaller daily limit of their own
+QUIET = LOOKS | {"check"}                      # never stands in the way of a finished video, in the list or while one is made. A check
+                                               # counts against the main limit: suggestions must not use up what lets a paid film be seen
 INTENT_FOR = timedelta(minutes=15)
 SURE = timedelta(seconds=60)                   # far longer than one table request can live
-MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2, "one": 2}
+MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2, "one": 2, "check": 2}
 RUN_SECONDS = 900                              # one run's fixed longest time; the deployment sets the same limit
 LEASE = timedelta(seconds=RUN_SECONDS + 120)
-MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024}          # stills travel inside one answer
+MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024, "check": 64 * 1024}          # stills travel inside one answer
 MAX_ONE = 500 * 1024 * 1024                    # the one file must also pass the download's own limit
 JOB_DISK = 7 * 1024 * 1024 * 1024              # of the 8 GiB that Azure gives a job with 2 CPU
 SPARE_DISK = 64 * 1024 * 1024
@@ -135,8 +137,8 @@ def one_file_room(kind, base, settings):
 def disk_needed(kind, base, settings):
     """The most one run has on its disk at one time."""
     room = output_room(kind, base, settings) + SPARE_DISK
-    if kind == "one":
-        return room + sum(f["size_bytes"] for f in settings["one"]["files"])
+    if kind in ("one", "check"):
+        return room + sum(f["size_bytes"] for f in settings[kind]["files"]) + (256 * 1024 * 1024 if kind == "check" else 0)
     # a voice-over also needs its raw sound, the film with a logo, and one language's mix
     return base["size_bytes"] + room + (base["seconds"] * 48_000 * 8 + MAX_OUTPUT["film"] * bool(settings.get("logo")) if kind == "voice" else 0)
 
@@ -382,7 +384,7 @@ class Store:
         docs = [d for d in docs if d is not None and (d["project"], d["owner"]) == (project, owner)]
         docs.sort(key=lambda d: (d["createdAt"], d["id"]), reverse=True)
         # suggestions and stills never push a finished video off the page
-        kept = ([d for d in docs if d["kind"] not in LOOKS][:PAGE // 2 + 40] + [d for d in docs if d["kind"] in LOOKS])[:PAGE]
+        kept = ([d for d in docs if d["kind"] not in QUIET][:PAGE // 2 + 40] + [d for d in docs if d["kind"] in QUIET])[:PAGE]
         return sorted(kept, key=lambda d: (d["createdAt"], d["id"]), reverse=True)
 
     def description(self, project, owner, video):
@@ -487,7 +489,7 @@ class Store:
                 return have
             _need(not self.state(project)["stoppedAt"], "services_stopped")     # and no try of a description is used up
             more = []
-            if kind not in LOOKS:
+            if kind not in QUIET:
                 place = f"making:{project}:{base['quote_id']}"
                 other, etag = self._read(place)
                 _need(other is None or not self._open(self.get(other["id"]), self.clock()), "another_being_made")

@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import film_logo as fl
@@ -25,6 +26,7 @@ import finishing_media as fm
 import finishing_services as fs
 import finishing_sound as sound
 import finishing_together as one
+from content_safety import SafetyRefused
 
 SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS_TABLE", "STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER",
             "STUDIO_VERSIONS_CONTAINER", "STUDIO_FINISHING_QUEUE")
@@ -35,7 +37,7 @@ WORK_SECONDS = fv.RUN_SECONDS - 60                          # of one start; the 
 AT_ONCE = 32                                                # Azure's most for one look at the queue
 LAST_SECONDS = 30                                           # past the working time, only for the last write of a result that is stored
 # a message starts only with this much left of the start's one fixed end, the first one too; a kind that could not be read needs the most
-TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600, "one": 600, "unknown": 600, "invalid": 0}
+TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600, "one": 600, "check": 600, "unknown": 600, "invalid": 0}
 HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
 
 
@@ -176,6 +178,35 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
 
 
+def _look(version, source, films, outputs, *, root, deadline, inspect, keep, go):
+    """5.5 (R197, R198): finished files are read under their fingerprints, then their pictures and their sound are checked. The
+    verdicts are kept by the check itself, for the exact bytes. Nothing is changed, spoken or rendered."""
+    want, base = version["settings"]["check"], version["base"]
+    if want["version"] is not None:
+        try:
+            kept = {f["name"]: f for f in source(want["version"])["receipt"]["files"]}
+        except (fv.VersionRefused, KeyError, TypeError):
+            raise fm.MediaRefused("film_changed") from None
+    for n, f in enumerate(want["files"]):
+        go()
+        path = root / f"look-{n}.mp4"
+        if want["version"] is None:
+            if f["sha256"] != base["sha256"]:
+                raise fm.MediaRefused("film_changed")
+            _film(films, base, path)
+        else:
+            have = kept.get(f["name"])
+            if have is None or (have["sha256"], have["size_bytes"]) != (f["sha256"], f["size_bytes"]):
+                raise fm.MediaRefused("film_changed")
+            _film(outputs, {"size_bytes": f["size_bytes"], "sha256": f["sha256"], "blob_key": have["key"], "blob_etag": have["etag"]}, path)
+        frames, heard = fm.samples_of(path, base["seconds"], base["shots"], root=root, deadline=deadline)
+        inspect(version["project"], f["sha256"], frames, heard, base["seconds"], f["language"])
+        path.unlink()
+    done = root / "check.json"
+    done.write_text(json.dumps({"files": len(want["files"])}), encoding="utf-8")
+    return [keep(done, "application/json")]
+
+
 def _also_in_english(spoken, script, services, check):
     """5.5 (R194): before the first word is spoken. A finding ends the version; no answer ends only this run."""
     import content_safety as cs
@@ -213,7 +244,7 @@ def _one(version, source, outputs, *, root, deadline, room, keep):
     return [keep(one.together(parts, root=root, max_bytes=min(room, fv.MAX_ONE), deadline=deadline), "video/mp4")]
 
 
-def make(version, *, films, uploads, outputs, deadline, source=None, safety=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
+def make(version, *, films, uploads, outputs, deadline, source=None, safety=None, inspect=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
     version; asked right before every file is stored. ``check``: raises after a Stop or when it is too late; asked right
     before every paid call. ``go``: the same for the time alone, with nothing to read."""
@@ -241,6 +272,10 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
         root = Path(work)
         if shutil.disk_usage(work).free < fv.disk_needed(version["kind"], base, wanted):
             raise TryAgain("not_enough_disk")
+        if version["kind"] == "check":
+            if inspect is None:
+                raise TryAgain("safety_unavailable")
+            return {"files": _look(version, source, films, outputs, root=root, deadline=deadline, inspect=inspect, keep=keep, go=check)}, None
         if version["kind"] == "one":
             return {"files": _one(version, source, outputs, root=root, deadline=deadline, room=room, keep=keep)}, None
         if words:
@@ -286,7 +321,7 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-def handle(version_id, store, limits, *, films, uploads, outputs, services=None, safety=None, first=False, clock=time.monotonic, ends=None, need=0):
+def handle(version_id, store, limits, *, films, uploads, outputs, services=None, safety=None, inspect=None, first=False, clock=time.monotonic, ends=None, need=0):
     """(what to do with the message: "delete" or seconds to wait, report). ``ends``: the start's one fixed end, for every
     message the same; None: a start that begins now. ``need``: the time that must be left when a run is counted."""
     began, step = clock(), {}                                      # before the claim: the lease can only end later than this says
@@ -327,7 +362,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             try:
                 check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
-                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, safety=safety, check=check, go=go)
+                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, safety=safety, inspect=inspect, check=check, go=go)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version), in_time=last)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 if str(refused) == "took_too_long" and not whole:
@@ -335,6 +370,8 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
                 step = {"step": refused.step} if getattr(refused, "step", None) else {}
                 lines = getattr(refused, "where", {}).get("lines")
                 store.finish(version, fv.FAILED, reason=str(refused), notes={"lines": lines} if lines else None, used=_stored_bytes(outputs, version), in_time=last)
+            except SafetyRefused as no:                             # the day's limit, an old price, no table: another run may work
+                raise TryAgain(str(no)) from None
             except fs.ServiceDown:
                 raise TryAgain("service_unavailable") from None
         except LeaseLost:
@@ -429,7 +466,7 @@ def validate_settings(env):
         raise ValueError("films, uploads and versions need their own containers")
     if any(env.get(n) for n in ("STUDIO_SPEECH_URL", "STUDIO_SPEECH_RESOURCE", "STUDIO_TRANSLATOR_HOST", "STUDIO_MODEL_HOST", "STUDIO_MODEL_NAME")):
         fs.settings(env)                                            # all of them, or none
-    from content_safety import SafetyRefused, settings as safety
+    from content_safety import settings as safety
     try:
         safety(env)                                                 # off, or whole
     except SafetyRefused:
@@ -450,6 +487,19 @@ def _safety(env, cred):
     return lambda project, items: cs.check(items, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf)
 
 
+def _inspect(env, cred):
+    """The check of finished files, or None while it is off or there is no Speech account to hear with."""
+    import content_safety as cs
+    conf = cs.settings(env)
+    if conf is None or not env.get("STUDIO_SPEECH_URL"):
+        return None
+    token, host = (lambda: cred.get_token(fs.SCOPE).token), "https://" + urlsplit(env["STUDIO_SPEECH_URL"]).hostname
+    client = cs.Client(conf, token, fs.post_once)
+    return lambda project, sha, frames, heard, seconds, language: cs.look_at(
+        sha, frames, heard, seconds, language, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf,
+        listen=lambda data, code: cs.transcribe(fs.post_once, token, host, data, code))
+
+
 def _production(env):
     from azure.storage.blob import ContainerClient
     from azure.storage.queue import QueueClient
@@ -460,7 +510,7 @@ def _production(env):
         return ContainerClient.from_container_url(env[name], credential=cred, connection_timeout=5, read_timeout=60, retry_total=1)
     return (QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=cred, retry_total=1), fv.Store(fv.open_table(env, cred)),
             {"films": container("STUDIO_FILMS_CONTAINER"), "uploads": container("STUDIO_REFERENCE_CONTAINER"), "outputs": container("STUDIO_VERSIONS_CONTAINER"),
-             "safety": _safety(env, cred),
+             "safety": _safety(env, cred), "inspect": _inspect(env, cred),
              "services": (lambda meter: fs.Services(env, lambda scope: cred.get_token(scope).token, meter)) if env.get("STUDIO_SPEECH_URL") else None})
 
 

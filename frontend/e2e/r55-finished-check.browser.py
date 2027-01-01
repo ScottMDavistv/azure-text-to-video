@@ -1,0 +1,89 @@
+"""Release 5.5 (R197 to R199): a finished video is checked before anyone sees it, in a real browser against the synthetic demo.
+
+Azure is a stand-in on this computer. Run as r54-studio-pages.browser.py."""
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("base", Path(__file__).with_name("r53-build-video.browser.py"))
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+go, picture = base.go, base.picture
+
+
+def main():
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"), "PYTHONUNBUFFERED": "1"}
+    demo = subprocess.Popen([os.environ.get("PYTHON", sys.executable), str(ROOT / "tools/demo/build_video_demo.py"), "--shots", "2", "--safety"], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        origin = next((line.split()[2] for line in demo.stdout if line.startswith("Demo Studio: ")), None)
+        assert origin, "the demo did not start"
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=os.environ.get("CHROME_PATH", "/usr/bin/google-chrome"))
+            page = base.open_long_video(browser, origin)
+            page.context.set_default_timeout(30000)
+            says = lambda what: page.evaluate("async path => (await fetch(path, { method: 'POST' })).status", "/projects/demo-check-" + what)      # noqa: E731
+            saved = []
+            page.on("download", lambda d: saved.append(d.suggested_filename))
+            assert says("down") == 200
+            page.get_by_label("Paste shot prompts (one per line)").fill("A red kite\nA blue kite")
+            page.get_by_role("button", name="Add pasted shots").click()
+            page.get_by_role("button", name="Get exact quote").click()
+            build = page.get_by_role("button", name="Build Video")
+            expect(build).to_be_enabled(timeout=30000)
+            build.click()
+            row = page.get_by_role("row").filter(has=page.get_by_role("button", name="Open"))
+            expect(row).to_have_count(1, timeout=120000)                                                    # finished, and not to be played
+            expect(row.get_by_role("button", name="Download")).to_be_disabled()
+            row.get_by_role("button", name="Open").click()
+            player = page.get_by_role("region", name="Player")
+            expect(player).to_contain_text("This video could not be checked, so it stays private.", timeout=120000)
+            expect(player.locator("video")).to_have_count(0)
+            expect(page.get_by_role("button", name="Download video")).to_be_disabled()
+            picture(page, "30-not-checked")
+            assert saved == []
+
+            says("fine")
+            player.get_by_role("button", name="Check again").click()
+            expect(player).to_contain_text("Studio is checking this video.")
+            picture(page, "31-being-checked")
+            expect(player.get_by_role("button", name="Play")).to_be_visible(timeout=120000)
+            expect(page.get_by_role("button", name="Download video")).to_be_enabled()
+            player.get_by_role("button", name="Play").click()
+            page.wait_for_function("document.querySelector('video')?.readyState >= 1", timeout=30000)
+            for _ in range(60):
+                if saved:
+                    break
+                page.wait_for_timeout(500)
+            assert len(saved) == 1, saved                                                                  # only now, and once
+
+            says("violence")
+            go(page, "Add a logo")
+            page.get_by_label("Choose a file").set_input_files({"name": "logo.png", "mimeType": "image/png", "buffer": base.PICTURE})
+            make = page.get_by_role("button", name="Make the new video for at most")
+            expect(make).to_be_enabled(timeout=30000)
+            make.click()
+            version = page.get_by_role("region", name="Versions of this video").get_by_role("button", name="Logo")
+            expect(version).to_be_visible(timeout=120000)
+            version.click()
+            expect(player).to_contain_text("Held back by the content check. Picture at 0:00: violence, medium.", timeout=120000)
+            expect(player.locator("video")).to_have_count(0)
+            expect(player.get_by_role("button", name="Check again")).to_have_count(0)
+            expect(page.get_by_role("button", name="Download video")).to_be_disabled()
+            picture(page, "32-held-back")
+            page.get_by_role("button", name="Original").click()                                            # the original has passed and plays
+            page.wait_for_function("document.querySelector('video')?.readyState >= 1", timeout=30000)
+            page.wait_for_timeout(2000)
+            assert len(saved) == 1, saved
+            browser.close()
+        print("OK")
+    finally:
+        demo.terminate()
+
+
+if __name__ == "__main__":
+    main()

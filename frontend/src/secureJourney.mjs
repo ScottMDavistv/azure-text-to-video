@@ -1,3 +1,4 @@
+import { readFilmCheck } from './contentSafety.mjs'
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
 import { MAX_LOGO_BYTES, readCaptions, readKeptScript, readLogo, readOldPrompts, readScriptLines, readStills, readVersion, readVersionList, readVersionPreview,
@@ -618,6 +619,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           return v
         },
         describe: async (quoteId, signal) => readVersion(await post('film-descriptions', { quote_id: validateProjectId(quoteId) }, signal)),
+        check: async (quoteId, versionId, again, signal) => readFilmCheck(await post('film-checks', { quote_id: validateProjectId(quoteId), version_id: versionId && validateProjectId(versionId), again }, signal), quoteId, versionId),
         words: async (id, signal) => readWords(await get(one(id) + '/words', signal), id),
         captions: async (id, signal) => readCaptions(await get(one(id) + '/captions', signal), id),
         stills: async (id, signal) => readStills(await get(one(id) + '/stills', signal), id),

@@ -17,6 +17,7 @@ MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-scripts/parsed\Z"), "lv-script-parsed", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-scripts\Z"), "lv-script", 201),
     (re.compile(rf"/projects/(?P<project>{ID})/film-descriptions\Z"), "lv-description", 202),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-checks\Z"), "lv-film-check", 202),                       # 5.5
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions/preview\Z"), "lv-version-preview", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-services/start\Z"), "lv-services-start", 200),
@@ -25,7 +26,7 @@ MUTATIONS = (
 STOP = ((re.compile(rf"/projects/(?P<project>{ID})/film-services/stop\Z"), "lv-services-stop", 200),)
 SERVICES = routes.Route("lv-services", re.compile(rf"/projects/(?P<project>{ID})/film-services\Z"), True, "json", None)
 NO_BODY = frozenset({"lv-services-stop", "lv-services-start"})
-BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024, "lv-services-stop": 0, "lv-services-start": 0}
+BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-film-check": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024, "lv-services-stop": 0, "lv-services-start": 0}
 _ONE = rf"/projects/(?P<project>{ID})/film-versions/{ID}"
 FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/(?:[a-z]{2}|all))?\Z"), True, "video", None)
 READS = (routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
@@ -40,7 +41,7 @@ REASONS = frozenset({
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
     "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped",
-    "one_file_too_large", "one_file_there", "too_much_for_one_run", "not_enough_disk", "version_missing", "file_missing"})
+    "content_held", "content_not_checked", "one_file_too_large", "one_file_there", "too_much_for_one_run", "not_enough_disk", "version_missing", "file_missing"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "content_refused", "content_unchecked", "safety_unavailable", "safety_limit_reached", "model_refused", "over_the_approved_amount"}
@@ -130,6 +131,8 @@ def payload_ok(name, d):
         return set(d) == {"source", "lines"} and _language(d["source"]) and _lines(d["lines"], d["source"])
     if name == "lv-description":
         return set(d) == {"quote_id"} and bool(canonical_uuid(d["quote_id"]))
+    if name == "lv-film-check":
+        return set(d) == {"quote_id", "version_id", "again"} and bool(canonical_uuid(d["quote_id"])) and (d["version_id"] is None or bool(canonical_uuid(d["version_id"]))) and type(d["again"]) is bool
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
     keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro", "approve_before"} if name == "lv-version" else set())
@@ -229,6 +232,12 @@ def _services(d):
     return d
 
 
+def _finding(r):
+    """5.5 (R257): a second of the picture, or the sound in one language. What was seen or said never."""
+    return (type(r) is dict and set(r) == {"field", "number", "language", "category", "level"} and r["field"] in ("frame", "sound") and (r["language"] is None or _language(r["language"]))
+            and (r["number"] is None or (_whole(r["number"], 3600) and r["number"] > 0)) and r["category"] in ("sexual", "hate", "self_harm", "violence") and type(r["level"]) is int and r["level"] in (2, 4, 6))
+
+
 def receipt(name, d, sent):
     """The API's answer to a write, checked against what was asked."""
     if name in NO_BODY:
@@ -247,6 +256,11 @@ def receipt(name, d, sent):
         _version(d)
         _need(d["quote_id"] == sent["quote_id"] and d["settings"].get("words", {}).get("task") == "describe")
         return d
+    if name == "lv-film-check":
+        _need(set(d) == {"quote_id", "version_id", "state", "findings"} and (d["quote_id"], d["version_id"]) == (sent["quote_id"], sent["version_id"])
+              and d["state"] in ("before", "checking", "passed", "released", "refused", "unchecked") and type(d["findings"]) is list and len(d["findings"]) <= 800
+              and bool(d["findings"]) == (d["state"] == "refused") and all(map(_finding, d["findings"])))
+        return {**d, "findings": d["findings"][:60]}
     if name == "lv-version-preview":
         _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money", "approve_before"} and _time(d["approve_before"]) and _sha(d["settings_digest"])
               and _whole(d["maximum_micro"]) and _whole(d["seconds"], 3600))
@@ -275,7 +289,7 @@ def read(name, d):
     if name == "lv-services":
         return _services(d)
     if name == "lv-version-list":
-        _need(set(d) - {"hd_voices", "one_file", "prices", "tones"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and d.get("one_file", True) is True and _tones(d.get("tones", {})) and ("prices" not in d or (type(d["prices"]) is dict and set(d["prices"]) == {"film"} and _whole(d["prices"]["film"]))) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
+        _need(set(d) - {"hd_voices", "one_file", "prices", "tones", "safety"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and d.get("one_file", True) is True and _tones(d.get("tones", {})) and d.get("safety", True) is True and ("prices" not in d or (type(d["prices"]) is dict and set(d["prices"]) == {"film"} and _whole(d["prices"]["film"]))) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])
         for v in d["versions"]:
             _version(v)

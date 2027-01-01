@@ -52,14 +52,24 @@ def settings(env):
     if env.get("STUDIO_CONTENT_SAFETY", "") in ("", "0"):
         return None
     try:
-        whole = {k: int(env[n]) for k, n in (("text", "STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND"), ("image", "STUDIO_SAFETY_IMAGE_MICRO_PER_THOUSAND"), ("daily", "STUDIO_SAFETY_DAILY_MICRO"))
+        whole = {k: int(env[n]) for k, n in (("text", "STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND"), ("image", "STUDIO_SAFETY_IMAGE_MICRO_PER_THOUSAND"), ("daily", "STUDIO_SAFETY_DAILY_MICRO"), ("sound", "STUDIO_SAFETY_SOUND_MICRO_PER_HOUR"))
                  if re.fullmatch(r"[1-9][0-9]{0,8}", env.get(n, ""))}
         host, read = env.get("STUDIO_SAFETY_HOST", ""), datetime.fromisoformat(env["STUDIO_SAFETY_PRICES_READ"]).replace(tzinfo=timezone.utc)
-        if env["STUDIO_CONTENT_SAFETY"] != "1" or len(whole) != 3 or not HOST.fullmatch(host):
+        if env["STUDIO_CONTENT_SAFETY"] != "1" or len(whole) != 4 or since(env) is None or not HOST.fullmatch(host):
             raise ValueError
     except (KeyError, ValueError):
         raise SafetyRefused("safety_unavailable") from None
     return {**whole, "host": host, "read": read}
+
+
+def since(env):
+    """When the check of finished videos began, or None: never. It is set once, with the first switch-on, and stays when the
+    check is switched off again, so nothing that is held back is ever released by a switch."""
+    try:
+        at = datetime.fromisoformat(env.get("STUDIO_SAFETY_SINCE", ""))
+        return at if at.utcoffset() is not None else None
+    except ValueError:
+        return None
 
 
 # ------------------------------------------------------------------------------- what Azure is asked and what it says
@@ -229,6 +239,49 @@ class Store:
                 return
         raise SafetyRefused("safety_unavailable")
 
+    # ---- finished files: one row for the exact bytes of each MP4
+    def verdict(self, project, sha):
+        """{"state", "findings"} of exactly this file, or None: not looked at yet. A row that does not agree with itself is None."""
+        doc, _ = self._read(f"file:{project}:{POLICY}:{sha}")
+        try:
+            return doc if (doc["project"], doc["policy"], doc["sha256"]) == (project, POLICY, sha) and doc["state"] in (PASSED, REFUSED, UNCHECKED) and type(doc["findings"]) is list else None
+        except (KeyError, TypeError):
+            return None
+
+    def keep_verdict(self, project, sha, state, findings=()):
+        """Passed and refused are final. Only "could not be checked" may be followed by another look. Returns what counts."""
+        key = f"file:{project}:{POLICY}:{sha}"
+        for _ in range(8):
+            have, etag = self._read(key)
+            if have is not None and have.get("state") in (PASSED, REFUSED):
+                return have["state"]
+            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "at": self.clock().isoformat()}, etag):
+                return state
+        raise SafetyRefused("safety_unavailable")
+
+    def release(self, project, sha, *, who, reason):
+        """R259: ADMIN lets go of exactly this file, once and for good on record. Only what was refused, and never above a
+        fixed limit. Who may ask, and how fresh the sign-in is, is decided before this is called."""
+        have = self.verdict(project, sha)
+        found = {c: max([f["level"] for f in have["findings"] if f["category"] == SHOWN[c]], default=0) for c in CATEGORIES} if have else {}
+        if have is None or have["state"] != REFUSED or not overridable(found) or type(reason) is not str or not 3 <= len(reason.strip()) <= 300:
+            raise SafetyRefused("override_not_allowed")
+        doc = {"project": project, "policy": POLICY, "sha256": sha, "who": who, "reason": reason.strip(), "levels": found, "at": self.clock().isoformat()}
+        if not self._write(f"release:{project}:{POLICY}:{sha}", doc, None) and not self.released(project, sha):
+            raise SafetyRefused("safety_unavailable")
+
+    def released(self, project, sha):
+        doc, _ = self._read(f"release:{project}:{POLICY}:{sha}")
+        return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256")) == (project, POLICY, sha)
+
+    def may_be_seen(self, project, shas):
+        """Every one of these files has passed or was released; else a refusal that names the state."""
+        for sha in shas:
+            have = self.verdict(project, sha)
+            state = have["state"] if have else None
+            if state != PASSED and not (state == REFUSED and self.released(project, sha)):
+                raise SafetyRefused("content_held" if state == REFUSED else "content_not_checked")
+
     def spent(self, project):
         doc, _ = self._read("budget:" + project)
         return doc["spent"] if doc is not None and doc["day"] >= self.clock().date().isoformat() else 0
@@ -300,3 +353,75 @@ LESS_SURE = frozenset({"uk", "sv", "ar", "ko"})
 def script_items(script, languages):
     """Every line of a voice-over in every language that will be spoken or shown as a caption."""
     return [Item("line", n, line["text"][c], c) for c in languages for n, line in enumerate(script["lines"], 1)]
+
+
+# ------------------------------------------------------------------------------- finished videos (R197, R198)
+# what Azure's sound recognition lists for its fast model. The others cannot be heard again, so their sound stays "could not
+# be checked" until ADMIN decides otherwise
+HEARD = {"en": "en-US", "fr": "fr-FR", "de": "de-DE", "it": "it-IT", "ja": "ja-JP", "zh": "zh-CN", "ko": "ko-KR", "es": "es-ES"}
+TRANSCRIBE = "2025-10-15"
+MOST_FRAMES = 240
+
+
+def heard(raw):
+    """The words of one answer, "" for a sound without speech, or NoAnswer."""
+    try:
+        doc = json.loads(raw)
+        words = [p["text"] for p in doc["combinedPhrases"]]
+        if type(doc["durationMilliseconds"]) is not int or doc["durationMilliseconds"] <= 0 or not all(type(w) is str for w in words):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise NoAnswer from None
+    return " ".join(w.strip() for w in words if w.strip())
+
+
+def transcribe(post, token, host, sound, language):
+    """What is said in a finished video. ``language`` None: whatever language it is."""
+    if language is not None and language not in HEARD:
+        raise NoAnswer
+    mark = sha256(sound).hexdigest()
+    ask = json.dumps({"locales": [HEARD[language]] if language else [], "profanityFilterMode": "None"}).encode()
+    body = (b"--" + mark.encode() + b'\r\nContent-Disposition: form-data; name="definition"\r\nContent-Type: application/json\r\n\r\n' + ask
+            + b"\r\n--" + mark.encode() + b'\r\nContent-Disposition: form-data; name="audio"; filename="sound.flac"\r\nContent-Type: audio/flac\r\n\r\n' + sound
+            + b"\r\n--" + mark.encode() + b"--\r\n")
+    try:
+        status, data = post(f"{host}/speechtotext/transcriptions:transcribe?api-version={TRANSCRIBE}", limit=4 * 1024 * 1024, seconds=60, body=body,
+                            headers={"Authorization": f"Bearer {token()}", "Content-Type": f"multipart/form-data; boundary={mark}", "User-Agent": "video-render-safety"})
+    except Exception:
+        raise NoAnswer from None
+    if status != 200:
+        raise NoAnswer
+    return heard(data)
+
+
+def look_at(sha, frames, sound, seconds, language, *, project, store, client, conf, listen):
+    """The verdict of one finished file. ``frames``: [(second, JPEG)]; ``sound``: FLAC bytes; ``listen(sound, language)``: the
+    words. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
+    unchecked if anything could not be checked."""
+    have = store.verdict(project, sha)
+    if have is not None and have["state"] in (PASSED, REFUSED):
+        return have["state"]
+    if not frames or len(frames) > MOST_FRAMES:
+        raise SafetyRefused("safety_unavailable")
+    findings, gap = [], False
+
+    def part(items):
+        nonlocal gap
+        try:
+            check(items, project=project, store=store, client=client, conf=conf)
+        except SafetyRefused as no:
+            if str(no) not in ("content_refused", "content_unchecked"):
+                raise
+            findings.extend(no.where if str(no) == "content_refused" else [])
+            gap = gap or str(no) == "content_unchecked"
+    part([Item("frame", at + 1, jpeg) for at, jpeg in frames])
+    try:
+        if language is not None and language not in HEARD:
+            raise NoAnswer
+        store.spend(project, -(-seconds * conf["sound"] // 3600), conf["daily"])
+        words = listen(sound, language)
+        if words:
+            part([Item("sound", None, words, language)])
+    except NoAnswer:
+        gap = True
+    return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings)

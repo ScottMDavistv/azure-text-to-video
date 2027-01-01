@@ -47,6 +47,7 @@ export type FilmsApi = {
   preview(ask: Ask, signal?: AbortSignal): Promise<VersionPreview>
   approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
   describe(quoteId: string, signal?: AbortSignal): Promise<Version>
+  check(quoteId: string, versionId: string | null, again: boolean, signal?: AbortSignal): Promise<import('./contentSafety.mjs').FilmCheck>
   words(id: string, signal?: AbortSignal): Promise<Words>
   captions(id: string, signal?: AbortSignal): Promise<Captions>
   stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>

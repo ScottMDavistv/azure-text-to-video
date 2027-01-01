@@ -15,7 +15,7 @@ from studio_durable_gateway import app as gw
 
 NOW = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
 ENV = {"STUDIO_CONTENT_SAFETY": "1", "STUDIO_SAFETY_HOST": "https://synthetic-safety.cognitiveservices.azure.com", "STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND": "380000",
-       "STUDIO_SAFETY_IMAGE_MICRO_PER_THOUSAND": "750000", "STUDIO_SAFETY_DAILY_MICRO": "1000000", "STUDIO_SAFETY_PRICES_READ": NOW.date().isoformat()}
+       "STUDIO_SAFETY_IMAGE_MICRO_PER_THOUSAND": "750000", "STUDIO_SAFETY_DAILY_MICRO": "1000000", "STUDIO_SAFETY_SOUND_MICRO_PER_HOUR": "660000", "STUDIO_SAFETY_SINCE": "2099-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": NOW.date().isoformat()}
 SAFE = dict.fromkeys(cs.CATEGORIES, 0)
 BAD = "synthetic-unsafe-words"                                   # the stand-in alone gives it a level; it says nothing by itself
 
