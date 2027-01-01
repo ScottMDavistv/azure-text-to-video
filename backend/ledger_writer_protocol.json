@@ -1104,6 +1104,7 @@
    "state"
   ],
   "coverage": [
+   "back",
    "baselineAt",
    "feeds",
    "held",
@@ -1263,6 +1264,7 @@
    "state": "enum:open|used|superseded|expired"
   },
   "coverage": {
+   "back": "object",
    "baselineAt": "iso",
    "feeds": "object",
    "held": "list[object]",
@@ -1521,6 +1523,7 @@
   },
   "coverage": {
    "fields": [
+    "back",
     "baselineAt",
     "feeds",
     "held",

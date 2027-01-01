@@ -236,7 +236,17 @@ def test_a_request_that_ends_late_gets_its_end(w, often):
 
 
 def issues(w, state="open"):
-    return [r for r in w.ledger._rows("covissue:") if r["state"] == state]
+    return w.ledger._issue_rows(w.acct(), state)
+
+
+def another_run(w):
+    """The next run of the collector as far as its facts by hand are concerned: its own claim, balance and end."""
+    acct = w.table.rows[(f"fal:{base.ACCOUNT}", "account")]
+    epoch, gen, claim = int(acct["collectorEpoch"]), int(acct["lastObsGeneration"]), int(acct["collectorClaim"])
+    obs, tick = [max((r for (_, k), r in w.table.rows.items() if k.startswith(x)), key=lambda r: int(r["gen"])) for x in ("ev:obs:", "ev:tick:")]
+    acct.update(collectorClaim=str(claim + 1), lastObsGeneration=type(acct["lastObsGeneration"])(gen + 1))
+    w.table.create_entity({**obs, "RowKey": f"ev:obs:e{epoch:010d}-g{gen + 1:012d}", "gen": gen + 1, "receivedAt": w.clock().isoformat()})
+    w.table.create_entity({**tick, "RowKey": f"ev:tick:d-{epoch}-g{gen + 1}", "gen": gen + 1, "claim": str(claim + 1)})
 
 
 def test_something_shown_before_and_missing_now_stops_everything_at_once_until_it_is_back(w):
@@ -248,6 +258,8 @@ def test_something_shown_before_and_missing_now_stops_everything_at_once_until_i
     (row,) = issues(w)
     assert row["problem"] == "contradicted" and rid in row["facts"] and row["count"] == 1
     w.fal.hidden.clear()
+    w.minutes()
+    assert len(issues(w)) == 1 and w.problem() == "contradicted"       # shown again once: not enough
     w.minutes(2)
     (done,) = issues(w, "resolved")
     assert w.problem() is None and not issues(w) and done["resolvedAt"] > done["at"] and w.cov("req")["cleanSince"]
@@ -294,6 +306,7 @@ def test_a_good_ordinary_read_does_not_clear_an_old_contradiction(w, often, how)
     assert w.problem() == row["problem"] and len(issues(w)) == 1
     w.fal.hidden.clear()
     w.fal.requests[old] = was
+    assert ended(w.minutes())["req:check"] == "complete" and issues(w)
     assert ended(w.minutes())["req:check"] == "complete" and not issues(w)
     w.minutes()
     assert usable(w) == (True, True)
@@ -327,7 +340,7 @@ def test_a_fact_of_an_older_read_that_the_first_read_lacks_blocks(monkeypatch, w
     else:
         older_read(w, **{what + "s": [rid]})
     w.clock.step(minutes=30)
-    w.minutes()
+    w.minutes(2)
     row = w.row("covhistory")
     assert row["state"] == "missing" and rid in row["facts"] and w.problem() == "history_missing" and usable(w) == (False, False)
     w.minutes(7)

@@ -758,14 +758,28 @@ Something shown before is missing (`contradicted`), or is different now (`confli
 bill that differs from the one in the ledger, or a request we sent that Fal's list lacks. It becomes a row of its own
 (`covissue:`, its facts in `covfact:`) in the same moment, also when the rest of that read never arrives. The row keeps **each
 disputed fact whole**: what had to be there, what was shown, and the run, claim and read it came from. Each fact is settled by
-itself, only when a complete read shows exactly that fact as it had to be. A good read of the same time that merely lacks it
-settles nothing. The last settled fact closes the row; the row stays.
+itself, only when **two complete reads of two finished runs, each with its own claim,** show exactly that fact as it had to be, with no
+doubt about it in between. A good read of the same time that merely lacks it settles nothing, nor does one that shows the other
+version again, or both. If the ledger has booked the other version of a bill or a tag, Fal's list alone cannot settle it: the row stays
+open. The last settled fact closes the row once the second run has ended. The row stays, and names both reads (`runs`, `sights`).
+
+### Receipts
+Every complete read of history, of a disputed place or with a doubt in it leaves one row (`covpiece:`) that is created once and never
+changed: list, time, number and digest of all facts, models, account, baseline, run (epoch, generation, claim), result, and a digest of the
+receipt itself. The facts are in their own rows. An ordinary read up to now leaves `covgen:`, one for each run, also never replaced. What
+a run covered or closed counts only when that run has ended (its `tick` with the same claim); otherwise the next run starts from
+where it was before. Activation and Resume need receipts that join from the baseline to the end of the last round, for each list.
+
+### The start
+The record is ready for the first time only when all of the time since the baseline was read whole **twice, by different runs**
+(`not_read_again` until then). After that one complete, new run is enough for ordinary work, while nothing is open. A new model
+needs everything Fal still shows read twice again.
 
 ### Time that is not proven whole
 A read that stopped halfway (`unfinished`), one that starts too late (`gap`), one for other models (`scope_changed`) and a bill or a
 tag the ledger does not have (`bill_not_recorded`, `tag_not_recorded`) leave an open row with that time (`covhole:`). Only a complete
 read of that time closes it. Time that was never read and is too old for Fal now is `covaged:` with the state `open` (`aged_out`);
-so is the time before a new model was added, unless the whole lists of bills show that nothing of it was paid then. The risk ADMIN accepts
+so is the time before a new model was added: that nothing was billed does not show that nothing was asked for. The risk ADMIN accepts
 with `LEDGER_COVERAGE_RESIDUAL` is about late bills in time that **was** read whole. It does not cover such a row.
 
 **With `enforce`, any open row stops at once, however new the last good read is:** nothing new is approved, sent, resumed or given
@@ -776,18 +790,18 @@ When all three lists are whole for the first time, they are compared with everyt
 (`covhistory`), each source with its own list: every `bill` row, whoever made it, in the list of bills with request, model and
 amount; every `tag` row in the tagged list; every `reqterm` row with the same end; every send and bind in the list of requests;
 and every ID of the older `recon` rows. A billed ID there carries no source: it has to be in the list its own recorded row came
-from, or, if the ledger has no row, in one of the two. A row without a time counts as older than the baseline only if that is
+from. If the ledger has no such row, nothing says what the ID was; finding it again does not either, and it stays open. A row without a time counts as older than the baseline only if that is
 proven. Anything missing: `history_missing`, and nothing new. Activation and Resume compare again each time. The baseline is never set again.
 
 ### The way out
-1. **Proof.** Fal shows exactly the disputed fact, or the open time is read whole. It then goes on by itself; nobody has to do anything.
+1. **Proof.** Two finished runs show exactly the disputed fact, or the open time is read whole. It then goes on by itself; nobody has to do anything.
 2. **Hold.** Without proof it stays stopped. Clips that are under way are still collected and their money is still booked. Nothing is lost and nothing is given back.
 3. **No other way.** No command, setting or button closes a row without that proof, and no row is edited by hand. `held` names every
 open row with its problem and the digest of its present state, for the written recovery procedure. What Fal can never show again stays blocked
 until a separate decision about exactly that case.
 
 ### read `coverage`
-- roles: Collect, Api. body: `{}`. result, or null before a baseline: `{baselineAt, feeds, held, next, oldList, problem, residual, terms}`.
+- roles: Collect, Api. body: `{}`. result, or null before a baseline: `{back, baselineAt, feeds, held, next, oldList, problem, residual, terms}`.
 - `feeds`: for each list from where it is wanted; `to` null means up to now. It reaches back to what is settled, the first send of
 the open plan and the newest fact known, so a list that wrongly comes back empty is a contradiction.
 - `next`: pieces to read on their own, the most urgent first: the place of an open row, then history not read yet, oldest first, then
@@ -809,7 +823,12 @@ run read all three lists up to now and the writer knows of no problem. Whoever s
 **Order:** writer and balance reader of 5.5; writer `record`; reader `both`; when `coverage.complete` is true in several runs in a
 row, writer `enforce`; then reader `only`. **Way back:** reader `both`, then wait for a `recon` row that
 was read whole (at most two runs; up to 200 IDs), then writer `record`. Above 200 IDs 5.4.4 cannot read its list at Fal's speed any more,
-so then there is no way back to its rule, only to a stopped ledger: that is the boundary, and `oldList` turns false there. Never go
-back while `held` names a row or `problem` is set: the rule of 5.4.4 does not know the doubt. The rows stay. The
+so then there is no way back to its rule, only to a stopped ledger: that is the boundary, and `oldList` turns false there.
+**Facts for the rollout:** `back` in the read `coverage`. `ok` is true only if all of them are: `fits` (at most 200 IDs in each list),
+`sameRequests` and `sameBills` (the last old `recon` row read whole holds exactly the same IDs), `booked` (every bill and tag is in the ledger's
+own evidence with the same content), `tagsKnown` (no bill of the tagged list without our tag, for which 5.4.4 has no row), `nothingOpen`,
+`explained`, and `idle` (both Stops on, nothing under way). The rollout has to read it right before any change. It is a statement about the
+data, not a permission: that the old image itself reads everything whole has to be proven separately. If anything is missing, the
+ledger stays stopped and is repaired forward. There is never an automatic way back. The rows stay. The
 first read must happen while the baseline is less than 89 days old (baseline about Dec 22, 2026: before about Mar 20, 2027).
 **A new model** needs the last 89 days read again with it before anything new is approved (`scope_changed`, `not_read_again`).

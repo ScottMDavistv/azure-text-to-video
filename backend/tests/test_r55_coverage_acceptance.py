@@ -8,7 +8,7 @@ import pytest
 import fal_capacity_ledger as L
 import test_r184_capacity_ledger as base
 from fal_capacity_ledger import LedgerRefused, coverage_digest
-from test_r55_coverage import DAY, CoverWorld, issues, made, older_read, often, own, send, usable, w  # noqa: F401
+from test_r55_coverage import DAY, HOUR, another_run, issues, made, older_read, often, own, send, usable, w  # noqa: F401
 from test_r55_coverage_builds import covered, problem
 from test_r53_acceptance import make, seen, settled, start, until  # noqa: F401
 
@@ -232,3 +232,257 @@ def test_5_a_missing_or_different_older_bill_holds_for_good(w, how):
         w.minutes(2, ok=False)
     assert w.clock() > restart_days and w.problem() is not None and usable(w) == (False, False)
     assert "7000" in [r["cost_estimate_nano_usd"] for r in w.ledger._rows("ev:bill:")]      # the older fact is not overwritten
+
+
+# ================================================================== WorkSpace's answer to the plan, January 1, 2027
+def last_run(w):
+    a = w.acct()
+    return f"ev:tick:d-{a['collectorEpoch']}-g{a['lastObsGeneration']}"
+
+
+def disputed_end(w):
+    """Fal showed the end of a request with 200, and then with 500."""
+    w.minutes(2)
+    w.clock.step(minutes=10)
+    facts = made(w, 2)
+    assert send(w, facts)["state"] == "complete"
+    other = [facts[0], [*facts[1][:5], "500"]]
+    w.clock.step(minutes=1)
+    another_run(w)
+    assert send(w, other)["problem"] == "conflict"
+    return facts, other
+
+
+def read(w, facts, **kw):
+    w.clock.step(minutes=1)
+    another_run(w)
+    return send(w, facts, **kw)
+
+
+def test_1b_a_read_that_repeats_one_side_settles_nothing(w):
+    facts, other = disputed_end(w)
+    for _ in range(3):
+        assert read(w, other)["problem"] == "conflict" and len(issues(w)) == 1       # the new side again and again
+    assert read(w, facts)["state"] == "complete" and len(issues(w)) == 1             # the old side once
+    assert read(w, other)["problem"] == "conflict"
+    assert read(w, facts)["state"] == "complete" and len(issues(w)) == 1             # once again: the doubt in between counts
+    assert w.problem() is not None
+    assert read(w, facts)["state"] == "complete" and not issues(w)
+
+
+def test_1b_the_two_reads_are_of_two_finished_runs(w):
+    facts, _ = disputed_end(w)
+    assert read(w, facts)["state"] == "complete"
+    for n in range(3):                                                    # the same run says it again
+        w.clock.step(seconds=1)
+        assert send(w, facts)["state"] == "complete" and len(issues(w)) == 1
+    w.clock.step(minutes=1)
+    another_run(w)
+    tick = w.table.rows.pop((PK, last_run(w)))                            # a second run that never ended
+    send(w, facts)
+    assert len(issues(w)) == 1
+    assert read(w, facts)["state"] == "complete"                          # its word does not count: this is the second one
+    (row,) = issues(w, "resolved")
+    runs = json.loads(row["runs"])
+    assert len(runs) == 2 and all(w.ledger._ended(r) for r in runs) and tick["claim"] not in {r.split("-")[2] for r in runs}
+    for r in runs:                                                        # both receipts stay, and name what was read
+        (piece,) = [x for x in w.ledger._rows("covpiece:req:") if x["RowKey"].endswith(r)]
+        assert piece["digest"] == coverage_digest(facts) and w.ledger._piece_good(w.acct(), piece)
+
+
+@pytest.mark.parametrize("later", ["the other amount", "both", "the first amount"])
+def test_1b_a_bill_with_two_amounts_stays_open_while_both_are_known(w, later):
+    w.minutes(2)
+    rid, at = own(w, w.fal.request(w.clock() + timedelta(seconds=5))), w.clock() + timedelta(seconds=20)
+    w.fal.bill(rid, at, nano=7000)
+    w.minutes(2)
+    (bill,) = w.fal.bills.values()
+    bill["nano"] = 9000
+    w.minutes()
+    (row,) = issues(w)
+    (d,) = w.ledger._issue_facts(row)
+    assert (d["expected"][4], d["observed"][4]) == ("7000", "9000") and len(w.facts("bill")) == 1 and usable(w) == (False, False)
+    if later == "both":
+        w.fal.bill(rid, at, nano=7000)
+    elif later == "the first amount":
+        bill["nano"] = 7000                                               # but the ledger has booked the other one meanwhile
+    w.minutes(6)
+    assert len(issues(w)) == 1 and w.problem() is not None and usable(w) == (False, False)
+    assert {r["value"] for r in w.facts("bill")} == {"7000"}
+
+
+def test_2b_an_unrelated_whole_read_does_not_close_a_gap(w):
+    w.minutes(3)
+    w.clock.step(hours=4)
+    start_, now = L._fact_at(w.cov("req")["settledTo"]), w.clock()
+    another_run(w)
+    assert send(w, [], start=now - HOUR)["problem"] == "gap"
+    assert read(w, [], feed="bill", start=L._fact_at(w.cov("bill")["settledTo"]))["state"] == "complete"        # another list
+    assert read(w, [], start=now - timedelta(minutes=30), kind="check", end=now)["state"] == "complete"        # another time
+    (hole,) = w.ledger._holes(w.acct(), "req")
+    assert hole["problem"] == "gap" and L._fact_at(hole["since"]) == start_
+    w.clock.step(minutes=1)
+    another_run(w)
+    w.table.rows.pop((PK, last_run(w)))
+    assert send(w, [], start=start_)["state"] == "complete" and w.ledger._holes(w.acct(), "req")                 # its own time, but the run never ended
+    assert read(w, [], start=start_)["state"] == "complete" and not w.ledger._holes(w.acct(), "req")
+
+
+def with_new_model(w):
+    first = next(iter(w.ledger.shapes.values()))
+    w.ledger.shapes = w.fal.shapes = w.run.source.shapes = {**w.ledger.shapes, "new-5s": {**first, "endpoint": "new/model"}}
+
+
+def test_3b_a_new_model_is_never_excused_because_nothing_was_billed(w):
+    w.accept()
+    w.minutes(3)
+    w.days(95, every=24)
+    w.minutes(3)
+    w.caught_up()
+    with_new_model(w)
+    w.minutes(3)
+    w.days(4)
+    w.minutes(5)
+    (aged,) = w.ledger._aged(w.acct())
+    assert aged["why"] == "new_model" and json.loads(aged["models"]) == ["new/model"] and not w.facts("bill")
+    assert w.problem() == "aged_out" and usable(w) == (False, False)
+
+
+def test_3b_while_fal_still_shows_everything_a_new_model_needs_it_read_twice(w):
+    w.minutes(3)
+    w.days(10, every=24)
+    w.minutes(3)
+    w.caught_up()
+    with_new_model(w)
+    w.minutes()
+    assert w.cov("req")["need"] == 2 and w.problem() == "not_read_again"
+    w.caught_up()
+    assert w.cov("req")["need"] == 0 and usable(w) == (True, True) and not w.ledger._aged(w.acct())
+
+
+def test_start_one_whole_observation_is_not_enough(w):
+    for n in range(5):
+        own(w, w.fal.request(w.clock() + n * DAY + timedelta(seconds=10)))
+    w.clock.step(days=6)
+    for _ in range(60):
+        if all((w.ledger._cov(w.acct(), f) or {}).get("history") == "read" for f in L.COVERAGE_FEEDS):
+            break
+        w.minutes()
+    assert len(w.facts("req")) == 5 and w.problem() == "not_read_again" and usable(w) == (False, False)      # all of it was seen, once
+    w.caught_up()
+    w.minutes()
+    assert usable(w) == (True, True)
+    for feed in L.COVERAGE_FEEDS:                                         # every time in the lasting receipts of two different runs
+        pieces = [r for r in w.ledger._rows(f"covpiece:{feed}:") if w.ledger._piece_good(w.acct(), r)]
+        for day in range(5):
+            at = L._fact_time(L._utc(w.acct()["baselineAt"]) + day * DAY + HOUR)
+            assert len({r["run"] for r in pieces if r["since"] <= at < r["to"]}) >= 2
+
+
+def pieces(w):
+    return {r["RowKey"]: json.dumps(dict(r), sort_keys=True) for r in w.ledger._rows("covpiece:")}
+
+
+def test_4b_no_later_read_changes_or_replaces_an_earlier_receipt(w):
+    for n in range(4):
+        own(w, w.fal.request(w.clock() + n * DAY + timedelta(seconds=10)))
+    w.clock.step(days=5)
+    w.caught_up()
+    w.minutes()
+    before = pieces(w)
+    assert before and usable(w) == (True, True)
+    rid = list(w.fal.requests)[0]
+    w.fal.hidden.add(rid)                                                 # a later read of the same time holds less
+    for _ in range(60):
+        w.minutes()
+        if issues(w):
+            break
+    after = pieces(w)
+    assert issues(w) and before.items() <= after.items()
+    refused = [json.loads(v) for k, v in after.items() if json.loads(v)["state"] == "refused"]
+    assert refused and not any(w.ledger._piece_good(w.acct(), r) for r in refused)      # kept too, and proves nothing
+
+
+@pytest.mark.parametrize("what", ["gone", "digest", "to", "run", "scope", "its run never ended"])
+def test_4b_a_missing_or_changed_receipt_stops_resume(w, what):
+    own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.clock.step(days=5)
+    w.caught_up()
+    w.minutes()
+    assert usable(w) == (True, True)
+    begin = L._fact_time(L._utc(w.acct()["baselineAt"]))
+    first = [k for k in w.table.rows if k[1].startswith("covpiece:req:" + begin)]
+    assert len(first) >= 2
+    for k in first:
+        row = w.table.rows[k]
+        if what == "gone":
+            del w.table.rows[k]
+        elif what == "its run never ended":
+            epoch, gen, _ = row["run"].split("-")
+            w.table.rows.pop((PK, f"ev:tick:d-{epoch}-g{gen}"), None)
+        else:
+            row[what] = {"digest": "0" * 64, "to": w.clock().isoformat(), "run": w.cov("req")["run"], "scope": "0" * 64}[what]
+    assert usable(w)[1] is False                                          # activation and Resume; nothing borrowed from another run
+
+
+def test_4b_what_a_run_that_never_ended_covered_is_read_again(w):
+    w.clock.step(days=6)
+    w.minutes()
+    was = {f: w.ledger._cov(w.acct(), f)["settledTo"] for f in L.COVERAGE_FEEDS}
+    w.minutes()
+    moved = [f for f in was if w.ledger._cov(w.acct(), f)["settledTo"] > was[f]]
+    assert moved
+    w.table.rows.pop((PK, last_run(w)))
+    w.table.rows[(PK, "account")]["collectorClaim"] = str(int(w.acct()["collectorClaim"]) + 1)      # the next run begins
+    assert {f: w.ledger._cov(w.acct(), f)["settledTo"] for f in was} == was
+
+
+def test_4b_the_receipt_of_a_run_is_written_once(w):
+    w.minutes(3)
+    name = max(k[1] for k in w.table.rows if k[1].startswith("covgen:"))
+    before, at = json.dumps(dict(w.row(name)), sort_keys=True), L._fact_at(name[len("covgen:"):])
+    later = made(w, 1)
+    assert later[0][0] < L._fact_time(at)
+    assert send(w, later, end=at)["state"] == "complete"                  # the same run sends the list once more, with something else in it
+    assert json.dumps(dict(w.row(name)), sort_keys=True) == before
+
+
+def test_5b_an_id_of_unknown_origin_stays_open_also_when_fal_shows_the_id(w):
+    at, rid = L._utc(w.acct()["baselineAt"]) + timedelta(seconds=5), own(w, str(uuid.uuid4()))
+    older_read(w, bills=[rid])
+    fact = lambda feed: (feed, [L._fact_time(at), feed + "-" + "a" * 40, rid, base.ENDPOINT, "5" if feed == "bill" else "", ""])       # noqa: E731
+    assert w.ledger._history_lost(w.acct(), [fact("bill"), fact("tag")]) == ["unknown:" + rid]      # the same ID in both lists, and no row that says what it was
+    w.table.create_entity({"PartitionKey": PK, "RowKey": "ev:bill:bill-" + "a" * 40, "request_id": rid, "endpoint_id": base.ENDPOINT, "cost_estimate_nano_usd": "5",
+                           "accountFp": base.ACCOUNT, "env": base.ENV, "committedAt": w.clock().isoformat()})
+    assert w.ledger._history_lost(w.acct(), [fact("bill")]) == []         # the exact bill is recorded and shown: that says it
+    assert w.ledger._history_lost(w.acct(), [fact("tag")]) != []
+
+
+def test_5b_a_request_without_a_bill_is_taken_over_as_just_that(w):
+    at = L._utc(w.acct()["baselineAt"]) + timedelta(seconds=5)
+    rid = own(w, w.fal.request(at, status=422))
+    older_read(w, requests=[rid])
+    w.clock.step(minutes=30)
+    w.minutes(3)
+    assert usable(w) == (True, True) and [r["rid"] for r in w.facts("req")] == [rid]
+    assert not w.facts("bill") and not w.facts("tag") and not w.ledger._rows("ev:bill:") and w.acct()["postedNano"] == "0"
+
+
+def test_the_facts_for_a_way_back(w):
+    back = lambda: w.ledger.read_coverage(w.collector)["back"]       # noqa: E731
+    w.run.mode = "both"
+    rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.fal.bill(rid, w.clock() + timedelta(seconds=20), tag="vr-x")
+    w.minutes(8)
+    w.table.create_entity({"PartitionKey": PK, "RowKey": "attempt:old:000:01", "state": "submitted", "item": "item:old:000", "tagToken": "vr-x", "requestId": rid, "sendingAt": w.clock().isoformat()})
+    w.table.rows[(PK, "account")].update(admissionStopped=True, dispatchStopped=True)
+    got = back()
+    assert got["ok"] is True and set(got) == {"ok", "fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle"}
+    w.table.rows[(PK, "account")]["dispatchStopped"] = False
+    assert back()["idle"] is False and back()["ok"] is False
+    w.table.rows[(PK, "account")]["dispatchStopped"] = True
+    w.clock.step(minutes=11)                                              # the last whole read is too old
+    assert back()["nothingOpen"] is False and back()["ok"] is False
+    for n in range(201):
+        w.table.create_entity({"PartitionKey": PK, "RowKey": "reqbind:" + str(uuid.uuid4()), "item": "item:old:000", "attempt": "attempt:old:000:01"})
+    assert back() == {"ok": False, "fits": False}

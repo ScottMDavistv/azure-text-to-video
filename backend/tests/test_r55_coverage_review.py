@@ -8,7 +8,7 @@ import pytest
 import fal_capacity_ledger as L
 import test_r184_capacity_ledger as base
 from fal_capacity_ledger import LedgerRefused, coverage_digest
-from test_r55_coverage import DAY, HOUR, ended, issues, made, older_read, often, own, send, usable, w  # noqa: F401
+from test_r55_coverage import DAY, HOUR, another_run, ended, issues, made, older_read, often, own, send, usable, w  # noqa: F401
 
 PK = f"fal:{base.ACCOUNT}"
 
@@ -47,10 +47,13 @@ def test_a_disputed_fact_that_then_disappears_stays_open(w):
         w.clock.step(minutes=1)
         assert send(w, [], feed="bill")["state"] == "complete"           # a whole list of the same time, without the bill
         assert len(issues(w)) == 1 and w.problem() == "conflict" and usable(w) == (False, False)
-    w.clock.step(minutes=1)
-    assert send(w, [bill_fact(w, at, rid, "7000")], feed="bill")["state"] == "complete"
+    for _ in range(2):
+        assert len(issues(w)) == 1
+        w.clock.step(minutes=1)
+        another_run(w)
+        assert send(w, [bill_fact(w, at, rid, "7000")], feed="bill")["state"] == "complete"
     (done,) = issues(w, "resolved")
-    assert not issues(w) and json.loads(done["settled"]).keys() == {"0"} and disputes(w, done, left=False)[0]["observed"][4] == "8000"      # what it was about stays on record
+    assert not issues(w) and json.loads(done["sights"]) == {"0": [0, 1]} and len({r.split("-")[2] for r in json.loads(done["runs"])}) == 2 and disputes(w, done, left=False)[0]["observed"][4] == "8000"      # what it was about stays on record
 
 
 def test_each_fact_of_one_contradiction_is_settled_by_itself(w):
@@ -63,11 +66,19 @@ def test_each_fact_of_one_contradiction_is_settled_by_itself(w):
     (row,) = issues(w)
     assert [d["expected"] for d in disputes(w, row)] == facts[5:]        # all 25, each whole: not 20 IDs
     w.clock.step(minutes=1)
+    another_run(w)
+    assert send(w, facts[:-1])["problem"] == "contradicted"
+    another_run(w)
+    w.clock.step(minutes=1)
     assert send(w, facts[:-1])["problem"] == "contradicted"
     (row,) = issues(w)
     assert row["left"] == 1 and [d["expected"] for d in disputes(w, row)] == facts[-1:] and w.problem() == "contradicted"
-    w.clock.step(minutes=1)
-    assert send(w, facts)["state"] == "complete" and not issues(w)
+    for _ in range(2):
+        assert issues(w)
+        w.clock.step(minutes=1)
+        another_run(w)
+        assert send(w, facts)["state"] == "complete"
+    assert not issues(w)
 
 
 def test_the_same_key_with_another_end_settles_nothing(w):
@@ -80,8 +91,12 @@ def test_the_same_key_with_another_end_settles_nothing(w):
     other = [facts[0], [*facts[1][:5], "500"]]
     w.clock.step(minutes=1)
     assert send(w, other)["problem"] == "conflict" and [d["expected"] for r in issues(w) for d in disputes(w, r)] == facts[1:]
-    w.clock.step(minutes=1)
-    assert send(w, facts)["state"] == "complete" and not issues(w)
+    for _ in range(2):
+        assert issues(w)
+        w.clock.step(minutes=1)
+        another_run(w)
+        assert send(w, facts)["state"] == "complete"
+    assert not issues(w)
 
 
 def test_more_missing_facts_than_one_row_holds_are_all_waited_for(w, monkeypatch):
@@ -100,6 +115,9 @@ def test_more_missing_facts_than_one_row_holds_are_all_waited_for(w, monkeypatch
     (hole,) = w.ledger._holes(w.acct(), "req")
     assert 0 < row["count"] < 210 and hole["problem"] == "contradicted" and hole["since"] == facts[row["count"]][0]
     assert all_of(facts[:row["count"]])["problem"] == "contradicted" and w.problem() == "contradicted"
+    another_run(w)
+    assert all_of(facts)["state"] == "complete" and issues(w)
+    another_run(w)
     assert all_of(facts)["state"] == "complete" and not issues(w) and not w.ledger._holes(w.acct(), "req")
 
 
@@ -206,7 +224,7 @@ def test_the_identity_of_the_evidence_names_every_fact_and_that_runs_end(w):
 # ------------------------------------------------------------------ HIGH 5: every source of the older record, each with its own list
 def first_read(w):
     w.clock.step(minutes=30)
-    w.minutes()
+    w.minutes(2)
     return json.loads(w.row("covhistory")["facts"])
 
 

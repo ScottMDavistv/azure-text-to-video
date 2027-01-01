@@ -87,10 +87,10 @@ def good(w):
     assert not list(w.ledger._rows("covaged:"))                       # nothing got too old before it was read
 
 
-@pytest.mark.parametrize("coverage, mode, most", [("enforce", "only", 90), ("record", "both", 600)])
+@pytest.mark.parametrize("coverage, mode, most", [("enforce", "only", 180), ("record", "both", 600)])
 @pytest.mark.parametrize("n", [500, 5000])
 def test_the_first_read_of_an_old_history(monkeypatch, n, coverage, mode, most):
-    """The baseline is 88 days old: the oldest facts have one day left at Fal."""
+    """The baseline is 88 days old: the oldest facts have one day left at Fal. All of it is read twice before the start."""
     w = RealTime(monkeypatch, coverage=coverage, mode=mode)
     spread(w, n, 88)
     first = w.minute()
@@ -122,7 +122,7 @@ def test_an_outage_is_caught_up_and_then_it_runs_on(monkeypatch, n):
 def test_a_round_through_5000_ids_ends_long_before_it_is_due(monkeypatch):
     w = RealTime(monkeypatch)
     spread(w, 5000, 80)
-    w.until_whole(90)
+    w.until_whole(180)
     at = {f: w.cov(f)["sweptAt"] for f in L.COVERAGE_FEEDS}
     for n in range(2400):
         w.minute()
