@@ -178,8 +178,9 @@ def test_the_services_image_holds_its_own_closure_and_nothing_else():
         for node in ast.walk(ast.parse((BACKEND / f"{name}.py").read_text())):
             found = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
             todo += [m.split(".")[0] for m in found if m.split(".")[0] in local]
-    assert copied == {f"{n}.py" for n in seen} | {"ledger_writer_protocol.json", "fal_key_service.py"}
+    assert copied == {f"{n}.py" for n in seen if "/" not in n} | {"ledger_writer_protocol.json", "fal_key_service.py"}
     worker = (BACKEND / "Dockerfile.worker").read_text()
+    assert "COPY fal_key_service/service.py ./fal_key_service.py" in recipe
     line = lambda text: next(x for x in text.splitlines() if x.startswith("FROM "))          # noqa: E731
     assert line(recipe) == line(worker) and "--require-hashes" in recipe and "ffmpeg" not in recipe.lower().split("user")[1]
     assert "\nUSER 10001:10001\n" in recipe and not re.search(r"^(ENV|ARG) .*KEY", recipe, re.M)
