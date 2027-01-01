@@ -40,7 +40,11 @@ def main():
             expect(let_go).to_be_disabled()                                                                 # no reason, no release
             page.get_by_label("Why this is a false alarm").fill("A kite in a film about kites.")
             picture(page, "29-false-alarm")
-            let_go.click()
+            for _ in range(let_go.count() and 2):                                                           # each text needs a sign-in of its own
+                if page.get_by_text("Released. Try again.").count():
+                    break
+                let_go.click()
+                expect(let_go.or_(page.get_by_text("Released. Try again."))).to_be_enabled()
             expect(page.get_by_text("Released. Try again.")).to_be_visible()
             page.get_by_role("button", name="Get exact quote").click()
             build = page.get_by_role("button", name="Build Video")
@@ -91,7 +95,10 @@ def main():
             expect(page.get_by_role("button", name="Download video")).to_be_disabled()
             picture(page, "33-private-look")
             page.get_by_label("Why this is a false alarm").fill("Only kites.")
-            page.get_by_role("button", name="Sign in again and release this video").click()
+            release = page.get_by_role("button", name="Release this video")
+            expect(release).to_be_disabled()                                                                # not before ADMIN says it was looked at
+            page.get_by_label("I have looked at it").check()
+            release.click()
             expect(player).to_contain_text("The content check held this back, and the administrator released it.", timeout=60000)
             picture(page, "34-released")
             expect(page.get_by_role("button", name="Download video")).to_be_enabled()

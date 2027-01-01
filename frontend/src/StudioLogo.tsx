@@ -36,7 +36,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
   const [rows, setRows] = useState<AppearanceRow[]>(() => [newAppearance(seconds)])
   const [keepVoice, setKeepVoice] = useState(true)
   const [stills, setStills] = useState<Stills | null>(null)
-  const [seen, setSeen] = useState<Prepared | null>(null)
+  const [priced, setPriced] = useState<{ key: string; got: Prepared } | null>(null)
   const [found, setFound] = useState<AppearanceRow[] | null>(null)          // from the description, while the owner went on editing
   const [again, setAgain] = useState(0)
   const [busy, setBusy] = useState('')
@@ -48,7 +48,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
 
   const voice = keepVoice && voiceFrom?.voice ? { script: voiceFrom.voice.script, languages: voiceFrom.voice.languages.map(r => ({ language: r.language, voice: r.voice })),
     scene_percent: voiceFrom.voice.scene_percent, captions: voiceFrom.voice.captions, ...(voiceFrom.voice.tone ? { tone: voiceFrom.voice.tone } : {}) } : null
-  const change = (apply: () => void) => { edits.current++; apply(); setSeen(null); setStills(null); setNotice('') }
+  const change = (apply: () => void) => { edits.current++; apply(); setPriced(null); setStills(null); setNotice('') }
   async function during(what: string, job: (signal: AbortSignal) => Promise<void>) {
     if (busy) return
     const task = work.current = new AbortController()
@@ -68,7 +68,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
     setFirst({ ...got, name: file.name, file })
     setLogo(got)
     setHow({ remove_background: false, white: false })
-    setSeen(null)
+    setPriced(null)
     setStills(null)
   })
   const treat = (next: typeof how) => during(CHANGING, async signal => {
@@ -101,7 +101,9 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
     setStills({ old: edits.current !== before, pictures, cuts: v.cuts, hardToSee: v.hardToSee })
   })
   // the server's price for exactly what stands in the form: asked by itself a moment after the last change. Reads only.
-  const key = JSON.stringify([logo?.image, rows, voice, video]), sending = busy === SENDING || busy === SAVING || busy === CHANGING
+  const key = JSON.stringify([logo?.image, rows, voice, voiceFrom?.id, video]), sending = busy === SENDING || busy === SAVING || busy === CHANGING
+  // a price belongs to exactly this form and this voice-over: when a newer voice-over arrives meanwhile, it is asked for again
+  const seen = priced?.key === key ? priced.got : null
   const wish = useRef<() => Ask>(() => { throw new Error() })
   useEffect(() => { wish.current = () => ({ kind: voice ? 'voice' : 'film', quote_id: video, logo: settings(), voice, words: null }) })
   useEffect(() => {
@@ -115,7 +117,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
         try { ask = wish.current() } catch (cause) { setNotice((cause as Error).message); return }
         try {
           const got = await prepare(films, project, ask, task.signal)
-          if (!task.signal.aborted && mine === edits.current) { setSeen(got); setNotice('') }
+          if (!task.signal.aborted && mine === edits.current) { setPriced({ key, got }); setNotice('') }
         } catch (cause) {
           if (task.signal.aborted || mine !== edits.current) return
           setNotice(versionProblem(cause))
@@ -129,7 +131,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
   const estimate = voice ? voiceFrom?.maxMicro ?? null : filmMicro
   const make = () => during(SENDING, async signal => {
     if (!seen) return
-    setSeen(null)                                              // one press sends it once; another needs the price again
+    setPriced(null)                                            // one press sends it once; another needs the price again
     await onSend(seen)
     if (!signal.aborted) onSent()
   })

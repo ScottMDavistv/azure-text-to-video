@@ -79,5 +79,6 @@ export function StudioSegments({ api, nameOf, saveFile }: {
               {c.state === 'binned' && <button type="button" className="secondary" disabled={!!busy} aria-label={`Take shot ${c.position} back`} onClick={() => void change(c.position, signal => api.back(open, c.position, signal))}>Take back</button>}
             </span></td></tr>)}</tbody></table></div>)}
       </li>)}</ul>}
+    {!!list?.leftOut && <p role="status">This list is not complete: {list.leftOut === 1 ? '1 older video is' : `${list.leftOut} older videos are`} not shown.</p>}
   </section>
 }

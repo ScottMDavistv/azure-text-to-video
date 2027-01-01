@@ -275,8 +275,13 @@ def merged(job_doc, change):
     return out
 
 
-def test_the_change_is_the_look_and_the_count_and_the_way_back_is_exact():
+@pytest.mark.parametrize("counted", [False, True])
+def test_the_change_is_the_look_and_the_count_and_the_way_back_is_exact(counted):
+    """``counted``: the job already counts visible messages only, as the live one does."""
     before = live()
+    meta = before["properties"]["configuration"]["eventTriggerConfig"]["scale"]["rules"][0]["metadata"]
+    if counted:
+        meta["queueLengthStrategy"] = "visibleonly"
     change, bad = vs.plan(before)
     assert bad == [] and list(change["properties"]) == ["configuration"] and list(change["properties"]["configuration"]) == ["eventTriggerConfig"]
     after = merged(before, change)
@@ -284,6 +289,7 @@ def test_the_change_is_the_look_and_the_count_and_the_way_back_is_exact():
     scale = after["properties"]["configuration"]["eventTriggerConfig"]["scale"]
     assert scale["pollingInterval"] == 60 and scale["rules"][0]["metadata"] == {"accountName": "synthetic", "queueName": "q", "queueLength": "1", "queueLengthStrategy": "visibleonly"}
     home, bad = vs.back(after)
+    meta["queueLengthStrategy"] = "visibleonly"                       # right at every speed, so the way back leaves it
     assert bad == [] and merged(after, home) == before
 
 

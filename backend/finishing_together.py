@@ -137,8 +137,33 @@ def together(parts, *, root, max_bytes, deadline):
     return target
 
 
+NEAR = 0.05                                                     # seconds: about a frame of picture, or two blocks of sound
+
+
+def _times(path, *, root, deadline, kind=_MOV_INPUT):
+    """{"video": [(start, length)], "audio": [...]} of a file, as a player reads them."""
+    try:
+        out = {"video": [], "audio": []}
+        for s in json.loads(_read("ffprobe", ["-show_entries", "stream=codec_type,start_time,duration", "-of", "json", *kind, "-i", path.name], root=root, deadline=deadline))["streams"]:
+            if s["codec_type"] in out:
+                out[s["codec_type"]].append((float(s["start_time"]), float(s["duration"])))
+        return out
+    except (ValueError, KeyError, TypeError):
+        raise _bad("together_times") from None
+
+
+def _same_times(target, parts, *, root, deadline):
+    """Every track starts and ends where it did in its own file, so picture, sound and captions stay together."""
+    got, each = _times(target, root=root, deadline=deadline, kind=_ONE_INPUT), [_times(film, root=root, deadline=deadline) for _, film, _ in parts]
+    want = [each[0]["video"][0], *(e["audio"][0] for e in each)] if all(len(e["video"]) == 1 == len(e["audio"]) for e in each) else []
+    have = got["video"] + got["audio"]
+    if len(have) != len(want) or any(abs(a - b) > NEAR for x, y in zip(have, want) for a, b in zip(x, y)):
+        raise _bad("together_times")
+
+
 def checked(target, parts, *, root, deadline):
-    """The file holds exactly the approved languages in their order, with the same picture, the same sound and the same words."""
+    """The file holds exactly the approved languages in their order, with the same picture, the same sound and the same words, each
+    at its own time."""
     spoken = [(c, s) for c, _, s in parts if s is not None]
     try:
         streams = json.loads(_read("ffprobe", ["-show_entries", "stream=codec_type,codec_name:stream_tags=language,handler_name:stream_disposition=default,forced",
@@ -151,6 +176,7 @@ def checked(target, parts, *, root, deadline):
         + [("subtitle", "mov_text", *SHOWN[c], 0, 0) for c, _ in spoken]
     if found != wanted:
         raise _bad("together_names")
+    _same_times(target, parts, root=root, deadline=deadline)
     if _copy_of(target, "0:v:0", root=root, deadline=deadline, kind=_ONE_INPUT) != _copy_of(parts[0][1], "0:v:0", root=root, deadline=deadline):
         raise _bad("picture")
     for n, (_, film, _) in enumerate(parts):

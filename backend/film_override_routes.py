@@ -3,14 +3,17 @@ time, never above a fixed limit, never for what could not be checked. Off unless
 server can prove a fresh sign-in.
 
 A finished file takes two separate steps. First it is looked at in a short private session: owner only, no cache, every part
-asked for is checked again and counted. Then the same session, once, lets go of exactly that file. An override approves no
-build and no money, and what was released stays on record for good."""
+asked for is checked again and counted. Then the same session, once, lets go of exactly that file, when the whole file was sent
+and ADMIN says it was looked at. One new sign-in is good for one text, for one picture, or for looking at and releasing one
+file (ADMIN, December 31, 2026); it is recorded and never counts for a second thing. An override approves no build and no money,
+and what was released stays on record for good."""
 import os
 import re
 from contextlib import ExitStack
 from uuid import UUID
 
 from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 import content_safety as cs
@@ -27,21 +30,22 @@ def override_on(env=None):
 
 
 def _fresh(project, request):
-    """ADMIN's user ID, proven by a new sign-in with a second factor. ``fresh_sign_in.proven`` decides; without it: off."""
+    """(ADMIN's user ID, the ID of the sign-in), proven by a new sign-in with a second factor. ``fresh_sign_in`` decides;
+    without it: off."""
     if not override_on():
         raise fv.VersionRefused("override_off")
     try:
-        from fresh_sign_in import NotFresh, proven
+        from fresh_sign_in import NotFresh, proven_sign_in
     except ImportError:
         raise fv.VersionRefused("override_off") from None
     owner = films._owner_of(project, films._authorization(request))
     try:
-        who = proven(project, request.headers)
+        who, signed = proven_sign_in(project, request.headers)
     except NotFresh:
         raise fv.VersionRefused("sign_in_again") from None
     if who != owner:
         raise fv.VersionRefused("sign_in_again")
-    return owner
+    return owner, signed.sign_in_id
 
 
 def _file(project, authorization, quote_id, version_id, sha):
@@ -51,10 +55,10 @@ def _file(project, authorization, quote_id, version_id, sha):
         if base["sha256"] == sha:
             return "film", base
     else:
-        v = films._finished(project, authorization, version_id, "film", "voice")
+        v = films._finished(project, authorization, version_id, "film", "voice", "one")
         if v["base"]["quote_id"] == quote_id:
             for f in v["receipt"]["files"]:
-                if f["sha256"] == sha and f["type"] == "video/mp4" and f["name"] != "voice-all.mp4":
+                if f["sha256"] == sha and f["type"] == "video/mp4":
                     return "version", {**f, "owner": v["owner"], "version": version_id}
     raise fv.VersionRefused("file_missing")
 
@@ -71,10 +75,12 @@ async def release_text_or_picture(project_id: UUID, request: Request):
     pid, doc = str(project_id), films._document(await films._bytes(request, MAX_BODY, "invalid_request"), {"kind", "item", "reason"})
 
     def go():
-        who = _fresh(pid, request)
+        who, signed = _fresh(pid, request)
         if doc["kind"] not in ("text", "image") or type(doc["item"]) is not str or not SHA.fullmatch(doc["item"]):
             raise fv.VersionRefused("invalid_request")
-        cs.Store(films._versions_table()).release_item(pid, doc["kind"], doc["item"], who=who, reason=doc["reason"])
+        store = cs.Store(films._versions_table())
+        store.use_sign_in(pid, signed, f"{doc['kind']}:{doc['item']}", who=who)
+        store.release_item(pid, doc["kind"], doc["item"], who=who, reason=doc["reason"])
         return _answer({"item": doc["item"], "released": True})
     return await films._run(go)
 
@@ -87,11 +93,13 @@ async def begin_viewing(project_id: UUID, request: Request):
     pid, doc = str(project_id), films._document(await films._bytes(request, MAX_BODY, "invalid_request"), {"quote_id", "version_id", "item"})
 
     def go():
-        who = _fresh(pid, request)
+        who, signed = _fresh(pid, request)
         if not fv._uuid(doc["quote_id"]) or not (doc["version_id"] is None or fv._uuid(doc["version_id"])) or type(doc["item"]) is not str or not SHA.fullmatch(doc["item"]):
             raise fv.VersionRefused("invalid_request")
         _file(pid, films._authorization(request), doc["quote_id"], doc["version_id"], doc["item"])
-        v = cs.Store(films._versions_table()).begin_viewing(pid, doc["item"], who=who, quote=doc["quote_id"], version=doc["version_id"])
+        store = cs.Store(films._versions_table())
+        store.use_sign_in(pid, signed, "file:" + doc["item"], who=who)
+        v = store.begin_viewing(pid, doc["item"], who=who, quote=doc["quote_id"], version=doc["version_id"])
         return _answer({"viewing_id": v["id"], "item": v["sha256"], "ends_at": v["ends"]}, 201)
     return await films._run(go)
 
@@ -109,7 +117,8 @@ async def view(project_id: UUID, viewing_id: UUID, request: Request):
         from long_video_delivery import PublishedVideo, deliver
         from long_video_export_routes import _ManagedStream
         who = films._owner_of(pid, authorization)
-        v = cs.Store(films._versions_table()).look(pid, vid, who=who)
+        store = cs.Store(films._versions_table())
+        v = store.look(pid, vid, who=who)
         where, f = _file(pid, authorization, v["quote"], v["version"], v["sha256"])
         with ExitStack() as resources:
             if where == "film":
@@ -126,21 +135,36 @@ async def view(project_id: UUID, viewing_id: UUID, request: Request):
                 receipt = PublishedVideo(pid, owner, f["version"], f["size_bytes"], f["sha256"], f["etag"], f["key"])
             stream = _ManagedStream(deliver(container, receipt, project_id=pid, owner_id=owner, ranges=request.headers.getlist("range"),
                                             if_ranges=request.headers.getlist("if-range"), max_bytes=cap), resources)
+            if stream.status_code == 200:                             # the whole file, not a part of it
+                stream.body_iterator = _told(stream.body_iterator, lambda: store.arrived(pid, vid, who=who))
             stream.resources = resources.pop_all()
             return stream
     return await films._run(go)
 
 
+async def _told(parts, arrived):
+    """Passes the file on and records only after its last byte that it was sent. A broken answer records nothing."""
+    async for part in parts:
+        yield part
+    try:
+        await run_in_threadpool(arrived)
+    except cs.SafetyRefused:
+        pass                                                         # the time was over meanwhile: then nothing can be released
+
+
 @router.post("/{project_id}/film-viewings/{viewing_id}/release")
 async def release_file(project_id: UUID, viewing_id: UUID, request: Request):
-    """The second step: exactly the file that was looked at, once."""
+    """The second step: exactly the file that was looked at, once. The session was opened with a new sign-in, which covers this
+    step too; it belongs to the same owner and lasts twenty minutes."""
     films._on(project_id)
     films._writes()
-    pid, vid, doc = str(project_id), str(viewing_id), films._document(await films._bytes(request, MAX_BODY, "invalid_request"), {"item", "reason"})
+    pid, vid, doc = str(project_id), str(viewing_id), films._document(await films._bytes(request, MAX_BODY, "invalid_request"), {"item", "reason", "looked"})
 
     def go():
-        who = _fresh(pid, request)
+        if not override_on():
+            raise fv.VersionRefused("override_off")
+        who = films._owner_of(pid, films._authorization(request))
         store = cs.Store(films._versions_table())
-        store.use_viewing(pid, vid, who=who, sha=doc["item"], reason=doc["reason"])
+        store.use_viewing(pid, vid, who=who, sha=doc["item"], reason=doc["reason"], looked=doc["looked"])
         return _answer({"item": doc["item"], "released": True})
     return await films._run(go)
