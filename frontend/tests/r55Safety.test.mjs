@@ -85,3 +85,8 @@ test('the new sign-in’s token is used for its one step, and the page’s own t
   assert.ok(sent.every(r => !r[1].includes('fresh') && !r[3].includes('fresh')))
   await assert.rejects(createVideoApi({ tokenProvider: async () => 'page' }).films(id).signInAgain())
 })
+test('seconds in a row are said once', () => {
+  const frame = (number, over) => ({ field: 'frame', number, language: null, category: 'violence', level: 4, ...over })
+  const t = checkText({ state: 'refused', findings: [frame(1), frame(2), frame(2), frame(3), frame(9), frame(3, { category: 'hate', level: 2 })] })
+  assert.match(t, /^Held back by the content check\. Picture from 0:00 to 0:02: violence, medium\. Picture at 0:08: violence, medium\. Picture at 0:02: hate, low\. It cannot/)
+})

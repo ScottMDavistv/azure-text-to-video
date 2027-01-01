@@ -70,6 +70,7 @@ def main():
                     break
                 page.wait_for_timeout(500)
             assert len(saved) == 1, saved                                                                  # only now, and once
+            expect(page.get_by_role("heading", name="Kites in the wind")).to_be_visible(timeout=90000)      # the name comes after the check
 
             says("violence")
             go(page, "Add a logo")
@@ -80,7 +81,7 @@ def main():
             version = page.get_by_role("region", name="Versions of this video").get_by_role("button", name="Logo")
             expect(version).to_be_visible(timeout=120000)
             version.click()
-            expect(player).to_contain_text("Held back by the content check. Picture at 0:00: violence, medium.", timeout=120000)
+            expect(player).to_contain_text("Held back by the content check. Picture from 0:00 to 0:19: violence, medium.", timeout=120000)
             expect(player.locator("video")).to_have_count(0)
             expect(player.get_by_role("button", name="Check again")).to_have_count(0)
             expect(page.get_by_role("button", name="Download video")).to_be_disabled()

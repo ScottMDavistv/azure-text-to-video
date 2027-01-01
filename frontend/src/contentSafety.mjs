@@ -4,13 +4,25 @@ import { LANGUAGES } from './filmVersions.mjs'
 const CATEGORY = { sexual: 'sexual content', hate: 'hate', self_harm: 'self-harm', violence: 'violence' }, LEVEL = { 2: 'low', 4: 'medium', 6: 'high' }
 export const SAFETY_CODES = Object.freeze(['content_refused', 'content_unchecked', 'safety_unavailable', 'safety_limit_reached'])
 const at = n => `${Math.floor((n - 1) / 60)}:${String((n - 1) % 60).padStart(2, '0')}`
-const place = r => r?.field === 'frame' ? (Number.isInteger(r.number) ? `Picture at ${at(r.number)}` : 'A picture') : r?.field === 'sound' ? (r.language ? `Sound, ${LANGUAGES[r.language]}` : 'Sound') : r?.field === 'look' ? 'Look and style' : r?.field === 'shot' ? `Shot ${r.number}, the prompt` : r?.field === 'picture' ? `Shot ${r.number}, a reference image`
+const place = r => r?.field === 'frame' ? (Number.isInteger(r.number) ? r.to > r.number ? `Picture from ${at(r.number)} to ${at(r.to)}` : `Picture at ${at(r.number)}` : 'A picture') : r?.field === 'sound' ? (r.language ? `Sound, ${LANGUAGES[r.language]}` : 'Sound') : r?.field === 'look' ? 'Look and style' : r?.field === 'shot' ? `Shot ${r.number}, the prompt` : r?.field === 'picture' ? `Shot ${r.number}, a reference image`
   : r?.field === 'description' ? 'Your description' : r?.field === 'line' ? `${LANGUAGES[r.language] ?? 'The script'}${Number.isInteger(r.number) ? `, line ${r.number}` : ''}` : null
+
+/** Seconds in a row with the same category and level are one finding: "Picture from 0:07 to 0:12". */
+function runs(where) {
+  const out = [], open = new Map()
+  for (const r of where) {
+    if (r?.field !== 'frame' || !Number.isInteger(r.number)) { out.push(r); continue }
+    const key = r.category + r.level, last = open.get(key)
+    if (last && (r.number === last.to + 1 || r.number === last.to)) last.to = r.number
+    else { const mine = { ...r, to: r.number }; open.set(key, mine); out.push(mine) }
+  }
+  return out
+}
 
 /** Each field once, with its worst finding, in the order they came. */
 function fields(where) {
   const out = new Map()
-  for (const r of Array.isArray(where) ? where : []) {
+  for (const r of runs(Array.isArray(where) ? where : [])) {
     const at = place(r)
     if (at && (!out.has(at) || (r.level ?? 0) > (out.get(at).level ?? 0))) out.set(at, r)
   }

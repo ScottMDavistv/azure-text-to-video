@@ -148,8 +148,8 @@ export function StudioPages(parts: StudioExtras & {
   const held = useCallback((id: string) => hasFilms && versions.off !== true && (versions.versions === null || (safety && !mayBeSeen(checks.get(id)))), [hasFilms, versions, safety, checks])
   const describing = useRef<ReturnType<typeof createDescriptions> | null>(null)
   useEffect(() => {
-    if (ready && versions.versions) describing.current?.feed(ready.split(','), versions.versions, () => watch.current?.refresh())
-  }, [ready, versions.versions])
+    if (ready && versions.versions) describing.current?.feed(ready.split(',').filter(id => !held(id)), versions.versions, () => watch.current?.refresh())
+  }, [ready, versions.versions, held])
 
   useEffect(() => {
     const mine = createPlayer({ publish: setPlayer, describe: versionProblem })
