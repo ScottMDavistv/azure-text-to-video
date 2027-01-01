@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { checkText, createFilmChecks, mayBeSeen, readFilmCheck, safetyText } from '../src/contentSafety.mjs'
+import { checkText, createFilmChecks, heldItems, mayBeSeen, readFilmCheck, safetyText } from '../src/contentSafety.mjs'
 import { createAutoDownload, versionProblem } from '../src/filmVersions.mjs'
 import { createVideoApi, VideoApiError } from '../src/secureJourney.mjs'
 
@@ -66,4 +66,22 @@ test('what is held back does not download by itself, and is not forgotten', asyn
   assert.deepEqual([claimed, saved], [[], []])
   await auto.offer('build', [{ id: 'x', name: 'x', held: false, get: async () => 1 }])
   assert.deepEqual(saved, ['x'])
+})
+test('only what the server lets go of is offered, by the place a person sees', () => {
+  const a = 'a'.repeat(64), b = 'b'.repeat(64), c = refusal('content_refused', [row({ item: a, kind: 'text' }), row({ item: b, kind: 'text' }), row({ item: a, kind: 'text' }), row({ number: 4 }), row({ number: 5, item: a, kind: 'text' }), row({ number: 5, level: 6 })])
+  assert.deepEqual(heldItems(c), [{ place: 'Shot 3, the prompt', items: [{ kind: 'text', item: a }, { kind: 'text', item: b }] }])
+  for (const other of [null, refusal('content_unchecked', [row({ item: a, kind: 'text' })]), refusal('content_refused', [row({ item: 'x', kind: 'text' })]), refusal('content_refused')]) assert.deepEqual(heldItems(other), [])
+})
+test('the new sign-in’s token is used for its one step, and the page’s own token for the rest', async () => {
+  const id = '00000000-0000-4000-8000-000000000001', item = 'c'.repeat(64), sent = []
+  const api = createVideoApi({ tokenProvider: async () => 'page', freshTokenProvider: async () => 'fresh', fetcher: async (url, o) => {
+    sent.push([o.method, url.split('/').slice(3).join('/'), o.headers.Authorization, o.body ?? ''])
+    return new Response(JSON.stringify(url.endsWith('viewings') ? { viewing_id: id, item, ends_at: '2027-01-01T00:00:00+00:00' } : { item, released: true }), { status: 200, headers: { 'content-type': 'application/json' } }) } }).films(id)
+  const fresh = await api.signInAgain()
+  await api.releaseItem({ kind: 'text', item, reason: 'a kite' }, fresh)
+  await api.beginViewing(id, null, item, fresh)
+  await api.releaseFilm(id, item, 'a kite', fresh)
+  assert.deepEqual(sent.map(r => r.slice(0, 3)), [['POST', 'content-overrides', 'Bearer fresh'], ['POST', 'film-viewings', 'Bearer fresh'], ['POST', `film-viewings/${id}/release`, 'Bearer fresh']])
+  assert.ok(sent.every(r => !r[1].includes('fresh') && !r[3].includes('fresh')))
+  await assert.rejects(createVideoApi({ tokenProvider: async () => 'page' }).films(id).signInAgain())
 })

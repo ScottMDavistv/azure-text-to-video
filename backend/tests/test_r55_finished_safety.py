@@ -22,7 +22,7 @@ SPOKEN = json.dumps({"durationMilliseconds": 5000, "combinedPhrases": [{"text": 
 def on(studio, monkeypatch):  # noqa: F811
     st = studio
     st.azure_safe, st.words = Azure({"Violence": 4}), lambda sound, language: "a kite"
-    store, conf = cs.Store(st.table, clock=st.s.clock), {**cs.settings(ENV), "read": st.s.clock(), "daily": 10**8}
+    store, conf = cs.Store(st.table, clock=st.s.clock), {**cs.settings({**ENV, "STUDIO_SAFETY_OVERRIDE": "1"}), "read": st.s.clock(), "daily": 10**8}
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
         monkeypatch.setitem(st.env, k, v)

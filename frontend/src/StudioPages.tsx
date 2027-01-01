@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
 import { checkText, createFilmChecks, mayBeSeen } from './contentSafety.mjs'
+import { StudioReleaseFilm } from './StudioRelease'
 import type { FilmCheck, FilmChecks } from './contentSafety.mjs'
 import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, shownVersions, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
@@ -373,7 +374,9 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
             : blocked && canPlay ? <p>{check?.state === 'refused' ? 'Held back' : check?.state === 'unchecked' ? 'Could not be checked' : 'Being checked'}</p>
             : canPlay ? <button type="button" className="primary" onClick={() => start(version, code)}>Play</button> : <p>Playing is not turned on.</p>}</div>}
         {checks && checkText(check) && <p role="status">{checkText(check)}</p>}
-        {check?.state === 'unchecked' && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
+        {check?.state === 'refused' && !!check.mayRelease?.length && films && <StudioReleaseFilm key={version?.id ?? id} films={films} quote={id} version={version?.id ?? null} files={check.mayRelease} onReleased={() => checkAgain(version?.id ?? id)} />}
+        {check?.state === 'refused' && check.incomplete && <p className="muted">A part of it could not be checked, so it cannot be released. Checking again renders nothing.</p>}
+        {(check?.state === 'unchecked' || check?.incomplete) && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
         {showing?.notice && <p role="alert">{showing.notice}</p>}
         {code && <div className="studio-choices">
           <label>Voice{' '}<select value={code} onChange={event => { const c = event.target.value as Language; setLanguage(c); if (!closed) start(version, c) }}>

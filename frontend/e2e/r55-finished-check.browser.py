@@ -30,8 +30,18 @@ def main():
             saved = []
             page.on("download", lambda d: saved.append(d.suggested_filename))
             assert says("down") == 200
-            page.get_by_label("Paste shot prompts (one per line)").fill("A red kite\nA blue kite")
+            page.get_by_label("Paste shot prompts (one per line)").fill("A red kite\nA synthetic-unsafe-words kite")
             page.get_by_role("button", name="Add pasted shots").click()
+            page.get_by_role("button", name="Get exact quote").click()
+            refusal = page.get_by_text("Not allowed by the content check. Shot 2, the prompt: violence, medium.")
+            expect(refusal).to_be_visible(timeout=30000)
+            page.get_by_text("This is a false alarm", exact=True).click()
+            let_go = page.get_by_role("button", name="Sign in again and release")
+            expect(let_go).to_be_disabled()                                                                 # no reason, no release
+            page.get_by_label("Why this is a false alarm").fill("A kite in a film about kites.")
+            picture(page, "29-false-alarm")
+            let_go.click()
+            expect(page.get_by_text("Released. Try again.")).to_be_visible()
             page.get_by_role("button", name="Get exact quote").click()
             build = page.get_by_role("button", name="Build Video")
             expect(build).to_be_enabled(timeout=30000)
@@ -75,10 +85,19 @@ def main():
             expect(player.get_by_role("button", name="Check again")).to_have_count(0)
             expect(page.get_by_role("button", name="Download video")).to_be_disabled()
             picture(page, "32-held-back")
+            page.get_by_role("button", name="Sign in again and look at it").click()
+            expect(page.get_by_label("Held-back video, private look")).to_be_visible(timeout=60000)
+            expect(page.get_by_role("button", name="Download video")).to_be_disabled()
+            picture(page, "33-private-look")
+            page.get_by_label("Why this is a false alarm").fill("Only kites.")
+            page.get_by_role("button", name="Sign in again and release this video").click()
+            expect(player).to_contain_text("The content check held this back, and the administrator released it.", timeout=60000)
+            picture(page, "34-released")
+            expect(page.get_by_role("button", name="Download video")).to_be_enabled()
             page.get_by_role("button", name="Original").click()                                            # the original has passed and plays
             page.wait_for_function("document.querySelector('video')?.readyState >= 1", timeout=30000)
             page.wait_for_timeout(2000)
-            assert len(saved) == 1, saved
+            assert len(saved) == 2, saved                                                                  # the released one comes by itself, once
             browser.close()
         print("OK")
     finally:

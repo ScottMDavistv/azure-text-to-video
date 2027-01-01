@@ -267,8 +267,8 @@ def receipt(name, d, sent):
     if name == "lv-film-check":
         may = d.get("may_release", [])
         _need(type(may) is list and len(may) <= 20 and all(type(m) is dict and set(m) == {"item", "language"} and _sha(m["item"]) and (m["language"] is None or _language(m["language"])) for m in may)
-              and ("may_release" not in d or d["state"] == "refused"))
-        _need(set(d) - {"may_release"} == {"quote_id", "version_id", "state", "findings"} and (d["quote_id"], d["version_id"]) == (sent["quote_id"], sent["version_id"])
+              and (("may_release" in d) == ("incomplete" in d)) and ("may_release" not in d or d["state"] == "refused") and type(d.get("incomplete", False)) is bool)
+        _need(set(d) - {"may_release", "incomplete"} == {"quote_id", "version_id", "state", "findings"} and (d["quote_id"], d["version_id"]) == (sent["quote_id"], sent["version_id"])
               and d["state"] in ("before", "checking", "passed", "released", "refused", "unchecked") and type(d["findings"]) is list and len(d["findings"]) <= 800
               and bool(d["findings"]) == (d["state"] == "refused") and all(map(_finding, d["findings"])))
         return {**d, "findings": d["findings"][:60]}

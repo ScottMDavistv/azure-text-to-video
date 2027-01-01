@@ -17,6 +17,20 @@ function fields(where) {
   return [...out]
 }
 
+/** R259: the refused texts and pictures that the server lets ADMIN release, by the place a person sees. */
+export function heldItems(cause) {
+  const out = new Map()
+  for (const r of cause?.code === 'content_refused' && Array.isArray(cause.where) ? cause.where : []) {
+    const at = place(r)
+    if (!at || !/^[0-9a-f]{64}$/.test(r.item ?? '') || !['text', 'image'].includes(r.kind)) continue
+    const have = out.get(at) ?? []
+    if (!have.some(x => x.item === r.item)) out.set(at, [...have, { kind: r.kind, item: r.item }])
+  }
+  // a place with anything that cannot be released stays refused, so releasing the rest would not help
+  for (const r of cause?.where ?? []) if (!r.item) out.delete(place(r))
+  return [...out].map(([at, items]) => ({ place: at, items }))
+}
+
 /** The message for a refusal of the content check, or null when it is about something else. */
 export function safetyText(cause) {
   const found = fields(cause?.where), named = found.slice(0, 12), more = found.length > named.length ? ` And ${found.length - named.length} more.` : ''
@@ -37,8 +51,8 @@ export function safetyText(cause) {
 // ---- finished videos (R197 to R199): Studio asks for the check by itself and shows where it is
 const STATES = ['before', 'checking', 'passed', 'released', 'refused', 'unchecked'], FREE = ['before', 'passed', 'released']
 export function readFilmCheck(d, quoteId, versionId) {
-  if (d?.quote_id !== quoteId || (d.version_id ?? null) !== versionId || !STATES.includes(d.state) || !Array.isArray(d.findings) || !d.findings.every(r => place(r) && CATEGORY[r.category] && LEVEL[r.level])) throw new Error('The answer could not be read.')
-  return { state: d.state, findings: d.findings }
+  if (d?.quote_id !== quoteId || (d.version_id ?? null) !== versionId || !STATES.includes(d.state) || !Array.isArray(d.findings) || !(d.may_release ?? []).every(m => /^[0-9a-f]{64}$/.test(m?.item ?? '')) || !d.findings.every(r => place(r) && CATEGORY[r.category] && LEVEL[r.level])) throw new Error('The answer could not be read.')
+  return { state: d.state, findings: d.findings, mayRelease: d.may_release ?? [], incomplete: d.incomplete === true }
 }
 /** May it be played and saved? Without an answer: no. */
 export const mayBeSeen = check => FREE.includes(check?.state)
@@ -72,7 +86,7 @@ export function createFilmChecks({ check, publish, setTimer = (f, ms) => setTime
       let got
       try { got = await check(x.quote, x.version, again, task.signal) } catch { got = { state: 'waiting', findings: [] }; if (again) ask.add(x.key) }
       if (closed) return
-      if (known.get(x.key)?.state !== got.state) { known.set(x.key, got); publish(new Map(known)) }
+      if (JSON.stringify(known.get(x.key)) !== JSON.stringify(got)) { known.set(x.key, got); publish(new Map(known)) }
     }
     busy = false
     if (more) { more = false; void run() } else if (items.some(open)) timer = setTimer(function tick() { if (visible()) void run(); else timer = setTimer(tick, wait) }, wait)

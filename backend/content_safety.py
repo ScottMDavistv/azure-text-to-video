@@ -40,9 +40,9 @@ PASSED, REFUSED, UNCHECKED = "passed", "refused", "unchecked"
 class SafetyRefused(Exception):
     """A fixed code and where: [{"field", "number", "category", "level"}]. Never the words themselves."""
 
-    def __init__(self, code, where=()):
+    def __init__(self, code, where=(), *, gap=False):
         super().__init__(code)
-        self.where = list(where)
+        self.where, self.gap = list(where), gap                  # gap: beside the refusal, something could not be checked
 
 
 class NoAnswer(Exception):
@@ -182,6 +182,10 @@ def _worst(findings):
     return {c: max([f["level"] for f in findings if f["category"] == SHOWN[c]], default=0) for c in CATEGORIES}
 
 
+def final(verdict):
+    return verdict.get("state") == PASSED or (verdict.get("state") == REFUSED and verdict.get("whole") is True)
+
+
 class Store:
     """Decisions and the day's money, in the table of the finished-video versions, in a partition of their own."""
 
@@ -262,14 +266,17 @@ class Store:
         except (KeyError, TypeError):
             return None
 
-    def keep_verdict(self, project, sha, state, findings=()):
-        """Passed and refused are final. Only "could not be checked" may be followed by another look. Returns what counts."""
-        key = f"file:{project}:{POLICY}:{sha}"
+    def keep_verdict(self, project, sha, state, findings=(), *, whole=True):
+        """Passed is final, and refused when everything was checked. Otherwise another look may follow, and what was refused
+        once stays refused. Returns what counts."""
+        key, worst = f"file:{project}:{POLICY}:{sha}", _worst(findings)
         for _ in range(8):
             have, etag = self._read(key)
-            if have is not None and have.get("state") in (PASSED, REFUSED):
+            if have is not None and final(have):
                 return have["state"]
-            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "worst": _worst(findings), "at": self.clock().isoformat()}, etag):
+            if have is not None and have.get("state") == REFUSED:
+                state, findings, worst = REFUSED, findings or have["findings"], {c: max(worst[c], have["worst"][c]) for c in CATEGORIES}
+            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "worst": worst, "whole": whole, "at": self.clock().isoformat()}, etag):
                 return state
         raise SafetyRefused("safety_unavailable")
 
@@ -278,7 +285,7 @@ class Store:
         have = self.verdict(project, sha)
         if have is None or have["state"] != REFUSED:
             return None
-        found = have["worst"] if "worst" in have else None
+        found = have.get("worst") if final(have) else None             # a part that could not be checked is never released
         return found if found is not None and overridable(found) else None
 
     def release(self, project, sha, *, who, reason):
@@ -402,7 +409,7 @@ def check(items, *, project, store, client, conf, ask=True):
         elif judged(have)[0] == REFUSED and not (overridable(have) and store.item_released(project, item.kind, item.sha)):
             refused.append(_named(item, judged(have)[1], conf.get("override", False) and overridable(have)))
     if refused:
-        raise SafetyRefused("content_refused", refused)
+        raise SafetyRefused("content_refused", refused, gap=bool(unchecked))
     if unchecked:
         raise SafetyRefused("content_unchecked", unchecked)
 
@@ -477,11 +484,11 @@ def look_at(sha, frames, sound, seconds, language, *, project, store, client, co
     words. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
     unchecked if anything could not be checked."""
     have = store.verdict(project, sha)
-    if have is not None and have["state"] in (PASSED, REFUSED):
+    if have is not None and final(have):
         return have["state"]
     if not frames or len(frames) > MOST_FRAMES:
         raise SafetyRefused("safety_unavailable")
-    findings, gap = [], False
+    findings, gap, conf = [], False, {**conf, "override": False}     # a file is released as a whole, never one second of it
 
     def part(items):
         nonlocal gap
@@ -491,7 +498,7 @@ def look_at(sha, frames, sound, seconds, language, *, project, store, client, co
             if str(no) not in ("content_refused", "content_unchecked"):
                 raise
             findings.extend(no.where if str(no) == "content_refused" else [])
-            gap = gap or str(no) == "content_unchecked"
+            gap = gap or no.gap or str(no) == "content_unchecked"
     part([Item("frame", at + 1, jpeg) for at, jpeg in frames])
     try:
         if language is not None and language not in HEARD:
@@ -502,4 +509,4 @@ def look_at(sha, frames, sound, seconds, language, *, project, store, client, co
             part([Item("sound", None, words, language)])
     except NoAnswer:
         gap = True
-    return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings)
+    return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings, whole=not gap)

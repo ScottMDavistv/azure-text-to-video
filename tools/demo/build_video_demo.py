@@ -66,14 +66,22 @@ def content_check(films, patch):
     import content_safety as cs
     import long_video_routes as lv
     import test_r55_content_safety as made
-    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000"}
+    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000", "STUDIO_SAFETY_OVERRIDE": "1"}
     for k, v in env.items():
         patch.setenv(k, v)
     films.env.update(env)
     azure, conf = made.Azure(), cs.settings(env)
     store, client = cs.Store(films.table, clock=films.s.clock), cs.Client(conf, lambda: "synthetic", azure)
     patch.setattr(lv, "_safety", lambda project: (store, client, conf))
-    films.says = "fine"
+    films.says, films.fresh = "fine", 0
+    import fresh_sign_in
+
+    def proven(project, headers):
+        if films.fresh < 1:
+            raise fresh_sign_in.NotFresh("sign_in_not_new")
+        films.fresh -= 1
+        return films.s.bearers[headers["authorization"]]
+    patch.setattr(fresh_sign_in, "proven", proven)
 
     def inspect(project, sha, frames, sound, seconds, language):
         azure.broken = (503, b"") if films.says == "down" else None
@@ -135,9 +143,12 @@ class Demo:
         if method == "POST" and path in ("/projects/demo-check-fine", "/projects/demo-check-down", "/projects/demo-check-violence"):
             self.films.says = path.rpartition("-")[2]                 # what the next look at a finished video finds
             return reply({"ok": True})
+        if (method, path) == ("POST", "/projects/demo-sign-in-again"):
+            self.films.fresh = 2                                       # a shot's prompt is checked alone and with the shared look
+            return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and "/content-overrides" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -158,8 +169,8 @@ class Demo:
         if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
             detail = got.json().get("detail")
             code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
-            return json.dumps({"detail": gateway.REFUSED, **({k: detail[k] for k in ("code", "line", "shot") if k in detail} if code else {})}).encode()
-        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path):
+            return json.dumps({"detail": gateway.REFUSED, **({k: detail[k] for k in ("code", "line", "shot") if k in detail} if code else {}), **(gateway._where(detail.get("where")) if code in ("content_refused", "content_unchecked") else {})}).encode()
+        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path) or versions.VIEWING.pattern.fullmatch(path):
             return got.content
         doc = got.json()
         if method == "GET":

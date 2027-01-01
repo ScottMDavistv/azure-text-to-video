@@ -28,3 +28,10 @@ export async function acquireLedgerOwnerToken() {
   if (!answer.ok) throw new Error('The demo sign-in did not answer')
   return { accessToken: (await answer.json()).token }
 }
+export const apiScopes = ['demo']
+/** 5.5 (R259): the demo server counts every new sign-in; each one is good for one check. */
+export async function signInAgain() {
+  if (!current) throw new Error('Sign in first')
+  await fetch('/projects/demo-sign-in-again', { method: 'POST' })
+  return { account: current, accessToken: 'fixture-owner', fromCache: false }
+}
