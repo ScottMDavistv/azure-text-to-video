@@ -77,7 +77,7 @@ class Shell:
     def __call__(self, before, *flags):
         (self.at / "state.json").write_text(json.dumps({**before, "reads": 0}))
         got = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-File", str(SCRIPT), *flags], capture_output=True, text=True, timeout=120, check=False, cwd=self.at,
-                             env={**os.environ, "PATH": f"{self.at}{os.pathsep}{os.environ['PATH']}", "AZ_STATE": str(self.at / "state.json"), "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1"})
+                             env={**os.environ, "PATH": f"{self.at}{os.pathsep}{os.environ['PATH']}", "AZ_STATE": str(self.at / "state.json"), "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1"})
         return got.returncode, json.loads((self.at / "state.json").read_text()), got.stdout + got.stderr
 
     def file(self, kind):
