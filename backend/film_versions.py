@@ -50,14 +50,17 @@ from uuid import UUID
 PARTITION = "film-versions-v1"
 INTENT, APPROVED, EXPIRED, READY, FAILED = "intent", "approved", "expired", "ready", "failed"
 FINAL = frozenset({EXPIRED, READY, FAILED})
-KINDS = frozenset({"film", "stills", "voice", "words"})
+KINDS = frozenset({"film", "stills", "voice", "words", "one"})      # "one" (5.5, R243): a finished voice-over's languages in one file
 LOOKS = frozenset({"stills", "words"})        # previews and suggestions: they have a smaller daily limit of their own
 INTENT_FOR = timedelta(minutes=15)
 SURE = timedelta(seconds=60)                   # far longer than one table request can live
-MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2}
+MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2, "one": 2}
 RUN_SECONDS = 900                              # one run's fixed longest time; the deployment sets the same limit
 LEASE = timedelta(seconds=RUN_SECONDS + 120)
 MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024}          # stills travel inside one answer
+MAX_ONE = 500 * 1024 * 1024                    # the one file must also pass the download's own limit
+JOB_DISK = 7 * 1024 * 1024 * 1024              # of the 8 GiB that Azure gives a job with 2 CPU
+SPARE_DISK = 64 * 1024 * 1024
 MAX_DOC = 30_000                               # one table property holds 32K characters
 PAGE = 200
 
@@ -106,12 +109,43 @@ def services(env):
 
 def output_room(kind, base, settings):
     """The most one run may store. A voice-over copies the picture, so its size is known; a logo encodes it again."""
+    if kind == "one":
+        return one_file_room(kind, base, settings)
     if kind != "voice":
         return MAX_OUTPUT[kind]
     picture = MAX_OUTPUT["film"] if settings.get("logo") else base["size_bytes"]
-    sound = len(settings["voice"]["languages"]) * (base["seconds"] * 20_000 + 2 * 1024 * 1024)
-    # 5.5: the one file holds the picture once and every language's sound and captions
-    return len(settings["voice"]["languages"]) * picture + sound + (picture + sound if settings["voice"].get("together") else 0)
+    return len(settings["voice"]["languages"]) * picture + _sounds(base, settings["voice"]["languages"]) + one_file_room(kind, base, settings)
+
+
+def _sounds(base, languages):
+    return len(languages) * (base["seconds"] * 20_000 + 2 * 1024 * 1024)
+
+
+def one_file_room(kind, base, settings):
+    """5.5: the most the one file can take: the picture once, and every language's sound and captions. 0: there is none."""
+    if kind == "one":
+        picture, languages = max(f["size_bytes"] for f in settings["one"]["files"]), settings["one"]["languages"]
+    elif kind == "voice" and settings["voice"].get("together"):
+        picture, languages = MAX_OUTPUT["film"] if settings.get("logo") else base["size_bytes"], settings["voice"]["languages"]
+    else:
+        return 0
+    return picture + _sounds(base, languages)
+
+
+def disk_needed(kind, base, settings):
+    """The most one run has on its disk at one time."""
+    room = output_room(kind, base, settings) + SPARE_DISK
+    if kind == "one":
+        return room + sum(f["size_bytes"] for f in settings["one"]["files"])
+    # a voice-over also needs its raw sound, the film with a logo, and one language's mix
+    return base["size_bytes"] + room + (base["seconds"] * 48_000 * 8 + MAX_OUTPUT["film"] * bool(settings.get("logo")) if kind == "voice" else 0)
+
+
+def one_file_fits(kind, base, settings):
+    """5.5, before anything is paid: the one file passes the download's limit, and a run has the disk for it."""
+    room = one_file_room(kind, base, settings)
+    _need(room <= MAX_ONE, "one_file_too_large")
+    _need(not room or disk_needed(kind, base, settings) <= JOB_DISK, "not_enough_disk")
 
 
 class Limits:
@@ -331,6 +365,10 @@ class Store:
         doc = self.get(version_id)
         _need(doc is not None and (doc["project"], doc["owner"]) == (project, owner), "version_missing")
         return doc
+
+    def room_for(self, project, limits, kind, base, settings):
+        """Said before anything is paid. ``approve`` decides it again, in the same transaction that holds the room."""
+        _need(self._budget(project)[0]["stored"] + MAX_RUNS[kind] * output_room(kind, base, settings) <= limits.storage, "storage_full")
 
     def listed(self, project, owner):
         from azure.core.exceptions import AzureError

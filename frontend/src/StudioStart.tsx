@@ -4,10 +4,11 @@ import './StudioStart.css'
 const SLOW_MS = 8000
 
 /** 5.4.2: what Studio shows before a project is open. It starts nothing and has no form. */
-export default function StudioStart({ signedIn, projects, failed, retry, open }: {
+export default function StudioStart({ signedIn, projects, failed, waking = false, retry, open }: {
   signedIn: boolean
   projects: { id: string; name: string }[] | null
   failed: boolean
+  waking?: boolean
   retry: () => void
   open: (id: string) => void
 }) {
@@ -21,7 +22,7 @@ export default function StudioStart({ signedIn, projects, failed, retry, open }:
         <h1 id="studio-start-title">Your projects could not be loaded</h1>
         <p role="alert">Nothing was changed. Your videos are not affected.</p>
         <button type="button" className="primary" onClick={retry}>Try again</button>
-      </> : projects === null ? <Opening /> : !projects.length ? <>
+      </> : projects === null ? <Opening waking={waking} /> : !projects.length ? <>
         <h1 id="studio-start-title">No project for this account</h1>
         <p>Sign in with another account, or ask the owner of the project for access.</p>
       </> : <>
@@ -33,14 +34,14 @@ export default function StudioStart({ signedIn, projects, failed, retry, open }:
   )
 }
 
-function Opening() {
+function Opening({ waking }: { waking: boolean }) {
   const [slow, setSlow] = useState(false)
   useEffect(() => {
     const timer = window.setTimeout(() => setSlow(true), SLOW_MS)
     return () => window.clearTimeout(timer)
   }, [])
   return <>
-    <h1 id="studio-start-title">Opening your project…</h1>
-    <p role="status">{slow ? 'The server was asleep and is starting. This can take up to a minute.' : 'One moment.'}</p>
+    <h1 id="studio-start-title">{waking || slow ? 'Waking up…' : 'Opening your project…'}</h1>
+    <p role="status">{waking || slow ? 'Studio was asleep and is starting. This usually takes about a minute. The page goes on by itself.' : 'One moment.'}</p>
   </>
 }

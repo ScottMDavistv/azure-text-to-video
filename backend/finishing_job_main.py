@@ -30,13 +30,12 @@ SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS
             "STUDIO_VERSIONS_CONTAINER", "STUDIO_FINISHING_QUEUE")
 FORBIDDEN = ("FAL_KEY", "FAL_API_KEY", "LEDGER_WRITER_URL", "STUDIO_FAL_VAULT_NAME")
 _CHUNK = 2 * 1024 * 1024
-SPARE_DISK = 64 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
 WORK_SECONDS = fv.RUN_SECONDS - 60                          # of one start; the deployment ends it at RUN_SECONDS
 AT_ONCE = 32                                                # Azure's most for one look at the queue
 LAST_SECONDS = 30                                           # past the working time, only for the last write of a result that is stored
 # a message starts only with this much left of the start's one fixed end, the first one too; a kind that could not be read needs the most
-TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600, "unknown": 600, "invalid": 0}
+TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600, "one": 600, "unknown": 600, "invalid": 0}
 HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
 
 
@@ -140,7 +139,7 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     alone = room // (len(chosen["languages"]) + bool(chosen.get("together")))          # the most for one language's file
     for row in chosen["languages"]:
         code = row["language"]
-        parts = [[sound.trimmed(services.speak(s, code, row["voice"])) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
+        parts = [[sound.trimmed(services.speak(s, code, row["voice"], *([chosen["tone"]] if "tone" in chosen else []))) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
 
         def again(n, speed, parts=parts):
             sooner = [sound.faster(p, speed, root=root, deadline=deadline) for p in parts[n - 1]]
@@ -171,13 +170,35 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     if bad:
         raise voice.VoiceRefused("line_too_long", lines=bad)
     if chosen.get("together"):
-        made.append((one.together(whole_ones, root=root, max_bytes=room, deadline=deadline), "video/mp4"))
+        made.append((one.together(whole_ones, root=root, max_bytes=min(fv.one_file_room("voice", base, version["settings"]), fv.MAX_ONE), deadline=deadline), "video/mp4"))
     if sum(p.stat().st_size for p, _ in made) > room:
         raise fm.MediaRefused("version_unexpected", step="size")
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
 
 
-def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
+def _one(version, source, outputs, *, root, deadline, room, keep):
+    """5.5 (R243): a finished voice-over's own files in one file. They are read under the fingerprints that were approved and
+    copied; a missing or changed one ends the work. Nothing here can speak, translate or ask Fal."""
+    want = version["settings"]["one"]
+    try:
+        v = source(want["from"])
+    except fv.VersionRefused:
+        raise fm.MediaRefused("film_changed") from None
+    if (v["state"], v["kind"], v["base"]) != (fv.READY, "voice", version["base"]):
+        raise fm.MediaRefused("film_changed")
+    kept = {f["name"]: f for f in v["receipt"]["files"]}
+    for f in want["files"]:
+        have = kept.get(f["name"])
+        if have is None or any(have[k] != f[k] for k in f):
+            raise fm.MediaRefused("film_changed")
+        _film(outputs, {"size_bytes": f["size_bytes"], "sha256": f["sha256"], "blob_key": have["key"], "blob_etag": have["etag"]}, root / f["name"])
+    parts = [(c, root / f"voice-{c}.mp4", root / f"captions-{c}.srt" if want["captions"] else None) for c in want["languages"]]
+    if len({sound.picture(p, root=root, deadline=deadline) for _, p, _ in parts}) != 1:
+        raise fm.MediaRefused("version_unexpected", step="picture")
+    return [keep(one.together(parts, root=root, max_bytes=min(room, fv.MAX_ONE), deadline=deadline), "video/mp4")]
+
+
+def make(version, *, films, uploads, outputs, deadline, source=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
     version; asked right before every file is stored. ``check``: raises after a Stop or when it is too late; asked right
     before every paid call. ``go``: the same for the time alone, with nothing to read."""
@@ -203,10 +224,10 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, servi
     room = fv.output_room(version["kind"], base, wanted)
     with tempfile.TemporaryDirectory(prefix="film-version-") as work:
         root = Path(work)
-        # a voice-over also needs its raw sound, the film with a logo, and one language's mix on the disk
-        free = base["size_bytes"] + room + SPARE_DISK + (base["seconds"] * voice.RATE * 8 + fv.MAX_OUTPUT["film"] * bool(logo) if spoken else 0)
-        if shutil.disk_usage(work).free < free:
+        if shutil.disk_usage(work).free < fv.disk_needed(version["kind"], base, wanted):
             raise TryAgain("not_enough_disk")
+        if version["kind"] == "one":
+            return {"files": _one(version, source, outputs, root=root, deadline=deadline, room=room, keep=keep)}, None
         if words:
             path = root / "words.json"
             path.write_text(json.dumps(film_words.do(words, script, base["seconds"], called), ensure_ascii=False), encoding="utf-8")
@@ -289,7 +310,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             try:
                 check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
-                                      mine=mine, services=services, check=check, go=go)
+                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, check=check, go=go)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version), in_time=last)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 if str(refused) == "took_too_long" and not whole:

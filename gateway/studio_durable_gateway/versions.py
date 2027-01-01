@@ -39,14 +39,16 @@ REASONS = frozenset({
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
-    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped"})
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped",
+    "one_file_too_large", "one_file_there", "too_much_for_one_run", "not_enough_disk", "version_missing", "file_missing"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
 STATES = frozenset({"intent", "approved", "expired", "ready", "failed"})
-KINDS = ("film", "stills", "voice", "words")
+KINDS = ("film", "stills", "voice", "words", "one")
 LANGUAGES = ("en", "fr", "de", "it", "uk", "sv", "ja", "zh", "ko", "ar", "es")
 _VOICE = re.compile(r"[a-z]{2}-[A-Z]{2}-[A-Za-z]{2,30}(?:Neural|:DragonHDLatestNeural)")
+TONES = ("calm", "warm", "lively")
 MAX_TEXT = 40_000
 MAX_APPEARANCES = 12                 # as in the API: one for each shot of a two-minute film
 _SHOWN = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
@@ -97,7 +99,7 @@ def _lines(rows, languages=None):
 def _voice(d, *, billed=False):
     """``billed``: what the server made of a request. Only there may the one file (5.5) be named; nobody asks for it."""
     keys = {"language", "voice"} | ({"billed"} if billed else set())
-    return (type(d) is dict and set(d) - ({"together"} if billed else set()) == {"script", "languages", "scene_percent", "captions"} and d.get("together", True) is True and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
+    return (type(d) is dict and set(d) - ({"together", "tone"} if billed else {"tone"}) == {"script", "languages", "scene_percent", "captions"} and d.get("together", True) is True and d.get("tone", "calm") in TONES and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
             and type(d["languages"]) is list and 1 <= len(d["languages"]) <= len(LANGUAGES)
             and all(type(r) is dict and set(r) == keys and _language(r["language"]) and type(r["voice"]) is str and _VOICE.fullmatch(r["voice"]) is not None
                     and (not billed or _whole(r["billed"], 10**6)) for r in d["languages"]))
@@ -116,7 +118,7 @@ def _words(d, *, asked=True):
             and _whole(d["line"], 200) and d["line"] > 0 and _whole(d["characters"], MAX_TEXT))
 
 
-_PARTS = {"film": ({"logo"},), "stills": ({"logo"},), "voice": ({"voice"}, {"voice", "logo"}), "words": ({"words"},)}
+_PARTS = {"film": ({"logo"},), "stills": ({"logo"},), "voice": ({"voice"}, {"voice", "logo"}), "words": ({"words"},), "one": (set(),)}
 
 
 def payload_ok(name, d):
@@ -131,6 +133,10 @@ def payload_ok(name, d):
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
     keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro", "approve_before"} if name == "lv-version" else set())
+    if d.get("kind") == "one":                                  # 5.5: the finished voice-over it is made from, and nothing else
+        if not canonical_uuid(d.get("from")):
+            return False
+        keys.add("from")
     return (name in ("lv-version-preview", "lv-version") and set(d) == keys and type(d["kind"]) is str and d["kind"] in KINDS and bool(canonical_uuid(d["quote_id"]))
             and {k for k in ("logo", "voice", "words") if d[k] is not None} in _PARTS[d["kind"]]
             and (d["logo"] is None or (type(d["logo"]) is dict and set(d["logo"]) == {"image", "appearances"} and _sha(d["logo"]["image"]) and _appearances(d["logo"]["appearances"])))
@@ -143,7 +149,19 @@ def _logo(d):
     return d
 
 
+def _one(d):
+    """5.5: the one file of a finished voice-over: which one, its languages in order, and the fingerprints of its files."""
+    if type(d) is not dict or set(d) != {"from", "languages", "captions", "files"} or not canonical_uuid(d["from"]) or type(d["captions"]) is not bool \
+            or type(d["languages"]) is not list or not 1 <= len(d["languages"]) == len(set(map(str, d["languages"]))) or not all(map(_language, d["languages"])) or type(d["files"]) is not list:
+        return False
+    names = [f"voice-{c}.mp4" for c in d["languages"]] + [f"captions-{c}.srt" for c in d["languages"] if d["captions"]]
+    return all(type(f) is dict and set(f) == {"name", "size_bytes", "sha256"} and _whole(f["size_bytes"]) and _sha(f["sha256"]) for f in d["files"]) and [f["name"] for f in d["files"]] == names
+
+
 def _settings(d):
+    if type(d) is dict and "one" in d:                          # nothing paid can stand beside it
+        _need(set(d) == {"one"} and _one(d["one"]))
+        return d
     _need(type(d) is dict and set(d) - {"units", "services"} in ({"logo"}, {"voice"}, {"voice", "logo"}, {"words"}) and ("units" in d) == ("services" in d) == bool({"voice", "words"} & set(d)))
     if "logo" in d:
         _need(type(d["logo"]) is dict)
@@ -190,6 +208,7 @@ def _version(d):
           and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-(?:[1-9]|1[0-2])\.jpg|words\.json|voice-(?:[a-z]{2}|all)\.mp4|captions-[a-z]{2}\.(?:vtt|srt)", f["name"])
                   and f["type"] in ("video/mp4", "image/jpeg", "application/json", "text/vtt", "application/x-subrip") and _whole(f["size_bytes"]) and _sha(f["sha256"]) for f in d["files"]))
     _settings(d["settings"])
+    _need(("one" in d["settings"]) == (d["kind"] == "one"))
     _notes(d["notes"])
     return d
 
@@ -237,7 +256,7 @@ def receipt(name, d, sent):
         _version(d)
         _need((d["version_id"], d["settings_digest"], d["maximum_micro"]) == (sent["version_id"], sent["settings_digest"], sent["maximum_micro"]))
     s, spoken = d["settings"], d["settings"].get("voice")
-    _need((d["kind"], d["quote_id"]) == (sent["kind"], sent["quote_id"]) and s.get("words") == sent["words"]
+    _need((d["kind"], d["quote_id"]) == (sent["kind"], sent["quote_id"]) and s.get("words") == sent["words"] and ("one" in s) == (d["kind"] == "one") and s.get("one", {}).get("from") == sent.get("from")
           and ({k: s["logo"][k] for k in ("image", "appearances")} if "logo" in s else None) == sent["logo"]
           and ({**{k: v for k, v in spoken.items() if k != "together"}, "languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]} if spoken else None) == sent["voice"])
     return d
@@ -248,11 +267,15 @@ def _hd(d):
     return type(d) is dict and all(_language(c) and type(v) is list and len(v) == 2 and all(type(n) is str and _VOICE.fullmatch(n) and ":" in n for n in v) for c, v in d.items())
 
 
+def _tones(d):
+    return type(d) is dict and all(_language(c) and type(v) is list and v and all(type(t) is str and t in TONES for t in v) and len(set(v)) == len(v) for c, v in d.items())
+
+
 def read(name, d):
     if name == "lv-services":
         return _services(d)
     if name == "lv-version-list":
-        _need(set(d) - {"hd_voices"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
+        _need(set(d) - {"hd_voices", "one_file", "prices", "tones"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and d.get("one_file", True) is True and _tones(d.get("tones", {})) and ("prices" not in d or (type(d["prices"]) is dict and set(d["prices"]) == {"film"} and _whole(d["prices"]["film"]))) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])
         for v in d["versions"]:
             _version(v)

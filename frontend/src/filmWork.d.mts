@@ -6,7 +6,7 @@ export function readLanguageFile(text: string): LanguageFile | null
 export function matchLanguages(file: LanguageFile, lines: DraftLine[], source: Language): Partial<Record<Language, string[]>>
 export function scriptOf(file: LanguageFile, source: Language): string | null
 export function writeLanguageFile(lines: DraftLine[], codes: readonly Language[]): string
-export type VoiceDraft = { script: string; lines: DraftLine[] | null; source: Language; chosen: readonly Language[]; approved: readonly Language[]; speaker: 'female' | 'male'; scene: number; captions: boolean
+export type VoiceDraft = { script: string; lines: DraftLine[] | null; source: Language; chosen: readonly Language[]; approved: readonly Language[]; speaker: 'female' | 'male'; tone?: '' | 'calm' | 'warm' | 'lively'; scene: number; captions: boolean
   task: VoiceTask | null }
 export type Asked = { source: [number | null, string][]; texts: Partial<Record<Language, string[]>> }
 export type VoiceTask = { id: string; to: Language[]; at: number; of: Asked }

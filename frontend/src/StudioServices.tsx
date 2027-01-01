@@ -59,7 +59,7 @@ export function StudioServices({ readLedger, stopLedger, services, builds, openS
     <h2 id="services">Services</h2>
     <div className="studio-services-buttons">
       <button type="button" className="danger" disabled={busy === 'stop'} onClick={() => void act('stop')}>{busy === 'stop' ? 'Stopping…' : 'Stop the services'}</button>
-      <button type="button" className="secondary" disabled={!!busy || now?.extras !== 'stopped'} onClick={() => void act('start')}>{busy === 'start' ? 'Starting…' : 'Start the services'}</button>
+      <button type="button" className="go" disabled={!!busy || now?.extras !== 'stopped'} onClick={() => void act('start')}>{busy === 'start' ? 'Starting…' : 'Start the services'}</button>
       <button type="button" className="secondary" disabled={!!busy} onClick={() => void act('read')}>Refresh</button>
     </div>
     {notice && <p role="status">{notice}</p>}

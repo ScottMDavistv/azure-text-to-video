@@ -1,20 +1,24 @@
 export type Language = 'en' | 'fr' | 'de' | 'it' | 'uk' | 'sv' | 'ja' | 'zh' | 'ko' | 'ar' | 'es'
+export type Tone = 'calm' | 'warm' | 'lively'
+export type Tones = Partial<Record<Language, Tone[]>>
+export const TONES: Readonly<Record<Tone, string>>
 export type Speaker = 'female' | 'male'
 export type Position = 'top-left' | 'top-right' | 'center' | 'bottom-left' | 'bottom-right'
 export type Appearance = { start_ms: number; end_ms: number; position: Position; width_percent: number; fade_in_ms: number; fade_out_ms: number; black_from_ms: number | null; black_to_ms: number | null }
 export type LogoSettings = { image: string; appearances: Appearance[] }
-export type VoiceSettings = { script: string; languages: { language: Language; voice: string }[]; scene_percent: number; captions: boolean; together?: true }
+export type VoiceSettings = { script: string; languages: { language: Language; voice: string }[]; scene_percent: number; captions: boolean; together?: true; tone?: Tone }
 export type WordsTask = { task: 'translate'; script: string; to: Language[] } | { task: 'shorten'; script: string; language: Language; line: number; characters: number } | { task: 'logo'; description: string }
-export type Ask = { kind: 'film' | 'stills' | 'voice' | 'words'; quote_id: string; logo: LogoSettings | null; voice: VoiceSettings | null; words: WordsTask | null }
+export type Ask = { kind: 'film' | 'stills' | 'voice' | 'words' | 'one'; from?: string; quote_id: string; logo: LogoSettings | null; voice: VoiceSettings | null; words: WordsTask | null }
 export type Version = { id: string; video: string; kind: Ask['kind']; seconds: number; state: 'intent' | 'approved' | 'expired' | 'ready' | 'failed'; reason: string | null; createdAt: string; endedAt: string | null
   maxMicro: number; logo: LogoSettings | null; voice: VoiceSettings | null; words: { task: string } | null
+  one: { from: string; languages: Language[]; captions: boolean } | null          // 5.5: every language of a finished voice-over in one file
   tooLong: TooLong[]; cuts: { appearance: number; at_ms: number }[]; hardToSee: { appearance: number; at_ms: number }[]; files: string[] }
 export type TooLong = { language: Language; count: number; lines: { line: number; overMs: number }[] }
 export type VersionMoney = { leftMicro: number; smallLeftMicro: number; dailyMicro: number; smallDailyMicro: number; storedShare: number }
 /** High-definition voices the server offers, female and male. null: none. */
 export type HdVoices = Partial<Record<Language, [string, string]>> | null
-export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string; hd: HdVoices }
-export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean; hd?: HdVoices }
+export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string; hd: HdVoices; oneFile: boolean; tones: Tones; filmMicro: number | null }
+export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean; hd?: HdVoices; oneFile?: boolean; tones?: Tones; filmMicro?: number | null }
 export type VersionPreview = { before: string; digest: string; maxMicro: number; tooLong: TooLong[]; money: VersionMoney }
 export type StoredLogo = { image: string; width: number; height: number }
 export type ScriptLine = { shot: number | null; text: string }
@@ -52,6 +56,7 @@ export function smallUsd(micro: number): string
 export function clock(seconds: number): string
 export function parseClock(value: string, seconds: number): number | null
 export function showClock(ms: number, seconds: number): string
+export function shownVersions(versions: Version[], away?: ReadonlySet<string>): Version[]
 export function versionTitle(v: Version): string
 type FilmFacts = { film: { seconds: number; shot: number | null }[]; shotCount: number; sound: string | null }
 export function videoFacts(build: FilmFacts): string

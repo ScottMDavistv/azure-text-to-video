@@ -183,6 +183,17 @@ def main():
             go(page, "Add a logo")
             page.get_by_label("Choose a file").set_input_files({"name": "logo.png", "mimeType": "image/png", "buffer": base.PICTURE})
             expect(page.get_by_text("logo.png (320 × 180)")).to_be_visible()
+            stage = page.get_by_role("img", name="Your logo as it will look, in the picture")                # 5.5: seen at once, and edited live
+            expect(stage).to_be_visible()
+            dot = "(c, [x, y]) => [...c.getContext('2d').getImageData(x, y, 1, 1).data.slice(0, 3)]"
+            assert stage.evaluate(dot, [1100, 620]) == [200, 40, 40], stage.evaluate(dot, [1100, 620])
+            page.get_by_label("Position").select_option("top-left")
+            page.wait_for_timeout(200)
+            assert stage.evaluate(dot, [1100, 620]) != [200, 40, 40] and stage.evaluate(dot, [150, 90]) == [200, 40, 40]
+            page.get_by_role("checkbox", name="Make it white").check()
+            expect(page.get_by_text("would be a plain white box")).to_be_visible()
+            page.get_by_role("checkbox", name="Make it white").uncheck()
+            expect(page.get_by_role("button", name="Make the new video for at most")).to_be_enabled(timeout=30000)      # the price came by itself
             page.get_by_role("textbox", name="Say what you want").fill("Bottom right for the first three seconds, then fade out.")
             page.get_by_role("button", name="Fill in the settings below").click()
             expect(page.get_by_label("Gone by")).to_have_value("0:03", timeout=90000)
@@ -194,16 +205,17 @@ def main():
             page.get_by_label("Gone by").fill("0:03")
             picture(page, "14a-shots")
             page.get_by_role("button", name="Show test pictures").click()
+            page.get_by_label("Size, %").fill("22")                                                         # the form stays usable while the pictures are made
+            expect(page.get_by_role("button", name="Make the new video for at most")).to_be_enabled(timeout=30000)
             expect(page.get_by_role("img", name="Test picture 1 with the logo")).to_be_visible(timeout=120000)
+            expect(page.get_by_text("These test pictures show your settings from before your last change.")).to_be_visible()
             page.get_by_role("button", name="Add another appearance").click()
             page.get_by_role("region", name="Second appearance").get_by_label("Appears at").fill("0:02")
-            page.get_by_role("button", name="Check the price").click()
             expect(page.get_by_role("alert")).to_contain_text("Two logos would show at the same time")
             page.get_by_role("region", name="Second appearance").get_by_label("Appears at").fill("0:15")
-            page.get_by_role("button", name="Check the price").click()
-            expect(page.get_by_label("Logo price")).to_be_visible(timeout=30000)
+            expect(page.get_by_label("Logo price")).to_contain_text("Most this can cost", timeout=30000)
             picture(page, "14-logo")
-            page.get_by_role("button", name="Make the new video").click()
+            page.get_by_role("button", name="Make the new video for at most").click()
             both = page.get_by_role("button", name="With English and Arabic voice-over and logo")
             expect(both).to_be_visible(timeout=180000)                                                     # one version with both, made from the original
             both.click()

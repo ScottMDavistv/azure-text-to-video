@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LedgerSetupStatus, LedgerSetupStep, SetupPreview, SetupResult } from './secureJourney.mjs'
 import { VideoApiError } from './secureJourney.mjs'
-import { checkProgress, confirmChecked, nextStep, previewChecked, runCheck } from './ledgerResume.mjs'
+import { checkDone, checkProgress, confirmChecked, nextStep, previewChecked, runCheck } from './ledgerResume.mjs'
 
 // R184 P11 (12-22): the owner's capacity-ledger setup. Each step is previewed (nothing is written),
 // then confirmed once with a fresh Microsoft owner sign-in; the writer checks that the confirmation
@@ -235,7 +235,11 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
     setNotice('')
     setPending(null)
     try {
-      const p = await api.preview(step, a, t.signal)
+      // 5.5 (R253): while a check is open its answer changes by itself, so this waits for it instead of showing a mismatch
+      const checks = step === 'record-activation' || step === 'resume'
+      if (checks) await checkDone(api, String(a.challenge_id), { signal: t.signal, onProgress: text => { if (!t.signal.aborted && text) setNotice('Checking. ' + text) } })
+      const p = await (checks ? previewChecked(api, step, a, { signal: t.signal }) : api.preview(step, a, t.signal))
+      if (checks && !t.signal.aborted) setNotice('')
       if (!t.signal.aborted) setPending({ step, args: a, preview: p })
     } catch (cause) {
       if (!t.signal.aborted) setNotice(problem(cause, 'The preview was not confirmed. Nothing was recorded.'))
@@ -419,7 +423,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
         <p role="status">{checkProgress(status?.check ?? null) ?? 'No check is open. Start one first.'}</p>
       </>}
       <div>
-        <button type="button" className="primary" disabled={busy} onClick={() => void preview()}>Preview this step</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => void preview()}>{busy && (step === 'record-activation' || step === 'resume') ? 'Checking…' : 'Preview this step'}</button>
       </div>
       {pending && pending.step === step && <div className="ledger-preview" aria-label="Step preview">
         <h3>What you will confirm</h3>

@@ -29,6 +29,10 @@ LANGUAGES = {
 HD = {code: tuple(f"{v}:DragonHDLatestNeural" for v in names) for code, names in {
     "en": ("en-US-Ava", "en-US-Andrew"), "fr": ("fr-FR-Vivienne", "fr-FR-Remy"), "de": ("de-DE-Seraphina", "de-DE-Florian"), "it": ("it-IT-Isabella", "it-IT-Alessio"),
     "ja": ("ja-JP-Nanami", "ja-JP-Masaru"), "zh": ("zh-CN-Xiaochen", "zh-CN-Yunfan"), "ko": ("ko-KR-SunHi", "ko-KR-Hyunsu"), "es": ("es-ES-Ximena", "es-ES-Tristan")}.items()}
+# 5.5 (R256): a tone is one fixed Azure style, only for high-definition voices in a language where it was heard and accepted.
+# tone: (the style, how much longer the same words take). "calm" was measured in 5.5-T2; the others wait for their own test.
+TONES = {"calm": ("calm", 1.5), "warm": ("friendly", 1.1), "lively": ("cheerful", 1.0)}
+TONED = frozenset({"en"})
 # spoken characters in a second at a calm pace; only for the estimate before payment
 PACE = {"en": 14, "fr": 15, "de": 14, "it": 15, "uk": 13, "sv": 14, "ja": 7, "zh": 4.5, "ko": 6.5, "ar": 12, "es": 15}
 _WIDE = {"ja", "zh"}                                        # written without spaces
@@ -161,6 +165,21 @@ def unit(name):
     return "speech_hd" if ":" in name else "speech"
 
 
+def styled(language, name, tone):
+    """The Azure style for this voice, or None: it speaks as it always does."""
+    return TONES[tone][0] if tone is not None and language in TONED and ":" in name else None
+
+
+def spoken_as(words, style=None):
+    """What stands between the voice tags."""
+    return escape(words) if style is None else f"<mstts:express-as style='{style}'>{escape(words)}</mstts:express-as>"
+
+
+def to_pay(words, style=None):
+    """The characters to pay: a tag inside the voice tags counts like any other character."""
+    return billed(words) + len(spoken_as("", style))
+
+
 def units(spoken):
     """The characters to pay, for each price."""
     out = {}
@@ -173,15 +192,16 @@ def checked(doc, script, shots):
     """The voice part of a version's settings with everything the server knows added. ``doc``: {"script", "languages":
     [{"language", "voice"}], "scene_percent", "captions"}. 5.5 (R243): "together": true asks for the one file with every
     language as well; what was approved before has no such key and stays as it is."""
-    _need(type(doc) is dict and set(doc) - {"together"} == {"script", "languages", "scene_percent", "captions"} and doc.get("together", True) is True and type(doc["captions"]) is bool
+    _need(type(doc) is dict and (doc.get("tone") in TONES if "tone" in doc else True) and set(doc) - {"together", "tone"} == {"script", "languages", "scene_percent", "captions"} and doc.get("together", True) is True and type(doc["captions"]) is bool
           and type(doc["scene_percent"]) is int and 0 <= doc["scene_percent"] <= 100 and type(doc["languages"]) is list and 1 <= len(doc["languages"]) <= len(LANGUAGES),
           "voice_settings_invalid")
     known, out = set(script["lines"][0]["text"]), []
     for row in doc["languages"]:
         _need(type(row) is dict and set(row) == {"language", "voice"} and row["language"] in LANGUAGES and known_voice(row["language"], row["voice"]), "voice_settings_invalid")
         _need(row["language"] in known, "translation_missing")
-        out.append({**row, "billed": sum(billed(s) for x in script["lines"] for s in sentences(x["text"][row["language"]]))})
+        out.append({**row, "billed": sum(to_pay(s, styled(row["language"], row["voice"], doc.get("tone"))) for x in script["lines"] for s in sentences(x["text"][row["language"]]))})
     _need(len({r["language"] for r in out}) == len(out), "voice_settings_invalid")
+    _need("tone" not in doc or any(styled(r["language"], r["voice"], doc["tone"]) for r in out), "voice_settings_invalid")      # never one that nobody would hear
     for n, line in enumerate(script["lines"], 1):
         _need(line["shot"] is None or line["shot"] <= len(shots), "shot_unknown", line=n)
     return {**doc, "languages": out}
@@ -252,11 +272,30 @@ def place(script, shots, lengths, faster=None):
     return out, speeds
 
 
-def estimate(script, shots, language):
+def slower(spoken, language):
+    """How much longer the chosen tone makes this language."""
+    tone, name = spoken.get("tone"), next(r["voice"] for r in spoken["languages"] if r["language"] == language)
+    return TONES[tone][1] if styled(language, name, tone) else 1.0
+
+
+def estimate(script, shots, language, longer=1.0):
     """Before any payment: every line that will probably not fit, from the language's usual pace, by the same rules as
-    the real speech."""
-    lengths = [[int(len(s) / PACE[language] * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
+    the real speech. ``longer``: for a tone that speaks more slowly."""
+    lengths = [[int(len(s) / PACE[language] * longer * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
     return lay(script, shots, lengths)[2]
+
+
+# 5.5 (R243): what one run takes, on the safe side. Speech: a start for every sentence and half of its own length.
+# Pictures: measured with FFmpeg on 2 CPU. Both are measured again at the install with the real voices.
+_A_SENTENCE, _A_SPOKEN_SECOND = 1.5, 0.5
+_A_LANGUAGE, _LOGO, _ONE_FILE = 0.25, 1.5, 0.25             # for each second of film
+
+
+def run_seconds(script, languages, seconds, logo):
+    """How long one run probably takes that speaks every language, makes their films and the one file."""
+    said = [(s, PACE[c]) for c in languages for x in script["lines"] for s in sentences(x["text"][c])]
+    speech = sum(_A_SENTENCE + _A_SPOKEN_SECOND * len(s) / pace for s, pace in said)
+    return 30 + speech + seconds * (len(languages) * (_A_LANGUAGE + _ONE_FILE) + _LOGO * logo)
 
 
 # ------------------------------------------------------------------------------- captions

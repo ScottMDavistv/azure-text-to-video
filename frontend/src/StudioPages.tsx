@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
-import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, versionProblem,
+import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, shownVersions, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
-  type Player, type PlayerView, type Prepared, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
+  type Player, type PlayerView, type Prepared, type Tones, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
 import { createReading, type ReadingView } from './filmWork.mjs'
 import type { FilmsApi, LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
 import { StudioServices } from './StudioServices'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { StudioLogo } from './StudioLogo'
+import { StudioOneFile } from './StudioOneFile'
 import { StudioVoice } from './StudioVoice'
 import './StudioPages.css'
 
@@ -159,11 +160,11 @@ export function StudioPages(parts: StudioExtras & {
   }, [canDownload, lastRead, rows, nameOf, auto])
   useEffect(() => {
     if (!versions.versions) return
-    void downloads.current?.offer('version', versions.versions.filter(v => v.state === 'ready' && (v.kind === 'film' || v.kind === 'voice')).flatMap(v => filesOf(v).map(c => ({
+    void downloads.current?.offer('version', versions.versions.filter(v => v.state === 'ready' && (v.kind === 'film' || v.kind === 'voice' || v.kind === 'one')).flatMap(v => filesOf(v).map(c => ({
       id: 'v:' + v.id + (c ? ':' + c : ''), name: versionFile(nameOf(v.video, rows.find(r => r.id === v.video)?.at ?? null), v, c), get: (signal: AbortSignal) => now.current.films!.file(v.id, c, signal) }))))
   }, [versions.versions, rows, nameOf, auto])
 
-  const mine = (versions.versions ?? []).filter(v => v.video === picked?.id && (v.kind === 'film' || v.kind === 'voice'))
+  const mine = (versions.versions ?? []).filter(v => v.video === picked?.id && (v.kind === 'film' || v.kind === 'voice' || v.kind === 'one'))
   const made = mine.filter(v => v.state === 'ready')
   const newestLogo = made.find(v => v.logo) ?? null, newestVoice = made.find(v => v.voice) ?? null
 
@@ -261,13 +262,14 @@ export function StudioPages(parts: StudioExtras & {
   else if (!picked) body = nothing
   else if (page === 'watch') body = <>{picker}<Watch key={picked.id} title={nameOf(picked.id, picked.at)} about={names.get(picked.id)?.about ?? ''} id={picked.id} at={picked.at} build={picked.build} versions={mine}
     problem={versions.problem} player={player} canPlay={canDownload} saving={saving} films={films} off={versions.off === true} canRedo={!!picked.build && picked.build.film.length > 1} go={go}
-    load={(key, get) => void play.current?.load(key, get)} original={signal => parts.onDownload!(picked.id, signal)} download={(key, name, get) => void download(key, name, get)} /></>
+    load={(key, get) => void play.current?.load(key, get)} original={signal => parts.onDownload!(picked.id, signal)} download={(key, name, get) => void download(key, name, get)}
+    oneFile={versions.oneFile && films ? { project: projectId, waiting: waiting.some(w => w.video === picked.id), onSend } : null} /></>
   else {
     const seconds = picked.build ? videoSeconds(picked.build) : 0
     if (later(page)) body = <section className="studio-card"><h2>Not available yet</h2>
       <p>{page === 'voice' ? 'Voice-overs' : 'Logos'} are planned for a later update. Nothing was made or charged, and your videos are not affected.</p></section>
     else {
-    const common = { films: films!, owner, saveFile, shots: picked.build?.film.map(p => p.seconds) ?? [], project: projectId, video: picked.id, seconds, money: versions.money, hd: versions.hd ?? null, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
+    const common = { films: films!, owner, saveFile, shots: picked.build?.film.map(p => p.seconds) ?? [], project: projectId, video: picked.id, seconds, money: versions.money, hd: versions.hd ?? null, filmMicro: versions.filmMicro ?? null, tones: versions.tones ?? NO_TONES, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
     body = <>{picker}{!seconds || !films ? <section className="studio-card"><p>Reading this video…</p></section>
       : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} />}</>
     }
@@ -286,25 +288,39 @@ export function StudioPages(parts: StudioExtras & {
 /** 5.5: 'all' is the one file with every language's sound and captions inside. Versions made before it do not have it. */
 type FileOf = Language | 'all' | null
 const allInOne = (v: Version) => v.files.includes('voice-all.mp4')
-const filesOf = (v: Version): FileOf[] => v.kind !== 'voice' ? [null] : allInOne(v) ? ['all'] : v.voice!.languages.map(r => r.language)
+const filesOf = (v: Version): FileOf[] => v.one ? ['all'] : v.kind !== 'voice' ? [null] : allInOne(v) ? ['all'] : v.voice!.languages.map(r => r.language)
 const versionFile = (name: string, v: Version, language: FileOf) => fileName(`${name}${v.logo ? ' with logo' : ''}${language === 'all' ? ' all languages' : language ? ' ' + LANGUAGES[language] : ''}`, '.mp4')
 
-function Watch({ title, about, id, at, build, versions, problem, player, canPlay, saving, films, off, canRedo, go, load, original, download }: {
+/** Messages the owner has read, by ID only, in this browser. */
+const NO_TONES: Tones = {}
+const AWAY = 'studio.put-away'
+function putAway(id?: string): ReadonlySet<string> {
+  try {
+    const got = JSON.parse(storage().getItem(AWAY) ?? '[]'), all: string[] = Array.isArray(got) ? got.filter(x => typeof x === 'string').slice(-50) : []
+    if (id) storage().setItem(AWAY, JSON.stringify([...all, id]))
+    return new Set(id ? [...all, id] : all)
+  } catch { return new Set(id ? [id] : []) }
+}
+
+function Watch({ title, about, id, at, build, versions, problem, player, canPlay, saving, films, off, canRedo, go, load, original, download, oneFile }: {
   title: string; about: string; id: string; at: string | null; build: Build | null; versions: Version[]; problem: string; player: PlayerView; canPlay: boolean; saving: string
   films?: FilmsApi; off: boolean; canRedo: boolean
   go: (page: Page) => void
   load: (key: string, get: (signal: AbortSignal) => Promise<{ video: Blob; captions?: Blob }>) => void
   original: (signal: AbortSignal) => Promise<Blob>
   download: (key: string, name: string, get: () => Promise<Blob>) => void
+  oneFile: { project: string; waiting: boolean; onSend: (seen: Prepared) => Promise<unknown> } | null      // null: not turned on
 }) {
   const [picked, setPicked] = useState<string | null>(null)
   const [language, setLanguage] = useState<Language | null>(null)       // until one is chosen: the script's own
   const [captions, setCaptions] = useState(false)                    // off until the owner asks for them
+  const [away, setAway] = useState<ReadonlySet<string>>(() => putAway())
   const screen = useRef<HTMLVideoElement>(null)
-  const version = versions.find(v => v.id === picked && v.state === 'ready') ?? null
+  const version = versions.find(v => v.id === picked && v.state === 'ready' && !v.one) ?? null
   const spoken = version?.voice?.languages.map(r => r.language) ?? []
   const code = language && spoken.includes(language) ? language : spoken[0] ?? null
   const captioned = !!version?.voice?.captions
+  const whole = version && (allInOne(version) ? version : versions.find(v => v.one?.from === version.id && v.state === 'ready')) || null       // where the one file is
   const keyOf = (v: Version | null, c: Language | null) => v ? 'v:' + v.id + (c ? ':' + c : '') : id
   const key = keyOf(version, code)
   const start = (v: Version | null, c: Language | null) => load(keyOf(v, c), async signal => {
@@ -344,22 +360,25 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
       </section>
       {canPlay && <section className="studio-card" aria-labelledby="watch-downloads">
         <h2 id="watch-downloads">Downloads</h2>
-        {version && allInOne(version) && <p className="muted">One file holds every language{captioned ? ' and its captions' : ''}. Choose them in your player; captions start switched off. Some players and browsers play only the first language: use the single file there.</p>}
+        {whole && <p className="muted">One file holds every language{captioned ? ' and its captions' : ''}. Choose them in your player; captions start switched off. Some players and browsers play only the first language: use the single file there.</p>}
         <div className="studio-choices">
-          {version && allInOne(version) && <button type="button" className="primary" disabled={!!saving} onClick={() => download('v:' + version.id + ':all', versionFile(title, version, 'all'), () => films!.file(version.id, 'all'))}>
-            {saving === 'v:' + version.id + ':all' ? 'Getting it…' : 'Download all languages in one video'}</button>}
-          <button type="button" className={version && allInOne(version) ? 'secondary' : 'primary'} disabled={!!saving} onClick={() => version ? download(key, versionFile(title, version, code), () => films!.file(version.id, code)) : download('b:' + id, fileName(title, '.mp4'), () => original(new AbortController().signal))}>
-            {saving === (version ? key : 'b:' + id) ? 'Getting it…' : version && allInOne(version) && code ? `Download only ${LANGUAGES[code]}` : 'Download video'}</button>
+          {whole && <button type="button" className="primary" disabled={!!saving} onClick={() => download('v:' + whole.id + ':all', versionFile(title, version!, 'all'), () => films!.file(whole.id, 'all'))}>
+            {saving === 'v:' + whole.id + ':all' ? 'Getting it…' : 'Download all languages in one video'}</button>}
+          <button type="button" className={whole ? 'secondary' : 'primary'} disabled={!!saving} onClick={() => version ? download(key, versionFile(title, version, code), () => films!.file(version.id, code)) : download('b:' + id, fileName(title, '.mp4'), () => original(new AbortController().signal))}>
+            {saving === (version ? key : 'b:' + id) ? 'Getting it…' : whole && code ? `Download only ${LANGUAGES[code]}` : 'Download video'}</button>
           {captioned && spoken.map(c => <button key={c} type="button" className="secondary" disabled={!!saving}
             onClick={() => download('c:' + version!.id + c, fileName(`${title} ${LANGUAGES[c]}`, '.srt'), () => captionFile(c))}>Caption file, {LANGUAGES[c]}</button>)}
         </div>
+        {oneFile && films && version?.voice && !whole && <StudioOneFile key={version.id} films={films} version={version} {...oneFile}
+          making={versions.some(v => v.one?.from === version.id && openVersion(v))} />}
       </section>}
       <section className="studio-card" aria-labelledby="watch-versions">
         <h2 id="watch-versions">Versions of this video</h2>
         {problem && <p role="status">{problem}</p>}
         <ul className="studio-versions">
-          {versions.map(v => <li key={v.id}>{v.state === 'ready' ? <button type="button" className="studio-link" aria-pressed={version?.id === v.id} onClick={() => choose(v)}>{versionTitle(v)}</button> : <strong>{versionTitle(v)}</strong>}
-            <span className="muted">{openVersion(v) ? 'Being made. It usually starts within 5 minutes, and then takes a few more. You can close this page.' : v.state === 'ready' ? dayTime(v.endedAt) : `Not made. ${reasonText(v.reason)}`}{v.state !== 'ready' && !openVersion(v) && <small> Reason code: {reasonCode(v.reason)}</small>}</span>
+          {shownVersions(versions, away).map(v => <li key={v.id}>{v.state === 'ready' && !v.one ? <button type="button" className="studio-link" aria-pressed={version?.id === v.id} onClick={() => choose(v)}>{versionTitle(v)}</button> : <strong>{versionTitle(v)}</strong>}
+            <span className="muted">{openVersion(v) ? 'Being made. It usually starts within 5 minutes, and then takes a few more. You can close this page.' : v.state === 'ready' ? dayTime(v.endedAt) + (v.one ? '. Download it with its voice-over.' : '') : `Not made, ${dayTime(v.endedAt)}. ${reasonText(v.reason)}`}{v.state !== 'ready' && !openVersion(v) && <small> Reason code: {reasonCode(v.reason)}</small>}</span>
+            {v.state !== 'ready' && !openVersion(v) && <button type="button" className="secondary studio-hide" onClick={() => { putAway(v.id); setAway(now => new Set([...now, v.id])) }}>Hide this</button>}
             {v.tooLong.map(r => <span key={r.language} className="muted">{LANGUAGES[r.language]}: {r.count === 1 ? 'line' : 'lines'} {r.lines.map(x => x.line).join(', ')}{r.count > r.lines.length ? ` and ${r.count - r.lines.length} more` : ''}</span>)}</li>)}
           <li><button type="button" className="studio-link" aria-pressed={!version} onClick={() => canPlay && choose(null)}>Original</button><span className="muted">{dayTime(at)}</span></li>
         </ul>

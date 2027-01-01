@@ -998,6 +998,7 @@ class DurableOwnerGateway(OwnerGateway):
         self.r184_setup = self.r184_ledger and environ.get("STUDIO_ENABLE_R184_SETUP") == "true"
         self.export_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_EXPORT") == "true"
         self.film_versions = self.r184_ledger and environ.get("STUDIO_ENABLE_FILM_VERSIONS") == "true"      # 5.4 part 2
+        self.wake_at_start = environ.get("STUDIO_WAKE_API_AT_START") == "true"                                   # 5.5 (R238)
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
         self.billing_config = billing.settings(environ)
 
@@ -1112,6 +1113,12 @@ class DurableOwnerGateway(OwnerGateway):
         if include_clip_options:
             result["paid_clip_options"] = exposed
         return result
+
+    def _started(self):
+        """5.5 (R238): Studio itself only starts because somebody opens it, so the API starts at the same moment and not after
+        the page's first question. One health read for each start; both go back to zero by themselves."""
+        if self.wake_at_start and self.binding is not None:
+            self._wake_api()
 
     def _wake_api(self):
         """The owner's browser opening the page starts a sleeping API, at most once in WAKE_EVERY_S and WAKES_PER_DAY

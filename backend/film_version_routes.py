@@ -241,7 +241,38 @@ def count_picture(project, data):
         raise _problem(503, "versions_unavailable") from None
 
 
+def _one(project, authorization, doc):
+    """5.5 (R243): the one file for a voice-over that is finished already. Made by copying its own files, named here with
+    their fingerprints: nothing is spoken again and no service can be called."""
+    try:
+        source = str(UUID(doc["from"])) if type(doc["from"]) is str else None
+    except ValueError:
+        source = None
+    if not one_file_on() or source is None or any(doc[k] is not None for k in ("logo", "voice", "words")):
+        raise fv.VersionRefused("invalid_request")
+    store, owner = fv.Store(_versions_table()), _owner_of(project, authorization)
+    v = store.owned(project, owner, source)
+    if v["state"] != fv.READY or v["kind"] != "voice" or v["base"]["quote_id"] != doc["quote_id"]:
+        raise fv.VersionRefused("version_missing")
+    owner, base = _base(project, authorization, v["base"]["quote_id"])
+    if (owner, base) != (v["owner"], v["base"]):
+        raise fv.VersionRefused("film_missing")
+    others = [x for x in store.listed(project, owner) if x["kind"] == "one" and x["state"] == fv.READY and x["settings"]["one"]["from"] == source and x["id"] != doc.get("version_id")]
+    if v["settings"]["voice"].get("together") or others:
+        raise fv.VersionRefused("one_file_there")
+    files, spoken = {f["name"]: f for f in v["receipt"]["files"]}, v["settings"]["voice"]
+    codes = [r["language"] for r in spoken["languages"]]
+    names = [f"voice-{c}.mp4" for c in codes] + [f"captions-{c}.srt" for c in codes if spoken["captions"]]
+    if not set(names) <= set(files):
+        raise fv.VersionRefused("file_missing")
+    settings = {"one": {"from": source, "languages": codes, "captions": spoken["captions"], "files": [{k: files[n][k] for k in ("name", "size_bytes", "sha256")} for n in names]}}
+    fv.one_file_fits("one", base, settings)
+    return owner, base, settings, fv.settings_digest("one", base, settings)
+
+
 def _plan(project, authorization, doc):
+    if doc["kind"] == "one":
+        return _one(project, authorization, doc)
     parts = {k for k in ("logo", "voice", "words") if doc[k] is not None}
     if doc["kind"] not in fv.KINDS or parts not in _PARTS[doc["kind"]] or type(doc["quote_id"]) is not str \
             or ("logo" in parts and (type(doc["logo"]) is not dict or set(doc["logo"]) != {"image", "appearances"})):
@@ -261,7 +292,7 @@ def _plan(project, authorization, doc):
     if "voice" in parts:
         if script is None or "schema" in script:
             raise voice.VoiceRefused("voice_settings_invalid")
-        if type(doc["voice"]) is not dict or "together" in doc["voice"]:      # never asked for: the server's own switch decides
+        if type(doc["voice"]) is not dict or "together" in doc["voice"] or ("tone" in doc["voice"] and doc["voice"]["tone"] not in tones_on()):      # the first is never asked for: the server's own switch decides
             raise voice.VoiceRefused("voice_settings_invalid")
         settings["voice"] = voice.checked({**doc["voice"], **({"together": True} if one_file_on() else {})}, script, base["shots"])
         settings["units"] = voice.units(settings["voice"])
@@ -275,9 +306,14 @@ def _plan(project, authorization, doc):
         if not services_on() or now is None:
             raise fv.VersionRefused("services_off")
         settings["services"] = now
+    if settings.get("voice", {}).get("together"):                    # the whole plan is looked at before any speech is paid
+        fv.one_file_fits("voice", base, settings)
+        if voice.run_seconds(script, [r["language"] for r in settings["voice"]["languages"]], base["seconds"], "logo" in settings) > ONE_RUN:
+            raise fv.VersionRefused("too_much_for_one_run")
     return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
 
 
+ONE_RUN = 780                                                       # of the job's 840 seconds
 # what each kind is made of
 _PARTS = {"film": [{"logo"}], "stills": [{"logo"}], "voice": [{"voice"}, {"voice", "logo"}], "words": [{"words"}]}
 
@@ -292,6 +328,12 @@ def hd_on(limits):
     return services_on() and limits.services is not None and "speech_hd" in limits.rates
 
 
+def tones_on():
+    """5.5 (R256): the tones that the owner heard and accepted, named in one setting: "calm,warm"."""
+    asked = [t for t in os.environ.get("STUDIO_VOICE_TONES", "").split(",") if t]
+    return asked if asked and len(set(asked)) == len(asked) and set(asked) <= set(voice.TONES) else []
+
+
 def one_file_on():
     """5.5 (R243): every new voice-over also gets the one file with all its languages. Set only after the job, the gateway and
     Studio that know it are installed. Off, each answer, digest and price is the one of 5.4.4."""
@@ -304,7 +346,7 @@ def _notice(project, doc, settings, base):
         return []
     with lv._reference_container() as container:
         script = _script(container, project, settings["voice"]["script"])
-    return [voice.summary(r["language"], bad) for r in settings["voice"]["languages"] if (bad := voice.estimate(script, base["shots"], r["language"]))]
+    return [voice.summary(r["language"], bad) for r in settings["voice"]["languages"] if (bad := voice.estimate(script, base["shots"], r["language"], voice.slower(settings["voice"], r["language"])))]
 
 
 def _view(v, now=None):
@@ -321,18 +363,29 @@ def _view(v, now=None):
 _ASK = {"kind", "quote_id", "logo", "voice", "words"}
 
 
+def _asked(raw, more=frozenset()):
+    """Only a request for the one file of a finished voice-over (5.5) also names that version."""
+    try:
+        one = json.loads(raw).get("kind") == "one"
+    except (ValueError, RecursionError, AttributeError):
+        one = False
+    return _document(raw, _ASK | more | ({"from"} if one else set()))
+
+
 @router.post("/{project_id}/film-versions/preview")
 async def preview_version(project_id: UUID, request: Request):
     """What the owner will confirm: the settings' digest and the most this can cost. Writes nothing."""
     limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
-    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK)
+    doc = _asked(await _bytes(request, MAX_BODY, "invalid_request"))
 
     def look():
         store = fv.Store(_versions_table())
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
+        if fv.one_file_room(doc["kind"], base, settings):
+            store.room_for(pid, limits, doc["kind"], base, settings)
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
                 "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits),
                 "approve_before": (store.clock() + fv.INTENT_FOR).isoformat()}
@@ -356,7 +409,7 @@ async def approve_version(project_id: UUID, request: Request):
     limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
-    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro", "approve_before"})
+    doc = _asked(await _bytes(request, MAX_BODY, "invalid_request"), {"version_id", "settings_digest", "maximum_micro", "approve_before"})
 
     def approve():
         owner, base, settings, digest = _plan(pid, authorization, doc)
@@ -507,7 +560,8 @@ async def list_versions(project_id: UUID, request: Request):
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
         out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
-        return out | {"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else out
+        return out | ({"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else {}) | ({"tones": {c: tones_on() for c in sorted(voice.TONED)}} if hd_on(limits) and tones_on() else {}) | ({"one_file": True} if one_file_on() else {}) \
+            | ({"prices": {"film": fv.MAX_RUNS["film"] * limits.run}} if os.environ.get("STUDIO_FILM_PRICES") == "1" else {})     # 5.5 (R241): an estimate for the page; only a preview can be approved
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
@@ -536,9 +590,9 @@ async def version_stills(project_id: UUID, version_id: UUID, request: Request):
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
-def _finished(project, authorization, version_id, kind):
+def _finished(project, authorization, version_id, *kinds):
     v = fv.Store(_versions_table()).owned(project, _owner_of(project, authorization), version_id)
-    if v["state"] != fv.READY or v["kind"] != kind:
+    if v["state"] != fv.READY or v["kind"] not in kinds:
         raise fv.VersionRefused("file_missing")
     return v
 
@@ -574,16 +628,16 @@ async def version_captions(project_id: UUID, version_id: UUID, request: Request)
 @router.get("/{project_id}/film-versions/{version_id}/file/{language}")
 async def version_language(project_id: UUID, version_id: UUID, language: str, request: Request):
     """The finished video in one language."""
-    return await _video(project_id, version_id, request, "voice", f"voice-{language}.mp4")
+    return await _video(project_id, version_id, request, f"voice-{language}.mp4", "voice", "one")
 
 
 @router.get("/{project_id}/film-versions/{version_id}/file")
 async def version_file(project_id: UUID, version_id: UUID, request: Request):
     """The finished video, only under its own receipt and the original film's."""
-    return await _video(project_id, version_id, request, "film", "version.mp4")
+    return await _video(project_id, version_id, request, "version.mp4", "film")
 
 
-async def _video(project_id, version_id, request, kind, name):
+async def _video(project_id, version_id, request, name, *kinds):
     from long_video_delivery import PublishedVideo, deliver
     from long_video_export_routes import _ManagedStream
     _on(project_id)
@@ -591,7 +645,7 @@ async def _video(project_id, version_id, request, kind, name):
 
     def open_file():
         from contextlib import ExitStack
-        v = _finished(pid, authorization, vid, kind)
+        v = _finished(pid, authorization, vid, *kinds)
         _, base = _base(pid, authorization, v["base"]["quote_id"])
         if base != v["base"]:
             raise fv.VersionRefused("film_missing")

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { clock, finished, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, versionProblem, voiceOf,
-  type Ask, type HdVoices, type Language, type Prepared, type Speaker, type Version, type VersionMoney } from './filmVersions.mjs'
+import { clock, finished, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, TONES, versionProblem, voiceOf,
+  type Ask, type HdVoices, type Language, type Prepared, type Speaker, type Tone, type Tones, type Version, type VersionMoney } from './filmVersions.mjs'
 import type { FilmsApi } from './secureJourney.mjs'
 import { askedOf, matchLanguages, readLanguageFile, scriptOf, voiceDraft, withTranslation, writeLanguageFile, type VoiceTask } from './filmWork.mjs'
 import { StudioWaiting } from './StudioWaiting'
@@ -11,7 +11,7 @@ const CODES = Object.keys(LANGUAGES) as Language[]
 
 // Release 5.4: a voice-over from the owner's own script. Translations are suggestions the owner reads, changes and
 // approves; nothing is spoken before that. The picture is never made again.
-export function StudioVoice({ films, owner, project, video, seconds, logoFrom, money, hd, waiting, onSend, onSent, saveFile }: {
+export function StudioVoice({ films, owner, project, video, seconds, logoFrom, money, hd, tones, waiting, onSend, onSent, saveFile }: {
   films: FilmsApi
   owner: string
   project: string
@@ -20,6 +20,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   logoFrom: Version | null          // the newest version with a logo: it can be kept
   money: VersionMoney | null
   hd: HdVoices                       // the more natural voices the server offers; null: none
+  tones: Tones                       // how the voice may speak, for the languages where that was tried
   waiting: boolean                   // an approval for this video is still being confirmed
   onSend: (seen: Prepared) => Promise<unknown>
   onSent: () => void                 // only while this page is still open
@@ -34,6 +35,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   const [chosen, setChosen] = useState<readonly Language[]>(old?.chosen ?? [])
   const [approved, setApproved] = useState<readonly Language[]>(old?.approved ?? [])
   const [speaker, setSpeaker] = useState<Speaker>(old?.speaker ?? 'female')
+  const [tone, setTone] = useState<Tone | ''>(old?.tone ?? '')
   const [scene, setScene] = useState(old?.scene ?? 25)
   const [captions, setCaptions] = useState(old?.captions ?? false)
   const [task, setTask] = useState<VoiceTask | null>(old?.task ?? null)              // a translation that was sent and is not here yet
@@ -48,10 +50,11 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   useEffect(() => () => work.current?.abort(), [])
   useEffect(() => {
     if (!script && !lines) draft.clear()
-    else draft.write({ script, lines, source, chosen, approved, speaker, scene, captions, task })
-  }, [draft, script, lines, source, chosen, approved, speaker, scene, captions, task])
+    else draft.write({ script, lines, source, chosen, approved, speaker, tone, scene, captions, task })
+  }, [draft, script, lines, source, chosen, approved, speaker, tone, scene, captions, task])
 
   const languages: Language[] = [source, ...chosen]
+  const toned = languages.filter(c => tones[c]?.length), offered = toned.length ? tones[toned[0]]! : [], spokenTone = tone && offered.includes(tone) ? tone : ''
   const missing = lines ? chosen.filter(c => lines.some(l => !l.text[c]?.trim())) : []
   const unread = chosen.filter(c => !missing.includes(c) && !approved.includes(c))
   const logo = keepLogo && logoFrom?.logo ? { image: logoFrom.logo.image, appearances: logoFrom.logo.appearances } : null
@@ -126,7 +129,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   const check = () => during('Checking the length and the price…', async signal => {
     const name = await kept(signal, languages)
     const ask: Ask = { kind: 'voice', quote_id: video, logo, words: null,
-      voice: { script: name, languages: languages.map(c => ({ language: c, voice: voiceOf(c, speaker, hd) })), scene_percent: scene, captions } }
+      voice: { script: name, languages: languages.map(c => ({ language: c, voice: voiceOf(c, speaker, hd) })), scene_percent: scene, captions, ...(spokenTone ? { tone: spokenTone } : {}) } }
     setSeen(await prepare(films, project, ask, signal))
   })
   const suggest = (language: Language, line: number, overMs: number) => during('Looking for a shorter wording…', async signal => {
@@ -193,7 +196,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
             <th scope="row">{LANGUAGES[c]}</th>
             <td>{missing.includes(c) ? '' : clock(speakingSeconds(c, lines.map(l => l.text[c] ?? '')))}</td>
             <td>{!seen ? 'Not checked yet' : long(c) ? <strong>{long(c)!.count} {long(c)!.count === 1 ? 'line is' : 'lines are'} too long</strong> : 'Fits'}</td>
-            <td>{c === source ? 'Your own words' : task?.to.includes(c) && missing.includes(c) ? 'Translating…' : missing.includes(c) ? 'Not translated yet' : approved.includes(c) ? 'Approved' : 'Read and approve it below'}</td>
+            <td>{c === source ? 'Your own words' : task?.to.includes(c) && missing.includes(c) ? 'Translating…' : missing.includes(c) ? lines.some(l => l.text[c]?.trim()) ? 'A line is empty' : 'Not translated yet' : approved.includes(c) ? 'Approved' : 'Read and approve it below'}</td>
           </tr>)}</tbody>
         </table></div>
         {seen?.preview.tooLong.map(r => <div key={r.language} className="studio-long">
@@ -207,11 +210,12 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
           </li>)}</ul>
           {r.count > r.lines.length && <p>And {r.count - r.lines.length} more.</p>}
         </div>)}
-        {languages.map(c => !missing.includes(c) && <details key={c} open={unread.includes(c) || !!long(c)}>
+        {languages.map(c => (c === source || lines.some(l => l.text[c] !== undefined)) && <details key={c} open={unread.includes(c) || !!long(c) || missing.includes(c)}>
           <summary>{c === source ? `${LANGUAGES[c]} lines` : `${LANGUAGES[c]} translation`}</summary>
           {lines.map((l, i) => <label key={i} className="studio-line">{place(l, i)}{c !== source && <span className="muted" lang={source} dir="auto"> {l.text[source]}</span>}
             <textarea rows={2} lang={c} dir="auto" aria-label={`${LANGUAGES[c]}, line ${i + 1}`} value={l.text[c] ?? ''} disabled={!!busy} onChange={event => write(c, i, event.target.value)} /></label>)}
-          {c !== source && !approved.includes(c) && <button type="button" className="primary" disabled={!!busy}
+          {missing.includes(c) && <p role="status">{lines.filter(l => !l.text[c]?.trim()).length === 1 ? 'One line is empty.' : 'Some lines are empty.'} Write it, or translate again.</p>}
+          {c !== source && !missing.includes(c) && !approved.includes(c) && <button type="button" className="primary" disabled={!!busy}
             onClick={() => change(() => setApproved(now => [...now, c]))}>Approve the {LANGUAGES[c]} translation</button>}
         </details>)}
       </section>}
@@ -220,6 +224,9 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
       <h2>Voice</h2>
       <label>Who speaks?{' '}<select value={speaker} disabled={!!busy} onChange={event => change(() => setSpeaker(event.target.value as Speaker))}>
         {(Object.keys(SPEAKERS) as Speaker[]).map(k => <option key={k} value={k}>{SPEAKERS[k]}</option>)}</select></label>
+      {offered.length > 0 && <label>How?{' '}<select value={spokenTone} disabled={!!busy} onChange={event => change(() => setTone(event.target.value as Tone | ''))}>
+        <option value="">As usual</option>{offered.map(t => <option key={t} value={t}>{TONES[t]}</option>)}</select></label>}
+      {spokenTone && languages.length > toned.length && <p className="muted">Only {names(toned)} can be spoken this way. The other languages are spoken as usual.</p>}
       {hd && languages.some(c => !hd[c]) && <p className="muted">{languages.filter(c => !hd[c]).map(c => LANGUAGES[c]).join(', ')}: there is no natural-sounding voice yet. The standard voice speaks.</p>}
       <label>Scene sounds under the voice: {scene}%<input type="range" min="0" max="100" step="5" value={scene} disabled={!!busy} onChange={event => change(() => setScene(Number(event.target.value)))} /></label>
       <label><input type="checkbox" checked={captions} disabled={!!busy} onChange={event => change(() => setCaptions(event.target.checked))} /> Make captions in each language</label>

@@ -36,3 +36,10 @@ export function forgetProjects(storage) {
     for (const key of Array.from({ length: s.length }, (_, i) => s.key(i))) if (key?.startsWith(PREFIX)) s.removeItem(key)
   } catch { /* nothing could have been kept */ }
 }
+
+/** 5.5 (R238): a first read that fails because the server is still starting is read again by itself, for about three
+ *  minutes. Milliseconds to wait, or null: this is an error, or it took too long. Reads only. */
+export function wakingWait(cause, tries) {
+  const status = cause?.status ?? (cause instanceof TypeError ? 0 : null)
+  return [0, 502, 503, 504].includes(status) && tries < 20 ? [2000, 4000, 6000][tries] ?? 10000 : null
+}

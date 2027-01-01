@@ -12,6 +12,8 @@ const VOICES = Object.freeze({
   ja: ['ja-JP-NanamiNeural', 'ja-JP-KeitaNeural'], zh: ['zh-CN-XiaoxiaoNeural', 'zh-CN-YunxiNeural'], ko: ['ko-KR-SunHiNeural', 'ko-KR-InJoonNeural'],
   ar: ['ar-EG-SalmaNeural', 'ar-EG-ShakirNeural'], es: ['es-ES-ElviraNeural', 'es-ES-AlvaroNeural'],
 })
+/** 5.5: how the voice speaks, in the languages for which the server offers it. */
+export const TONES = Object.freeze({ calm: 'Calm', warm: 'Warm', lively: 'Lively' })
 export const SPEAKERS = Object.freeze({ female: 'Female', male: 'Male' })
 /** The server's own list of high-definition voices comes first; a language without one keeps today's voice. */
 export const voiceOf = (language, speaker, hd = null) => (hd?.[language] ?? VOICES[language])[speaker === 'male' ? 1 : 0]
@@ -34,13 +36,17 @@ const tooLongOk = r => Object.hasOwn(LANGUAGES, r?.language) && whole(r.count) &
 /** One language: how many lines do not fit, and the first twenty. */
 export const readTooLong = r => ({ language: r.language, count: r.count, lines: r.lines.map(x => ({ line: x.line, overMs: x.over_ms })) })
 
+/** 5.5: the one file made from a finished voice-over: which one, and its languages in order. */
+const oneOk = d => UUID.test(d?.from ?? '') && Array.isArray(d.languages) && d.languages.length > 0 && d.languages.every(c => Object.hasOwn(LANGUAGES, c)) && typeof d.captions === 'boolean'
+
 export function readVersion(v) {
-  if (!v || !UUID.test(v.version_id ?? '') || !UUID.test(v.quote_id ?? '') || !['film', 'stills', 'voice', 'words'].includes(v.kind) || !whole(v.seconds) ||
+  if (!v || !UUID.test(v.version_id ?? '') || !UUID.test(v.quote_id ?? '') || !['film', 'stills', 'voice', 'words', 'one'].includes(v.kind) || (v.kind === 'one') !== oneOk(v.settings?.one) || !whole(v.seconds) ||
       !['intent', 'approved', 'expired', 'ready', 'failed'].includes(v.state) || !(v.reason === null || /^[a-z_]{2,40}$/.test(v.reason)) || !time(v.created_at) ||
       !(v.ended_at === null || time(v.ended_at)) || !whole(v.maximum_micro) || !v.settings || typeof v.settings !== 'object' || !Array.isArray(v.files) ||
       !v.files.every(f => text(f?.name) && whole(f.size_bytes))) refuse()
   return { id: v.version_id, video: v.quote_id, kind: v.kind, seconds: v.seconds, state: v.state, reason: v.reason, createdAt: v.created_at, endedAt: v.ended_at,
     maxMicro: v.maximum_micro, logo: v.settings.logo ?? null, voice: v.settings.voice ?? null, words: v.settings.words ?? null,
+    one: v.settings.one ? { from: v.settings.one.from, languages: v.settings.one.languages, captions: v.settings.one.captions } : null,
     tooLong: Array.isArray(v.notes?.lines) ? v.notes.lines.filter(tooLongOk).map(readTooLong) : [], cuts: v.notes?.cuts ?? [], hardToSee: v.notes?.hard_to_see ?? [], files: v.files.map(f => f.name) }
 }
 
@@ -56,7 +62,9 @@ export function readVersionList(d) {
   if (!time(d.as_of)) refuse()
   const hd = d.hd_voices ?? null
   if (hd !== null && (typeof hd !== 'object' || Array.isArray(hd) || !Object.entries(hd).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.length === 2 && v.every(n => typeof n === 'string' && HD_NAME.test(n))))) refuse()
-  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd }
+  const tones = d.tones ?? {}
+  if (typeof tones !== 'object' || !Object.entries(tones).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.every(t => Object.hasOwn(TONES, t)))) refuse()
+  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd, oneFile: d.one_file === true, tones, filmMicro: whole(d.prices?.film) ? d.prices.film : null }
 }
 
 /** What the owner is about to approve: the digest and the most it can cost, and lines that will probably not fit. */
@@ -100,6 +108,8 @@ const REASON_TEXT = Object.freeze({
   services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',
   daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
+  one_file_too_large: 'One file with all these languages would be larger than 500 MB, so it could not be downloaded. Choose fewer languages.', one_file_there: 'This voice-over already has its file with all languages.',
+  too_much_for_one_run: 'This is more than one run can finish. Nothing was made or charged. Choose fewer languages or shorten the script.', version_missing: 'This voice-over was not found. Open the page again.', file_missing: 'A file of this voice-over is missing, so nothing was made from it.',
   version_too_expensive: 'This would cost more than the limit for one version. Choose fewer languages.', storage_full: 'The storage limit is reached. Nothing is deleted by itself.',
   logo_invalid: 'This file could not be read as a picture. Use a PNG, JPEG or WebP.', logo_too_large: 'This logo file is too large. Use one of up to 5 MB.', logo_too_small: 'This logo is too small.',
   logo_empty: 'Nothing of the logo would be left.', logo_background_not_plain: 'The background is not one plain color, so it cannot be removed.', logo_missing: 'The logo file was not found. Choose it again.',
@@ -156,7 +166,13 @@ export function parseClock(value, seconds) {
 export const showClock = (ms, seconds) => ms === seconds * 1000 ? 'End' : clock(ms / 1000) + (ms % 1000 ? '.' + Math.floor(ms % 1000 / 100) : '')
 
 const list = words => words.length < 2 ? words.join('') : words.slice(0, -1).join(', ') + ' and ' + words.at(-1)
+/** 5.5 (R239): what the owner sees of the finishing versions, newest first. One that was not made is shown only while it is
+ *  the last thing that was tried and was not put away. Nothing is deleted: records and costs stay where they are. */
+export function shownVersions(versions, away = new Set()) {
+  return versions.filter((v, i) => (v.state !== 'failed' && v.state !== 'expired') || (!away.has(v.id) && !versions.some((w, k) => k !== i && w.createdAt > v.createdAt)))
+}
 export function versionTitle(v) {
+  if (v.one) return 'One file with ' + list(v.one.languages.map(c => LANGUAGES[c]))
   const spoken = v.voice ? list(v.voice.languages.map(r => LANGUAGES[r.language])) + ' voice-over' : ''
   return 'With ' + list([spoken, v.logo ? 'logo' : ''].filter(Boolean))
 }

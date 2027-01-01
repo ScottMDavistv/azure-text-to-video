@@ -18,7 +18,7 @@ import StudioStart from './StudioStart'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
-import { readProjects, rememberProjects } from './studioProjectCache.mjs'
+import { readProjects, rememberProjects, wakingWait } from './studioProjectCache.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -84,6 +84,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [projects, setProjects] = useState<StudioProject[] | null>(known?.projects ?? null)
   const [projectListError, setProjectListError] = useState(false)
   const [projectListRevision, setProjectListRevision] = useState(0)
+  const [projectListRead, setProjectListRead] = useState(0)        // read again by itself while the server starts
+  const [projectListWaking, setProjectListWaking] = useState(false)
+  const wakeTries = useRef(0)
   const manualProjectSelection = useRef(false)
   const restoredJob = useRef(false)
   const projectRef = useRef(projectId)
@@ -199,9 +202,12 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   useEffect(() => {
     if (!projectPicker || !accountIdentity) return
     const task = new AbortController()
+    let again = 0
     void api.myProjects(task.signal, projectListRevision > 0).then(async list => {
       const current = await getSignedInAccount()
       if (task.signal.aborted || current?.homeAccountId !== accountIdentity) return
+      wakeTries.current = 0
+      setProjectListWaking(false)
       setProjects(list)
       rememberProjects(browserStore, accountIdentity, list, projectRef.current)
       if (manualProjectSelection.current || projectRef.current) return
@@ -214,14 +220,22 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       }
     }).catch(cause => {
       if (task.signal.aborted) return
+      const wait = wakingWait(cause, wakeTries.current)                 // 5.5: a server that is starting is not an error
+      if (wait !== null) {
+        wakeTries.current++
+        setProjectListWaking(true)
+        again = window.setTimeout(() => setProjectListRead(n => n + 1), wait)
+        return
+      }
+      setProjectListWaking(false)
       if (cause instanceof Error && 'status' in cause && (cause.status === 401 || cause.status === 403)) {     // refused: show nothing remembered
         rememberProjects(browserStore, accountIdentity, [], '')
         setProjects(null)
       }
       setProjectListError(true)
     })
-    return () => task.abort()
-  }, [api, accountIdentity, projectListRevision])
+    return () => { task.abort(); window.clearTimeout(again) }
+  }, [api, accountIdentity, projectListRevision, projectListRead])
   const selectedProject = projects?.find(project => project.id === projectId)
   const projectAllowed = !projectPicker || !!selectedProject
   const loadMyJobs = useCallback(async (signal: AbortSignal, before: string | null, resume: string | null,
@@ -898,8 +912,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   // 5.4.2: until a project is open, one plain page. The earlier test forms are only behind "Other tools".
   if (studioPages && projectPicker && !studioOneClip && !creationUncertain && otherTools !== projectId) return (
-    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError}
-      retry={() => { setProjectListError(false); setProjectListRevision(n => n + 1) }}
+    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError} waking={projectListWaking}
+      retry={() => { wakeTries.current = 0; setProjectListError(false); setProjectListRevision(n => n + 1) }}
       open={id => {
         if (!projects?.some(project => project.id === id)) return
         selectProject(id)

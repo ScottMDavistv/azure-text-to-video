@@ -109,3 +109,53 @@ def test_each_price_has_its_own_room_in_the_meter():
 @pytest.mark.parametrize("bad", [[], {"xx": [AVA, AVA]}, {"en": [AVA]}, {"en": ["en-US-JennyNeural", AVA]}, {"en": [AVA, 5]}, {"en": None}])
 def test_the_gateway_takes_no_odd_list(bad):
     assert not gw._hd(bad)
+
+
+# ------------------------------------------------------------------------------- tones
+TONES = "STUDIO_VOICE_TONES"
+
+
+def test_a_tone_is_offered_heard_paid_and_bound_to_the_approval(studio, hd, monkeypatch):  # noqa: F811
+    doc = wanted(studio, ("en", AVA), ("fr", voice.HD["fr"][0]))
+    plain = studio.preview(doc).json()
+    calm = {**doc, "voice": {**doc["voice"], "tone": "calm"}}
+    assert "tones" not in studio.get("film-versions").json() and studio.preview(calm).status_code == 422       # off
+    monkeypatch.setenv(TONES, "calm,lively")
+    listed = studio.get("film-versions")
+    studio.checked("lv-version-list", listed)
+    assert listed.json()["tones"] == {"en": ["calm", "lively"]}
+    assert studio.preview(doc).json()["settings_digest"] == plain["settings_digest"]                            # without a tone nothing changes
+    seen = studio.preview(calm)
+    studio.checked("lv-version-preview", seen, calm)
+    tag = len("<mstts:express-as style='calm'></mstts:express-as>")
+    said = [s for x in TEXT["lines"] for s in voice.sentences(x["text"]["en"])]
+    rows = {r["language"]: r["billed"] for r in seen.json()["settings"]["voice"]["languages"]}
+    before = {r["language"]: r["billed"] for r in plain["settings"]["voice"]["languages"]}
+    assert rows["en"] == before["en"] + tag * len(said) and rows["fr"] == before["fr"] and seen.json()["settings_digest"] != plain["settings_digest"]
+    assert studio.preview({**doc, "voice": {**doc["voice"], "tone": "warm"}}).status_code == 422                 # known, but not accepted by the owner yet
+    assert studio.approve(calm, seen.json()).status_code == 202
+    report = run(studio)[1]
+    assert report["state"] == "ready", report
+    bodies = [b.decode() for k, _, _, b in studio.azure.calls if k == "speech"]
+    assert sum("<mstts:express-as style='calm'>" in b for b in bodies) == len(said) and all(("fr-FR" in b) != ("mstts" in b) for b in bodies)
+
+
+def test_a_tone_that_nobody_would_hear_is_refused(studio, hd, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(TONES, "calm")
+    for rows in ((("fr", voice.HD["fr"][0]),), (("en", "en-US-JennyNeural"),)):
+        doc = wanted(studio, *rows)
+        assert studio.preview({**doc, "voice": {**doc["voice"], "tone": "calm"}}).status_code == 422
+    for odd in ("calm,calm", "angry", "calm,angry", " calm"):
+        monkeypatch.setenv(TONES, odd)
+        assert "tones" not in studio.get("film-versions").json()
+
+
+def test_a_slower_tone_is_part_of_the_length_estimate():
+    script = {"lines": [{"shot": 1, "text": {"en": "x" * 110}}]}
+    spoken = {"languages": [{"language": "en", "voice": AVA}], "tone": "calm"}
+    assert voice.estimate(script, [10], "en") == [] and voice.estimate(script, [10], "en", voice.slower(spoken, "en"))[0]["line"] == 1
+    assert voice.slower({**spoken, "languages": [{"language": "en", "voice": "en-US-JennyNeural"}]}, "en") == 1.0
+
+
+def test_the_speech_request_without_a_tone_is_the_one_of_before():
+    assert voice.spoken_as("a & b") == "a &amp; b" and voice.to_pay("a & b") == voice.billed("a & b")
