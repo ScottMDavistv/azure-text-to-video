@@ -998,7 +998,15 @@ async def _r184_approve(project_id, quote_id, request):
         raise _problem(422, "ledger_confirmation_invalid")
 
     def run():
-        quote = _r184_admitted(project_id, authorization, quote_id, body["quote_digest"])
+        try:
+            quote = _r184_admitted(project_id, authorization, quote_id, body["quote_digest"])
+        except (AdmissionRejected, PlanRejected, HTTPException):     # 5.5 (R204): Build pressed again on a video that was approved before the switch
+            from long_video_reservations import words_bound as bound_now
+            stored = _r184_quote(project_id, authorization, quote_id) if bound_now() else None
+            before = ledger_studio.approved_before(_r184_deps()[0], stored) if stored is not None and stored.quote_digest == body["quote_digest"] else None
+            if before is None:
+                raise
+            return before
         _safe_quote(project_id, quote)
         put_back = set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
