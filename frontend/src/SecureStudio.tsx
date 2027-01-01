@@ -856,6 +856,16 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       return video
     } }
   }, [api, projectId, validHistoryProject, accountIdentity])
+  // 5.5 (R220): the saved clips, with the same second look at the account before a file reaches the page
+  const segments = useMemo(() => {
+    if (!filmVersions || !projectId || !validHistoryProject) return null
+    const real = api.segments(projectId)
+    return { ...real, file: async (video: string, position: number, signal?: AbortSignal) => {
+      const clip = await real.file(video, position, signal)
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
+      return clip
+    } }
+  }, [api, projectId, validHistoryProject, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
   if (r184Setup && canOpenLongVideo && setupProject === projectId) return (
@@ -898,7 +908,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         return video
       } : undefined}
       oldPrompts={studioPages ? (quoteId, signal) => api.longVideoPrompts(projectId, quoteId, signal) : undefined}
-      pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
+      pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, segments: segments ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
         services: api.services(projectId), stopLedger: signal => api.ledgerSetupStop(projectId, signal), readLedger: signal => api.ledgerSetupStatus(projectId, signal),
         openSetup: r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
       onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />

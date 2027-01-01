@@ -583,13 +583,17 @@ def _redo_sound(base, body):
     return {"sound": asked}
 
 
+@contextmanager
 def _saved_videos():
-    """The private videos, read only. Without them no clip could be reused."""
+    """The private videos, read only. Without them no clip could be reused. 5.5 (R220): a clip in the bin is not there."""
+    import film_segments
+    import film_version_routes
     import long_video_hosted as hosted
     settings = hosted.export_settings()
     if settings is None:
         raise _problem(422, "redo_base_unavailable")
-    return hosted.open_export_container(settings[0])
+    with hosted.open_export_container(settings[0]) as container:
+        yield film_segments.without_binned(container, os.environ, lambda: film_version_routes._versions_table())
 
 
 def _replacements(body, places):

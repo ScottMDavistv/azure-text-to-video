@@ -66,7 +66,7 @@ export function readVersionList(d) {
   if (hd !== null && (typeof hd !== 'object' || Array.isArray(hd) || !Object.entries(hd).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.length === 2 && v.every(n => typeof n === 'string' && HD_NAME.test(n))))) refuse()
   const tones = d.tones ?? {}
   if (typeof tones !== 'object' || !Object.entries(tones).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.every(t => Object.hasOwn(TONES, t)))) refuse()
-  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd, oneFile: d.one_file === true, safety: d.safety === true, tones, filmMicro: whole(d.prices?.film) ? d.prices.film : null }
+  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd, oneFile: d.one_file === true, safety: d.safety === true, segments: d.segments === true, tones, filmMicro: whole(d.prices?.film) ? d.prices.film : null }
 }
 
 /** What the owner is about to approve: the digest and the most it can cost, and lines that will probably not fit. */

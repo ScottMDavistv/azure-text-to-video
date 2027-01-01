@@ -306,7 +306,7 @@ def read(name, d):
     if name == "lv-services":
         return _services(d)
     if name == "lv-version-list":
-        _need(set(d) - {"hd_voices", "one_file", "prices", "tones", "safety"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and d.get("one_file", True) is True and _tones(d.get("tones", {})) and d.get("safety", True) is True and ("prices" not in d or (type(d["prices"]) is dict and set(d["prices"]) == {"film"} and _whole(d["prices"]["film"]))) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
+        _need(set(d) - {"hd_voices", "one_file", "prices", "tones", "safety", "segments"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and d.get("one_file", True) is True and _tones(d.get("tones", {})) and d.get("safety", True) is True and d.get("segments", True) is True and ("prices" not in d or (type(d["prices"]) is dict and set(d["prices"]) == {"film"} and _whole(d["prices"]["film"]))) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])
         for v in d["versions"]:
             _version(v)
