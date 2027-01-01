@@ -15,7 +15,7 @@ from long_video_assembly import _MOV_INPUT
 
 # at most this is silence: under -78 dB nobody hears anything. A quiet last consonant or a room's own tone is far above it, so it
 # counts as speech and stays. Then: what is kept of the silence before and after
-HUSH, HEAD, TAIL = 4, voice.RATE // 25, voice.RATE // 8
+HUSH, HEAD, TAIL = 4, voice.HEAD, voice.TAIL
 ALIKE = 0.8                                                  # a factor of 2.2, in loudness and in brightness
 MIDDLE = 1.15                                                # the most for the part between a sentence's two ends
 TARGET, PEAK = 3300, 26_000                                  # about -20 dB, and never above -2 dB

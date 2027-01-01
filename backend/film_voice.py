@@ -16,6 +16,7 @@ FASTEST = 1.08
 LEAD, GAP, PAUSE = RATE // 5, RATE // 4, RATE // 10        # before a shot's first word, between lines, the shortest between sentences
 BREATH = RATE * 7 // 20                                    # between sentences where there is room for it
 SPARE = RATE // 100
+HEAD, TAIL = RATE // 25, RATE // 8                         # the silence that stays before and after each sentence (finishing_sound.trimmed)
 # language: (its name for the translator, voices that Azure offers ready-made, the first one by default)
 LANGUAGES = {
     "en": ("en", ("en-US-JennyNeural", "en-US-GuyNeural")), "fr": ("fr", ("fr-FR-DeniseNeural", "fr-FR-HenriNeural")),
@@ -294,8 +295,8 @@ def slower(spoken, language):
 
 def estimate(script, shots, language, longer=1.0):
     """Before any payment: every line that will probably not fit, from the language's usual pace, by the same rules as
-    the real speech. ``longer``: for a tone that speaks more slowly."""
-    lengths = [[int(len(s) / PACE[language] * longer * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
+    the real speech. ``longer``: for a tone that speaks more slowly. The breath that stays around every sentence counts too."""
+    lengths = [[HEAD + TAIL + int(len(s) / PACE[language] * longer * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
     return lay(script, shots, lengths)[2]
 
 
