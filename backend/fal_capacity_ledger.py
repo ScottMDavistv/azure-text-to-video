@@ -456,7 +456,9 @@ CARD_USD = re.compile(r"(0|[1-9][0-9]?)(\.[0-9]{1,9})?")
 
 def price_cards(text):
     """LEDGER_PRICE_CARDS -> {(endpoint, resolution, aspect ratio, unit): card with its digest}, or ValueError. An expired
-    card is kept: it simply prices nothing. A malformed or doubled one stops the program at its start."""
+    card is kept: it simply prices nothing. A card may be renewed beside the one before it, so that a video being made keeps
+    its own: the newest is found by those four, the older one by its digest as well. Two of the same time, more than two of
+    one kind, or a malformed one stop the program at its start."""
     cards = json.loads(text)
     if type(cards) is not list or not 1 <= len(cards) <= 50:
         raise ValueError("price cards")
@@ -469,9 +471,13 @@ def price_cards(text):
         if not checked < expires <= checked + CARD_MAX_AGE:
             raise ValueError("price card dates")
         key = (c["endpoint"], c["resolution"], c["aspectRatio"], c["unit"])
-        if key in out:
-            raise ValueError("price card doubled")
-        out[key] = {**c, "digest": sha256(_canon_json(c).encode()).hexdigest()}
+        card, other = {**c, "digest": sha256(_canon_json(c).encode()).hexdigest()}, out.get(key)
+        if other is not None:
+            if checked == _utc(other["checkedAt"]) or any(len(k) > 4 and k[:4] == key for k in out):
+                raise ValueError("price card doubled")
+            older, card = sorted((other, card), key=lambda x: _utc(x["checkedAt"]))
+            out[key + (older["digest"],)] = older
+        out[key] = card
     return out
 
 
@@ -828,32 +834,35 @@ class Ledger:
                 return None
             # R248: a shape stopped by a bill above its maximum stays stopped also when the cards are taken away
             return None if shape in json.loads(cur.get("stoppedShapes", "{}")) else p
-        if self._card_for(cur, shape, p) is None:
+        # its own card; if that one is gone, another may price the shape, and then the send says ``price_changed``
+        if self._card_for(cur, shape, p, card) is None and (not card or self._card_for(cur, shape, p) is None):
             return None
         return p
 
-    def _basis_ends(self, cur, shape, max_age):
+    def _basis_ends(self, cur, shape, max_age, card=None):
         """R248: when the card or Fal's estimate behind this shape's price runs out, whichever is first."""
-        card, p = self._card(shape), json.loads(cur.get("prices", "{}")).get(shape)
+        card, p = self._card(shape, card), json.loads(cur.get("prices", "{}")).get(shape)
         if card is None or p is None:
             return self.clock()
         return min(_utc(card["expiresAt"]), _utc(p["receivedAt"]) + max_age)
 
-    def _card(self, shape):
-        """This shape's card while it is valid, or None."""
+    def _card(self, shape, digest=None):
+        """This shape's newest valid card, or exactly the one with ``digest`` while it is valid, or None."""
         spec = self.shapes.get(shape)
         b = spec["billing"] if spec is not None else {}
-        card = (self.cards or {}).get((spec and spec["endpoint"], b.get("resolution"), b.get("aspect_ratio"), spec and spec["unit"]))
-        return card if card is not None and _utc(card["checkedAt"]) <= self.clock() < _utc(card["expiresAt"]) else None
+        key, now = (spec and spec["endpoint"], b.get("resolution"), b.get("aspect_ratio"), spec and spec["unit"]), self.clock()
+        mine = [c for k, c in (self.cards or {}).items() if k[:4] == key and digest in (None, c["digest"])
+                and _utc(c["checkedAt"]) <= now < _utc(c["expiresAt"])]
+        return max(mine, key=lambda c: _utc(c["checkedAt"]), default=None)
 
     def _card_total(self, card, shape):
         return shot_bound_nano(self.shapes[shape]["units"], card["usdPerUnit"], 0)
 
-    def _card_for(self, cur, shape, p):
+    def _card_for(self, cur, shape, p, digest=None):
         """R248: the card that, together with Fal's exact estimate, prices this shape now. None, and so no approval and
         no send, without an exact estimate, without a valid card, when either of Fal's figures is above the card, or after
         a bill above the approved maximum (until a newer card covers what was billed)."""
-        card = self._card(shape)
+        card = self._card(shape, digest)
         if card is None or p.get("exact") is not True or Decimal(p["unitPrice"]) > Decimal(card["usdPerUnit"]) \
                 or int(p["estimateNano"]) > self._card_total(card, shape):
             return None
@@ -1859,8 +1868,9 @@ class Ledger:
         elif price is None:
             reason = "price_stale"
         elif (price["unit"] != item["unit"] or price["unitPrice"] != item["unitPrice"]
-              or self._bound(item["shape"], price) > _n(item["maxChargeNano"])
-              or (self.cards is not None and item.get("priceCard") and item["priceCard"] != self._valid_card(item["shape"])["digest"])):
+              # approved without a card: Fal's own figures against the approved maximum, as ever. With one: that card, no other
+              or shot_bound_nano(self.shapes[item["shape"]]["units"], price["unitPrice"], price["estimateNano"]) > _n(item["maxChargeNano"])
+              or (item.get("priceCard") and self._card(item["shape"], item["priceCard"]) is None)):
             reason = "price_changed"
         elif self._capacity(cur) < 0:
             reason = "insufficient_capacity"
@@ -1871,7 +1881,7 @@ class Ledger:
             ends = self.clock() + timedelta(seconds=AUTH_TTL_SECONDS) + SEND_MARGIN
             if _utc(approval["cutoff"]) < ends:
                 reason = "cutoff_passed"
-            elif self._basis_ends(cur, item["shape"], PRICE_FRESH_SEND) < ends:
+            elif self._basis_ends(cur, item["shape"], PRICE_FRESH_SEND, item.get("priceCard")) < ends:
                 reason = "price_stale"
         cmd_fields = dict(callerOid=caller.oid, executionId=caller.execution_id, attempt=attempt_key,
                           payloadHash=h, command="markSending")

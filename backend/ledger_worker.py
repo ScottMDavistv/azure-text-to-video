@@ -502,6 +502,12 @@ def fal_said_no(status, body):
         and doc["detail"].startswith(FAL_REFUSAL_WORDS.get(status, ()))
 
 
+def _answered(value):
+    """The HTTP number Fal answered with, for the log."""
+    seen = re.fullmatch(r"(?:status|unproven)_([1-5][0-9]{2})", value)
+    return {"status": int(seen[1])} if seen else {}
+
+
 def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=None):
     """Make the single POST. Returns (SENT, request_id) | (NOT_SENT, reason) | (SEND_UNKNOWN, reason).
     v3 §8: when ``locators`` (a dict) is given, Fal's returned status_url and response_url are copied
@@ -673,6 +679,8 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
     refused = {"fal_status": int(value[len("status_"):])} if value.startswith("status_") else {}
     rec = _report(client, "record_unknown", {"attempt_key": attempt, **refused}, execution_id, attempt,
                   lambda a: a.get("state") == "unknown")
+    # R252: the ledger takes a 401, 402 or 403 for Fal's refusal, so an unproven one stays out of it; the log keeps the number
     diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec,
+              **_answered(value),
               reason="fal_refused" if refused.get("fal_status") in FAL_REFUSED else "send_unconfirmed")
     return ShotResult(SEND_UNKNOWN, recorded=rec, detail=value)

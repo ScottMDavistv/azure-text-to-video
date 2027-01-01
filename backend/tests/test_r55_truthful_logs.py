@@ -206,3 +206,12 @@ def test_studio_says_refused_only_for_a_proven_refusal_and_nothing_is_sent_again
     s.quiet(24)
     b = until(s, q, ("failed",), 15)                                  # proven never to have arrived: the hold is given back
     assert (b["phase"], s.fal.posts) == ("failed", 2) and (b["reason"] == "fal_refused") is (reason == "fal_refused")
+
+
+@pytest.mark.parametrize("outcome, number", [("unproven_401", 401), ("status_500", 500), ("status_403", 403), ("transport", None)])
+def test_the_log_keeps_the_number_fal_answered_with(monkeypatch, outcome, number):
+    """Second look, 10. The ledger still gets only what is proven."""
+    out = []
+    monkeypatch.setattr(diag, "_write", out.append)
+    diag.emit("worker_shot", outcome=lw.SEND_UNKNOWN, **lw._answered(outcome))
+    assert json.loads(out[0]).get("status") == number
