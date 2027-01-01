@@ -17,16 +17,28 @@ const failed = (change) => judge({ ...good, ...change }).filter((p) => !p.ok).le
 
 test('facts hold no name, account or token', () => {
   const raw = token({ iat: T, auth_time: T, amr: ['mfa', 'Scary <b>'], oid: 'someone', preferred_username: 'a@b.c' })
-  assert.deepEqual(facts(raw), { version: '2.0', issuedAt: T, signInTime: T, signInTimeKind: 'whole number', methods: ['mfa'] })
+  assert.deepEqual(facts(raw), { version: '2.0', issuedAt: T, signInTime: T, signInTimeKind: 'whole number', problems: [], methods: ['mfa'] })
   for (const bad of ['', 'x', undefined, null]) assert.throws(() => facts(bad), /not a readable token/)
 })
 
 test('everything proven is PASS only when ADMIN also saw the second factor', () => {
   const points = judge(good)
-  assert.equal(points.length, 5)
+  assert.equal(points.length, 6)
   assert.equal(verdict(points, true), 'PASS')
   for (const saw of [false, null, undefined, 'yes']) assert.equal(verdict(points, saw), 'HOLD')
   assert.equal(verdict([], true), 'HOLD')
+})
+
+test('what is missing or malformed is named, never shown', () => {
+  assert.deepEqual(facts(token({ ver: undefined, auth_time: '5', amr: 'mfa' })).problems, ['ver missing', 'iat missing', 'auth_time malformed', 'amr malformed'])
+  assert.equal(failed({ again: facts(token({ ver: '1.0', iat: T + 41, auth_time: T + 40, amr: ['mfa'] })) }), 1)
+})
+
+test('the script that shows the page allows nothing but the page and Microsoft', async () => {
+  const script = await readFile(new URL('../sign-in-check/open_sign_in_check.ps1', import.meta.url), 'utf8')
+  assert.match(script, /default-src 'none'/)
+  assert.deepEqual([...new Set(script.match(/https:\/\/[^\s;"']+/g))], ['https://login.microsoftonline.com'])
+  assert.match(script, /another program already answers/)
 })
 
 test('each missing proof holds', () => {
