@@ -1,5 +1,12 @@
 {
+ "name": "r246",
  "release": "5.5.0, way back: the lasting Fal record is switched off",
+ "after": {
+  "2-ledger-and-jobs": [
+   "writer",
+   "reader"
+  ]
+ },
  "subscription": "@@SUBSCRIPTION@@",
  "api_version": "2024-03-01",
  "log_workspace": "@@LOG_WORKSPACE@@",

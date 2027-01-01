@@ -1,4 +1,5 @@
 {
+ "name": "1-mp4",
  "release": "5.5.0, first part: for the MP4",
  "subscription": "@@SUBSCRIPTION@@",
  "api_version": "2024-03-01",
@@ -319,7 +320,7 @@
      "needs": [
       "api-old-off"
      ],
-     "quiet_seconds": 0,
+     "quiet_seconds": 300,
      "image": "@@STUDIO_IMAGE@@",
      "revision": "r55-550",
      "web": [
@@ -408,7 +409,7 @@
      "needs": [
       "studio"
      ],
-     "quiet_seconds": 0,
+     "quiet_seconds": 300,
      "env": {
       "STUDIO_WAKE_API_AT_START": "true"
      },

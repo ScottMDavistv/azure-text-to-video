@@ -28,14 +28,25 @@ def image(name):
     return f"registry.example/{name}@sha256:{sha256(name.encode()).hexdigest()}"
 
 
+def built(plan):
+    """What earlier rollouts proved, as ``chain`` gives it: each step that this plan says it needs, and nothing about the state."""
+    first = {"name": "5.4.4-I1", "receipt": "d41f7d2f" + "0" * 52 + "a74e", "result": "PASS", "done": {}, "end": None}
+    return [first, *({"name": n, "receipt": sha256(n.encode()).hexdigest(), "result": "PASS", "done": {s: [] for s in ids}, "end": None} for n, ids in plan.get("after", {}).items())]
+
+
+def receipt_of(plan, *ids):
+    return {"name": plan["name"], "receipt": sha256(repr(ids).encode()).hexdigest(), "result": "STAGE DONE", "done": {s: [] for s in ids}, "end": None}
+
+
 def values(plan):
     text = json.dumps(plan)
     out = {}
     for name in set(sp.MARK.findall(text)) - {"VOICE_EVENT", "SWITCHED"}:
         out[name] = image(name.lower()) if name.endswith(("_IS", "_IMAGE")) and name != "API_REVISION_IS" else f"https://{name.lower().replace('_', '-')}.example" if name.endswith("_URL") else "v-" + name.lower()
     out["START"] = {}
+    out["BUILT_ON"] = built(plan)
     for k, p in plan["parts"].items():
-        doc = json.loads(json.dumps(JOB)) if p["kind"] == "jobs" else {"activeRevisions": [p["name"] + "--old"] + ([p["name"] + "--r1", p["name"] + "--r2", p["name"] + "--r3"] if "stop_older" in text and k == "api" else []), "properties": {"provisioningState": "Succeeded", "template": {"revisionSuffix": "old", "containers": [{"name": "c", "env": []}]}, "configuration": {
+        doc = json.loads(json.dumps(JOB)) if p["kind"] == "jobs" else {"revisions": {}, "activeRevisions": [p["name"] + "--old"] + ([p["name"] + "--r1", p["name"] + "--r2", p["name"] + "--r3"] if "stop_older" in text and k == "api" else []), "properties": {"provisioningState": "Succeeded", "template": {"revisionSuffix": "old", "containers": [{"name": "c", "env": []}]}, "configuration": {
             "activeRevisionsMode": "Multiple" if k == "api" else "Single", "ingress": {"traffic": [{"revisionName": p["name"] + "--old", "weight": 100}]}}}}
         doc["name"] = p["name"]
         doc["properties"]["template"]["containers"][0]["image"] = out[p["image_now"].strip("@")]
@@ -109,7 +120,7 @@ def test_a_plan_that_is_not_whole_is_not_sealed(change, why):
         sp.seal(plan, v, root=ROOT / "deploy/r55")
 
 
-def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path, capsys):
+def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path, capsys, monkeypatch):
     plan = json.loads(MP4.read_text())
     v = values(plan)
     got = json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", leave_out=["studio-wakes-the-api"]))
@@ -117,8 +128,10 @@ def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path,
     with pytest.raises(sp.NotWhole, match="no such step"):
         sp.seal(plan, v, root=ROOT / "deploy/r55", leave_out=["studio-wakes-the-apy"])
     (tmp_path / "start.json").write_text(json.dumps(v.pop("START")))
+    v.pop("BUILT_ON")
     (tmp_path / "v.json").write_text(json.dumps(v))
-    args = [str(MP4), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json")]
+    monkeypatch.setattr(sp, "chain", lambda paths: built(plan))
+    args = [str(MP4), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json"), "--receipts", "receipt.json"]
     assert sp.main(args) == 0 and sha256((tmp_path / "out.json").read_bytes()).hexdigest() in capsys.readouterr().out
     assert sp.main(args) == 2 and "there already" in capsys.readouterr().out               # a sealed plan is never written over
 
@@ -186,6 +199,9 @@ def test_a_step_that_others_need_is_left_out_only_when_the_start_shows_it():
     with pytest.raises(sp.NotWhole, match="voice is left out, other steps need it"):
         sealed(plan, v, leave_out=["voice"])
     v["START"]["voice"]["properties"]["template"]["containers"][0]["image"] = v["VOICE_IS"] = v["VOICE_IMAGE"]
+    with pytest.raises(sp.NotWhole, match="no receipt shows that it is done"):           # Azure looks as if it were done; that is not enough
+        sealed(plan, v, leave_out=["voice"])
+    v["BUILT_ON"].append(receipt_of(plan, "voice"))
     got = sealed(plan, v, leave_out=["voice"])
     assert got["done_before"] == ["voice"] and got["stages"][0]["steps"][0]["id"] == "api"
 
@@ -237,9 +253,11 @@ def test_what_is_left_becomes_a_new_plan_from_what_is_installed():
     plan, s = json.loads(SAFETY.read_text()), steps("5-content-check")
     done = ["voice-safety", "api-safety", "api-safety-visitors", "api-safety-old-off"]
     v = values(plan)
+    v["BUILT_ON"].append(receipt_of(plan, *done))
     with pytest.raises(sp.NotWhole, match="is left out, other steps need it"):
         sealed(plan, v, leave_out=done)
     v = values(plan)
+    v["BUILT_ON"].append(receipt_of(plan, *done))
     for k in done[:2]:
         put_in(v, s[k], plan)
     api = v["START"]["api"]

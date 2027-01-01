@@ -55,7 +55,7 @@ class Real(World):
             if k == "reader":
                 doc.update(every=40, report={"generation": 0})
             parts[p["name"]] = doc
-            p["start"] = base.as_it_is(doc)
+            p["start"] = base.as_it_is(doc, p, self.plan["subscription"])
         reports = {"'check': 'starts'": {"pass": True}}
         for name, q in self.plan["probes"].items():
             said = {**nested(q["equals"]), **{k: 5 for k in q["keep"]}}

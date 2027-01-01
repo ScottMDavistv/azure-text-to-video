@@ -70,19 +70,19 @@ def test_the_way_back_changes_how_often_it_looks_and_nothing_else(v, lost):
     before, key = v.load()["parts"][NAME]["properties"], sha(v)
     if lost:
         v.fault("--method patch", "lose")
-    assert v.go("-Back", "-Approved", key) == 0 and v.every() == 300 and v.changes == [NAME], v.said
+    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 0 and v.every() == 300 and v.changes == [NAME], v.said
     before["configuration"]["eventTriggerConfig"]["scale"]["pollingInterval"] = 300
     assert v.load()["parts"][NAME]["properties"] == before
-    assert v.go("-Back", "-Approved", key) == 0 and v.changes == [NAME]                        # once more: nothing to do
+    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 0 and v.changes == [NAME]                        # once more: nothing to do
 
 
 def test_the_approval_of_another_change_changes_nothing(v):
     key = sha(v)
     v.edit(lambda x: x["parts"][NAME]["properties"]["template"]["containers"][0]["env"].append({"name": "X", "value": "y"}))
-    assert v.go("-Back", "-Approved", key) == 2 and "not the approved change" in v.said and v.changes == []
+    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 2 and "not the approved change" in v.said and v.changes == []
 
 
 def test_a_way_back_that_never_arrives_is_said_and_not_repeated(v):
     key = sha(v)
     v.fault("--method patch", "refuse", error="ERROR: (Conflict)")
-    assert v.go("-Back", "-Approved", key) == 2 and "did not arrive" in v.said and v.every() == 60 and sum("--method patch" in c[1] for c in v.load()["calls"]) == 1
+    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 2 and "did not arrive" in v.said and v.every() == 60 and sum("--method patch" in c[1] for c in v.load()["calls"]) == 1

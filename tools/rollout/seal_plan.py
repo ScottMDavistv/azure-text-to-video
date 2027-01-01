@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R214: one release plan, made complete and sealed. Offline; it reads files only.
 
-  python tools/rollout/seal_plan.py deploy/r55/plans/1-mp4.json values.json sealed.json --start start.json [--leave-out step ...]
+  python tools/rollout/seal_plan.py deploy/r55/plans/1-mp4.json values.json sealed.json --start start.json --receipts <5.4.4 receipt> [rollout-folder ...] [--leave-out step ...]
 
 ``values.json`` holds the values that the plan names as @@NAME@@: image digests from the reviewed image receipt, the present
 images, addresses, prices. No secret belongs there, and a name that looks like one is refused. ``--start`` is how every part is now, whole, as
@@ -9,11 +9,17 @@ images, addresses, prices. No secret belongs there, and a name that looks like o
 schedule too, by ``voice_job_schedule.py``. ``--leave-out`` takes out steps: of parts that ADMIN keeps switched off, or that are
 installed already. If a step that stays needs one of them, the start must show that it is installed. Every check program is written into the plan, so the plan's SHA-256 covers it too.
 
+``--receipts`` is the chain that this plan stands on, oldest first: the receipt of the 5.4.4 install, then the folder of every rollout of 5.5
+since then. Each folder is read whole: its plan, every checkpoint, its receipt. A step that is left out or lies in an earlier plan counts
+only if its own checkpoint there says "done", and an old program only if both proofs that it is stopped are there, 300 seconds apart. Each
+receipt's hash and the state after the last one go into the plan; the rollout begins only if Azure is still in that state.
+
 It prints the steps and the SHA-256 that ADMIN approves. Anything that is missing, left over or unknown ends it."""
 import argparse
 import json
 import re
 import sys
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -23,6 +29,10 @@ import voice_job_schedule as schedule  # noqa: E402
 MARK = re.compile(r"@@([A-Z0-9_]+)@@")
 SECRET = re.compile(r"(^|_)(KEY|SECRET|TOKEN|PASSWORD|CONNECTION_STRING|SAS)(_|$)")
 IMAGE = re.compile(r"[a-z0-9.]+/[a-z0-9./_-]+@sha256:[0-9a-f]{64}")
+
+
+ANCHOR = ("d41f7d2f", "a74e")                                       # the 5.4.4 install, 5.4.4-I1, PASS: how its receipt's SHA-256 begins and ends
+TWICE = 300                                                     # seconds between the two proofs that an old program is stopped
 
 
 class NotWhole(ValueError):
@@ -55,6 +65,79 @@ def installed(step, start):
         and ("stop_revision" not in step or step["stop_revision"] not in doc["activeRevisions"])
 
 
+def _when(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _stopped(proofs, pace):
+    """{revision} whose two proofs are whole and far enough apart."""
+    return {p["revision"] for p in proofs or [] if p["who"]["id"].endswith("/" + p["revision"].lower()) and p["quiet"] >= TWICE and (_when(p["second"]) - _when(p["first"])).total_seconds() >= TWICE * pace}
+
+
+def link(folder, before, *, pace=1):
+    """One rollout that is over, read whole: {name, plan, receipt, result, last, done: {step: [revisions proven stopped]}, end}. ``before``:
+    the links before it; its own plan must name exactly those."""
+    said = f"the rollout in {folder.name}"
+    plan_text = (folder / "plan.json").read_text(encoding="utf-8")
+    plan, plan_sha = json.loads(plan_text), sha256(plan_text.encode()).hexdigest()
+    cps, last = [], ""
+    for n, f in enumerate(sorted(folder.glob("cp-*.json")), 1):
+        text = f.read_text(encoding="utf-8")
+        cp = json.loads(text)
+        _need(f.name == f"cp-{n:04d}.json" and cp["n"] == n and cp["before"] == last and cp["plan"] == plan_sha and (not cps or cp["script"] == cps[0]["script"]), f"{said}: {f.name} is not in its place")
+        last = sha256(text.encode()).hexdigest()
+        cps.append(cp)
+    _need(cps and cps[0]["state"] == "base" and cps[0]["step"] == "start", f"{said} never began")
+    receipts = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in sorted(folder.glob("receipt-*.json"))]
+    receipts = [(f, r) for f, r in receipts if not r["check_only"]]
+    _need(receipts, f"{said} has no receipt")
+    file, receipt = receipts[-1]
+    _need(receipt["plan"] == plan_sha and receipt["script"] == cps[0]["script"] and receipt["last_checkpoint"] == last and receipt["pace"] == pace, f"{said}: the receipt does not belong to its checkpoints")
+    _need(receipt["result"] in ("PASS", "STAGE DONE", "STOPPED") and receipt["nobody_else"] is True, f"{said} has no result")
+    _need([(b["name"], b["receipt"]) for b in plan["built_on"]] == [(b["name"], b["receipt"]) for b in before], f"{said} was built on other receipts than these")
+    end = {n: {"face": face, "revisions": cps[0]["revisions"].get(n)} for n, face in cps[0]["base"].items()}
+    steps, done, begun = {s["id"]: s for g in plan["stages"] for s in g["steps"]}, {}, {}
+    for cp in cps[1:]:
+        if cp["state"] == "intent":
+            begun[cp["step"]] = cp
+        elif cp["state"] == "not-sent":
+            begun.pop(cp["step"])
+        elif cp["state"] == "done":
+            was = begun.pop(cp["step"])
+            _need(cp["step"] in steps and was["after"] == cp["after"] and was["from"] == end[cp["part"]]["face"], f"{said}: step {cp['step']} does not follow from the one before it")
+            end[cp["part"]] = {"face": cp["after"], "revisions": cp["revisions"]}
+            done[cp["step"]] = sorted(_stopped(cp["stopped"], pace))
+        else:
+            _need(False, f"{said}: an unknown checkpoint")
+    for name, drained in done.items():                                 # a revision that one step switched off, and a later one of the same plan proved
+        s = steps[name]
+        if "stop_revision" in s:
+            proven = drained + [r for later in done.values() for r in later]
+            _need(s["stop_revision"] in proven, f"{said}: {s['stop_revision']} is not proven stopped twice")
+        elif "revision" in s and plan["parts"][s["part"]]["start"]["properties"]["configuration"]["activeRevisionsMode"] == "Single":
+            _need(drained, f"{said}: step {name} did not prove twice that the old program is stopped")
+    if receipt["result"] == "PASS":
+        _need(set(done) == set(steps) and not begun and receipt["activity_confirmed"] is True, f"{said} says PASS, but not every step is done")
+    return {"name": plan["name"], "plan": plan_sha, "receipt": sha256(file.read_bytes()).hexdigest(), "result": receipt["result"], "last": last, "left_open": sorted(begun), "done": done, "end": end}
+
+
+def chain(paths, *, pace=1, anchor=ANCHOR):
+    """The links, oldest first. The first is the receipt of 5.4.4 itself, the others are folders."""
+    _need(paths and Path(paths[0]).is_file(), "the chain begins with the receipt of the 5.4.4 install (--receipts)")
+    raw = Path(paths[0]).read_bytes()
+    sha = sha256(raw).hexdigest()
+    _need(sha.startswith(anchor[0]) and sha.endswith(anchor[1]) and b"PASS" in raw, f"{Path(paths[0]).name} is not the receipt of the 5.4.4 install")
+    out = [{"name": "5.4.4-I1", "receipt": sha, "result": "PASS", "done": {}, "end": None}]
+    for p in paths[1:]:
+        new = link(Path(p), out, pace=pace)
+        if out[-1]["end"]:                                             # each rollout began where the one before it ended
+            first = json.loads((Path(p) / "cp-0001.json").read_text(encoding="utf-8"))
+            for part, was in out[-1]["end"].items():
+                _need(part not in first["base"] or (first["base"][part], first["revisions"].get(part)) == (was["face"], was["revisions"]), f"{new['name']} did not begin where {out[-1]['name']} ended: {part}")
+        out.append(new)
+    return out
+
+
 def older(step, start):
     """One step for each active revision that has no visitors. None of them is deleted; each can be switched on again."""
     doc = start[step["part"]]
@@ -63,13 +146,22 @@ def older(step, start):
     names = sorted(set(doc["activeRevisions"]) - seen)
     _need(names, f"{step['part']} has no older active revision")
     rest = {k: v for k, v in step.items() if k not in ("id", "stop_older", "quiet_seconds")}
-    return [{"id": f"{step['id']}-{n}", **rest, "stop_revision": name, "quiet_seconds": step["quiet_seconds"] if n == len(names) else 1} for n, name in enumerate(names, 1)]
+    return [{"id": f"{step['id']}-{n}", **rest, "stop_revision": name, "quiet_seconds": step["quiet_seconds"] if n == len(names) else 1,
+             **({"drains": names} if n == len(names) else {"drained_by": f"{step['id']}-{len(names)}"})} for n, name in enumerate(names, 1)]
 
 
 def seal(plan, values, *, root, job=None, leave_out=()):
     """``values["START"]``: how every part is now (``--start``). ``job``: the voice job, if it is not to come from there."""
     values = dict(values)
-    start = values.pop("START", None)
+    start, built_on = values.pop("START", None), values.pop("BUILT_ON", None)
+    _need(built_on, "the receipts that this plan stands on are missing (--receipts)")
+    before = {}
+    for b in built_on:
+        for s in b["done"]:
+            before.setdefault(b["name"], {})[s] = b
+    for name, ids in plan.get("after", {}).items():
+        for i in ids:                                                  # "api-older-off" stands for its last numbered step
+            _need(any(s == i or re.fullmatch(re.escape(i) + r"-\d+", s) for s in before.get(name, {})), f"this plan needs step {i} of {name}, and no receipt shows that it is done")
     _need(type(start) is dict and set(start) >= set(plan["parts"]), "how every part is now is missing (--start)")
     start = {k: start[k] for k in plan["parts"]}
     if job is None:
@@ -84,6 +176,9 @@ def seal(plan, values, *, root, job=None, leave_out=()):
     gone = [s for g in plan["stages"] for s in g["steps"] if s["id"] in leave_out and "env" in s]
     for g in plan["stages"]:
         g["steps"] = [s for s in g["steps"] if s["id"] not in leave_out]
+        for s in g["steps"]:                                           # an old program is always proven stopped twice; a plan cannot ask for less
+            if "quiet_seconds" in s:
+                s["quiet_seconds"] = max(TWICE, s["quiet_seconds"])
         g["steps"] = [x for s in g["steps"] for x in (older(s, start) if s.get("stop_older") else [s])]
     plan["stages"] = [g for g in plan["stages"] if g["steps"]]
     _need(plan["stages"], "nothing is left to do")
@@ -120,9 +215,11 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         _need(only is None or now["activeRevisions"] == [only], f"{name} has other active revisions than {only}")
         p["start"] = now
     for s in out:
+        _need(s["id"] in before.get(plan["name"], {}), f"{s['id']} is left out, other steps need it, and no receipt shows that it is done")
         _need(installed(s, start), f"{s['id']} is left out, other steps need it, and the start does not show that it is installed")
     left = sorted(set(values) - used - {"VOICE_EVENT"})
     _need(not left, "nothing in this plan uses " + ", ".join(left))
+    plan["built_on"] = built_on
     if out:
         plan["done_before"] = [s["id"] for s in out]
     for s in (s for g in plan["stages"] for s in g["steps"]):
@@ -150,17 +247,21 @@ def main(argv=None):
     p.add_argument("values", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--start", type=Path, required=True)
+    p.add_argument("--receipts", nargs="+", required=True)
     p.add_argument("--leave-out", nargs="*", default=[])
     a = p.parse_args(argv)
     try:
         _need(not a.out.exists(), f"{a.out} is there already")
-        text = seal(json.loads(a.plan.read_text(encoding="utf-8")), {**json.loads(a.values.read_text(encoding="utf-8-sig")), "START": json.loads(a.start.read_text(encoding="utf-8-sig"))},
+        held = json.loads(a.plan.read_text(encoding="utf-8")).get("held_for")
+        _need(not held, f"this plan is not for this release; it waits for {held}")
+        text = seal(json.loads(a.plan.read_text(encoding="utf-8")), {**json.loads(a.values.read_text(encoding="utf-8-sig")), "START": json.loads(a.start.read_text(encoding="utf-8-sig")), "BUILT_ON": chain(a.receipts)},
                     root=a.plan.resolve().parents[1], leave_out=a.leave_out)
     except (NotWhole, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
         print(f"NOT SEALED: {exc if not isinstance(exc, KeyError) else 'missing ' + str(exc)}")
         return 2
     a.out.write_bytes(text.encode())
     print(told(text))
+    print("Built on: " + "; ".join(f"{b['name']} {b['result']} {b['receipt'][:12]}" for b in json.loads(text)["built_on"]))
     print(f"\n{a.out.name}  SHA-256 {sha256(text.encode()).hexdigest()}")
     return 0
 

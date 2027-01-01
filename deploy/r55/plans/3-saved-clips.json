@@ -1,5 +1,15 @@
 {
+ "name": "3-saved-clips",
  "release": "5.5.0, saved clips",
+ "after": {
+  "0-older-revisions": [
+   "api-older-off"
+  ],
+  "1-mp4": [
+   "api-old-off",
+   "studio"
+  ]
+ },
  "subscription": "@@SUBSCRIPTION@@",
  "api_version": "2024-03-01",
  "log_workspace": "@@LOG_WORKSPACE@@",
@@ -248,7 +258,7 @@
      "needs": [
       "api-library-old-off"
      ],
-     "quiet_seconds": 0,
+     "quiet_seconds": 300,
      "env": {
       "STUDIO_ENABLE_SEGMENT_LIBRARY": "true"
      },
