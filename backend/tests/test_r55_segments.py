@@ -91,7 +91,7 @@ def binned(st, n=1, quote=None):
 def sweep(st, delete=True, **env):
     out = io.StringIO()
     code_ = job.main(env={"AZURE_CLIENT_ID": "x", "STUDIO_VERSIONS_TABLE_ACCOUNT": "synthetic", "STUDIO_VERSIONS_TABLE": "versions", "STUDIO_FINISHING_PROJECT": PROJECT,
-                          "STUDIO_FILMS_CONTAINER": "https://synthetic.blob.core.windows.net/films", **({"STUDIO_SEGMENT_BIN": "delete"} if delete else {}), **env},
+                          "STUDIO_FILMS_CONTAINER": "https://synthetic.blob.core.windows.net/films", "STUDIO_SEGMENT_LIBRARY": "1", **({"STUDIO_SEGMENT_BIN": "delete"} if delete else {}), **env},
                      deps=(seg.Bin(st.table, clock=st.s.clock), st.films), out=out)
     return code_, json.loads(out.getvalue())
 
@@ -253,6 +253,20 @@ def test_a_record_that_does_not_fit_deletes_nothing(lib, change):
                                  {"AZURE_CLIENT_ID": ""}])
 def test_the_job_refuses_wrong_settings(lib, env):
     assert sweep(lib, **env)[0] == 3
+
+
+@pytest.mark.parametrize("value", ["", "0", "true"])
+def test_nothing_is_deleted_while_the_library_is_off(lib, value):
+    """Without the library a new plan may take a clip that is in the bin. So its 30 days count for nothing then."""
+    st = lib
+    assert binned(st).status_code == 200
+    st.s.clock.t += timedelta(days=31)
+    before = set(st.films.objects)
+    code_, said = sweep(st, STUDIO_SEGMENT_LIBRARY=value)
+    assert code_ == 3 and said["refused"] == "nothing is deleted while the library is off"
+    assert set(st.films.objects) == before
+    assert sweep(st, delete=False, STUDIO_SEGMENT_LIBRARY=value)[1]["due"] == 1          # looking is always allowed
+    assert sweep(st)[1]["deleted"] == 1 and len(before - set(st.films.objects)) == 1     # on again: as before
 
 
 # ------------------------------------------------------------------ plans that use a clip
