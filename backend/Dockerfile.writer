@@ -27,6 +27,8 @@ RUN --mount=type=bind,source=.,target=/mnt/v501-build \
 
 # Exactly the writer's modules (its full local import closure) and the contract file.
 COPY ledger_writer_main.py ledger_writer_service.py fal_capacity_ledger.py ledger_inventory.py project_signing_keys.py r184_observability.py .
+# 5.5 (R206 to R212): key versions; used only with LEDGER_KEY_VERSIONS=1
+COPY ledger_key_names.py ledger_key_versions.py ledger_key_writer.py ledger_wire_schema.py sign_in_claims.py .
 COPY ledger_writer_protocol.json .
 
 USER 10001:10001

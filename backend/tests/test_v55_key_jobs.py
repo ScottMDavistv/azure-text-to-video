@@ -9,10 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 import fal_key_jobs as jobs
+import ledger_client as client_types
+import ledger_wire_schema as wire
 from fal_capacity_ledger import LedgerRefused
 from ledger_client import COMMITTED, REFUSED, UNAVAILABLE
 from ledger_key_names import ENTRIES, PURPOSES
-from ledger_key_versions import KeyVersions, REFUSALS, WRITER_COMMANDS, WRITER_READS
+from ledger_key_names import KEY_COMMANDS, KEY_READS, KEY_REFUSALS
+from ledger_key_versions import KeyVersions, METHODS
 from test_r184_capacity_ledger import ACCOUNT
 from test_r184_protocol_v3 import H
 from test_v55_key_versions import FP, NEW, V, World, w  # noqa: F401
@@ -21,43 +24,46 @@ BACKEND = Path(__file__).resolve().parents[1]
 
 
 class Client:
-    """A job's ledger client over the real commands, through the table the writer will use."""
+    """A job's ledger client over the real commands, held to the typed contract in both directions."""
 
     def __init__(self, world, caller):
         self.w, self.caller, self.away = world, caller, False
 
-    def _call(self, table, name, args):
+    def _call(self, name, args, roles, required, optional, answer, nullable=False):
         if self.away:
             return SimpleNamespace(kind=UNAVAILABLE, code=None, result=None)
-        row, args = table[name], args or {}
-        assert self.caller.role in row[1]
-        required, optional = (row[3], row[4]) if table is WRITER_COMMANDS else (row[2], {})
-        assert set(required) <= set(args) <= set(required) | set(optional)
-        assert all({**required, **optional}[k](v) for k, v in args.items()), args
+        args = args or {}
+        assert self.caller.role in roles and set(required) <= set(args) <= set(required) | set(optional)
+        assert all(client_types.ARG_TYPES[{**required, **optional}[k]](v) for k, v in args.items()), args
         try:
-            return SimpleNamespace(kind=COMMITTED, code=None, result=getattr(self.w.k, row[0])(self.caller, **args))
+            got = getattr(self.w.k, METHODS[name])(self.caller, **args)
         except LedgerRefused as exc:
+            assert exc.code in client_types.REFUSALS[422], exc.code
             return SimpleNamespace(kind=REFUSED, code=exc.code, result=None)
+        assert (got is None and nullable) or wire.shape_ok(answer, got), (name, got)
+        return SimpleNamespace(kind=COMMITTED, code=None, result=got)
 
     def command(self, name, args=None):
-        return self._call(WRITER_COMMANDS, name, args)
+        roles, _, required, optional, answer = KEY_COMMANDS[name]
+        return self._call(name, args, roles, required, optional, answer)
 
     def read(self, name, args=None):
-        return self._call(WRITER_READS, name, args)
+        roles, required, answer, nullable = KEY_READS[name]
+        return self._call(name, args, roles, required, {}, answer, nullable)
 
 
-def test_the_connection_table_fits_the_code():
-    methods = {n for n, f in inspect.getmembers(KeyVersions, inspect.isfunction) if not n.startswith("_")} - {"start_values"}
-    assert {r[0] for r in [*WRITER_COMMANDS.values(), *WRITER_READS.values()]} == methods
-    for name, row in {**WRITER_COMMANDS, **WRITER_READS}.items():
-        given = {p for p in inspect.signature(getattr(KeyVersions, row[0])).parameters} - {"self", "caller", "token", "sign_in"}
-        accepted = set(row[3]) | set(row[4]) if len(row) == 5 else set(row[2])
-        assert given == accepted, name
-        if len(row) == 5:
-            assert row[2] is ("token" in inspect.signature(getattr(KeyVersions, row[0])).parameters)
-    source = "".join((BACKEND / f).read_text() for f in ("ledger_key_versions.py", "fresh_sign_in.py"))
-    said = {c for c in re.findall(r'"((?:key|keys|sign_in|second_factor)_[a-z_]+)"', source)}
-    assert REFUSALS <= said
+def test_the_contract_fits_the_code():
+    methods = {n for n, f in inspect.getmembers(KeyVersions, inspect.isfunction) if not n.startswith("_")}
+    assert set(METHODS) == set(KEY_COMMANDS) | set(KEY_READS)
+    assert set(METHODS.values()) == methods - {"start_values", "permit_values", "read_keys_end"}
+    for name in METHODS:
+        given = set(inspect.signature(getattr(KeyVersions, METHODS[name])).parameters)
+        row = KEY_COMMANDS.get(name)
+        accepted = set(row[2]) | set(row[3]) if row else set(KEY_READS[name][1])
+        assert given - {"self", "caller", "token", "sign_in"} == accepted, name
+        assert ("token" in given) is bool(row and row[1]), name
+    source = "".join((BACKEND / f).read_text() for f in ("ledger_key_versions.py", "sign_in_claims.py"))
+    assert all(f'"{code}"' in source for code in KEY_REFUSALS)
 
 
 def test_off_means_that_nothing_is_asked_and_half_set_stops():
@@ -184,3 +190,31 @@ def test_the_services_image_holds_its_own_closure_and_nothing_else():
     line = lambda text: next(x for x in text.splitlines() if x.startswith("FROM "))          # noqa: E731
     assert line(recipe) == line(worker) and "--require-hashes" in recipe and "ffmpeg" not in recipe.lower().split("user")[1]
     assert "\nUSER 10001:10001\n" in recipe and not re.search(r"^(ENV|ARG) .*KEY", recipe, re.M)
+
+
+def _code(name):
+    return "\n".join(line.split("//")[0] if "https://" not in line else line for line in (BACKEND.parent / "infra" / name).read_text().splitlines())
+
+
+def test_the_services_app_is_private_single_and_off_by_default():
+    code = _code("studio-fal-vault-key-service-app.bicep")
+    assert "external: false" in code and "allowInsecure: false" in code and "maxReplicas: 1" in code and "param activate bool = false" in code
+    assert "roleAssignments" not in code and "secrets:" not in code and "secretRef" not in code
+    service = (BACKEND / "fal_key_service" / "service.py").read_text() + (BACKEND / "ledger_identity.py").read_text()
+    for name in re.findall(r"(?:name: '|^  )([A-Z][A-Z_]{5,})", code, re.M):
+        assert f'"{name}"' in service, name
+
+
+def test_the_email_looks_for_exactly_the_services_line():
+    from fal_key_service.service import SAVED_LINE, UNCLEAR_LINE
+    code = _code("studio-fal-vault-key-saved-alert.bicep")
+    assert f'tostring(line.event) in ("{SAVED_LINE}", "{UNCLEAR_LINE}")' in code and "param activate bool = false" in code
+    app = re.search(r"param appName string = '([^']+)'", code)[1]
+    assert f"param appName string = '{app}'" in _code("studio-fal-vault-key-service-app.bicep")
+    from test_v55_key_service import KEY, Port, Secrets, URL, packet, permit
+    from fal_key_service.service import KeyService, KeyVault
+    w, lines = World(), []                                                   # the real line, as the alert will read it
+    s = SimpleNamespace(w=w, service=KeyService(Port(w), KeyVault(URL, None, client=Secrets()), log=lambda text, flush: lines.append(text)))
+    one = permit(s)
+    s.service.save({"permit": one, "packet": packet(s.service.open({"permit": one})["key"], one)})
+    assert [json.loads(x) for x in lines] == [{"event": SAVED_LINE, "purpose": "billing"}] and KEY not in lines[0]

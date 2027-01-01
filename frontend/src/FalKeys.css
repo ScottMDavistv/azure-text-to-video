@@ -1,0 +1,7 @@
+/* Release 5.5 (R205): the Fal keys page. Everything else comes from StudioPages.css. */
+.fal-keys td, .fal-keys tbody th { white-space: normal; }
+.fal-keys :is(td, tbody th) .muted { display: block; margin-top: 4px; }
+.fal-keys .studio-actions { flex-wrap: wrap; }
+.fal-keys .fal-keys-state { min-width: 170px; }
+@media (max-width: 740px) { .fal-keys .studio-list :is(th, td) { flex-basis: 100%; min-width: 0; }
+  .fal-keys td[data-label]::before { content: attr(data-label); color: #a7b9d1; } }

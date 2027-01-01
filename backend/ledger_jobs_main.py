@@ -558,10 +558,24 @@ def collector_attest_entry(env, args, *, connect=None, prod=None, out=sys.stdout
     return 0 if result.startswith("attested") else 2
 
 
+def _collector_with_key_versions():
+    import fal_key_jobs
+    from ledger_identity import LedgerConfigError, connect
+    try:
+        fal_key_jobs.switched_on(os.environ)
+        return fal_key_jobs.balance_reader_main(dict(os.environ), connect=connect, production=_production_collector,
+                                                run=collector_main, out=sys.stdout)
+    except (LedgerConfigError, fal_key_jobs.KeyVersionUnknown):
+        sys.stdout.write(json.dumps({"job": "collector", "refused": "key versions"}) + "\n")
+        return 3
+
+
 def main(argv=None):
     job = (argv or sys.argv[1:] or [""])[0]
     if job == "settlement":
         return settlement_main()
+    if job == "collector" and os.environ.get("LEDGER_KEY_VERSIONS", "0") != "0":          # 5.5 (R210); off: as before
+        return _collector_with_key_versions()
     if job == "collector":
         return collector_main(**_production_collector(os.environ))
     if job == "collector-attest":                    # v3 §10.3: owner-started, one challenge

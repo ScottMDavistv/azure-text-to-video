@@ -26,12 +26,15 @@ from azure.data.tables import TableServiceClient
 from azure.identity import ManagedIdentityCredential
 
 from fal_capacity_ledger import Ledger, price_cards
+from ledger_key_names import ROLE_KEYS
+from ledger_key_writer import switched_on
 from ledger_writer_service import CachedJwks, WriterConfig, create_app
 
 
 def build_app():
     started, started_at = time.monotonic(), datetime.now(timezone.utc).isoformat()
-    cfg = WriterConfig.from_env()
+    keys = switched_on(os.environ)                       # 5.5 (R210): off unless LEDGER_KEY_VERSIONS is 1
+    cfg = WriterConfig.from_env(more_roles=(ROLE_KEYS,) if keys else ())
     entry = cfg.entry
     if os.environ["AZURE_CLIENT_ID"] != entry["identity"]:
         raise RuntimeError("AZURE_CLIENT_ID is not this writer's inventory identity")
@@ -57,7 +60,7 @@ def build_app():
             raise RuntimeError("LEDGER_INIT_ACCOUNT does not name this writer's account")
         print(json.dumps({"ledger": "init-account", "account": cfg.account, "result": ledger.ensure_account()}),
               flush=True)
-    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url))
+    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url), key_versions=keys)
     diag.startup("writer", started, started_at, stage="initialized")
     return app
 

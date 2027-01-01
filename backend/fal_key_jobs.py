@@ -104,3 +104,131 @@ def vault_versions(secret_client):
     def listing(entry):
         return [(p.version, p.tags) for p in secret_client.list_properties_of_secret_versions(entry)]
     return listing
+
+
+# ---------------------------------------------------------------------- the three jobs, with the switch on
+def _report(out, job, **fields):
+    import json
+    out.write(json.dumps({"job": job, **fields}, sort_keys=True) + "\n")
+
+
+def _listing(env, client_id):
+    """``list_versions`` with this job's own identity, for the one entry it may read. Opened only when it is needed."""
+    def listing(entry):
+        from studio_vault_credentials import _managed_client
+        with _managed_client(f"https://{env['STUDIO_FAL_VAULT_NAME']}.vault.azure.net", client_id) as vault:
+            return vault_versions(vault)(entry)
+    return listing
+
+
+def after_work(client, env, listing=None):
+    """What every job does once its own work is over: look for an unclear write of its own entry."""
+    return settle_unclear(client, listing or _listing(env, env["AZURE_CLIENT_ID"]))
+
+
+def lane_env(client, env):
+    """The rendering job: (its settings, whether it may send). Before the new activation exists there is nothing to send
+    with; then the new version is loaded only so that it can be attested."""
+    got = client.read("key_version", {"purpose": "render", "use": "work"})
+    if got.kind == REFUSED and got.code == "activation_missing":
+        return (key_env(client, env, ("render",), proof="render"), False) if to_prove(client, ("render",)) else (None, False)
+    return key_env(client, env, ("render",)), True
+
+
+def _ask_to_tidy(client, env, post=None):
+    """Something is to be switched off: ask the key service once. It decides nothing from this call, and it may be asked
+    again at every run until the ledger says that it is done."""
+    got = client.read("key_switch_off")
+    if got.kind != COMMITTED or not got.result["versions"]:
+        return None
+    url = env.get("FAL_KEY_SERVICE_URL", "")
+    if not url.startswith("https://") or url.count("/") != 2:
+        return "service_address"
+    if post is None:
+        import requests
+        post = lambda u: requests.post(u, json={}, timeout=60, allow_redirects=False).status_code          # noqa: E731
+    try:
+        return "asked" if post(url + "/v1/tidy") == 200 else "not_done"
+    except Exception:
+        return "not_done"
+
+
+def _watch(source):
+    """Notes what the run's own rows say about its reads: the balance (billing key) and the request list (requests key)."""
+    seen = {"billing": False, "requests": False}
+    plain = source.rows
+
+    def rows(*args, **kw):
+        for row in plain(*args, **kw):
+            if row.get("kind") == "obs":
+                seen["billing"] = row.get("ok") is True
+            if row.get("kind") == "recon":
+                seen["requests"] = row.get("readStatus") == "read"
+            yield row
+    source.rows = rows
+    return seen
+
+
+def balance_reader_main(env, *, connect, production, run, out, post=None, listing=None):
+    """One run of the balance reader with the versions that the ledger names. With a new billing or requests key this is its
+    proof run: one complete run, with both reads good, and the ledger makes it the one in use. ``run`` is the unchanged job."""
+    import io
+    import json
+    try:
+        client = connect(env)
+        proof = to_prove(client, ("billing", "requests"))
+        env = key_env(client, env, ("billing", "requests"), proof=proof)
+    except KeyVersionUnknown:
+        _report(out, "collector", refused="key version unknown")
+        return 5
+    prod = production(env)
+    seen = _watch(prod["source"]) if prod["source"] is not None else {}
+    text = io.StringIO()
+    code = run(env=env, connect=lambda _env: client, out=text, **prod)
+    out.write(text.getvalue())
+    try:
+        said = json.loads(text.getvalue().splitlines()[-1])
+    except (ValueError, IndexError):
+        said = {"halted": "no report"}
+    fields = {}
+    complete = code == 0 and not {"skipped", "halted", "refused"} & set(said)
+    read_failed = complete or str(said.get("halted", "")).startswith("evidence source")
+    if proof is not None and read_failed:                       # a run that was skipped or stopped by something else says nothing
+        fields["proof"] = tell_proof(client, proof, env, complete and seen.get("billing") is True and seen.get("requests") is True)
+    source = prod["source"]
+    if complete:
+        fields["check"] = answer_check(client, source.reader, source.account)
+        fields["unclear"] = after_work(client, env, listing)
+        fields["tidy"] = _ask_to_tidy(client, env, post)
+    fields = {k: v for k, v in fields.items() if v is not None}
+    if fields:
+        _report(out, "fal-keys", **fields)
+    return code
+
+
+def clip_env(client, env):
+    """The clip-saving job: (its settings, the new version it is trying or None). A new version that has already worked is
+    reported again, so that it is taken in as soon as nothing is being built, and the run goes on with the one in use."""
+    got = client.read("key_version", {"purpose": "clip", "use": "proof"})
+    if got.kind == COMMITTED and got.result["proven"]:
+        client.command("record_key_proof", {"purpose": "clip", "version": got.result["version"], "worked": True})
+        return key_env(client, env, ("clip",)), None
+    proof = to_prove(client, ("clip",))
+    env = key_env(client, env, ("clip",), proof=proof)
+    return env, proof
+
+
+def clip_after(client, env, proof, report, listing=None):
+    """The first clip that this run saved proves the new clip key; a clip that could not be read counts against it. A run
+    without a clip says nothing. Then: has a finished paid shot proven the render key?"""
+    fields, details = {}, [(s.get("state"), s.get("detail")) for s in report.get("shots", ())]
+    if proof is not None:
+        if any(d in ("recorded", "confirmed") for _, d in details):
+            fields["proof"] = tell_proof(client, "clip", env, True)
+        elif any(d == "adopter_unverified" for _, d in details):
+            fields["proof"] = tell_proof(client, "clip", env, False)
+    o = client.command("prove_render_key", {})
+    if o.kind == COMMITTED and o.result["state"] == "active":
+        fields["render"] = "proven"
+    fields["unclear"] = after_work(client, env, listing)
+    return {k: v for k, v in fields.items() if v is not None}

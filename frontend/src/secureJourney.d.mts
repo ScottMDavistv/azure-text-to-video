@@ -82,6 +82,7 @@ export function createVideoApi(options: {
   ledgerSetupStatus(projectId: string, signal?: AbortSignal): Promise<LedgerSetupStatus>
   ledgerSetupPreview(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, signal?: AbortSignal): Promise<SetupPreview>
   ledgerSetupRun(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal?: AbortSignal): Promise<SetupResult>
+  falKeys(projectId: string): import('./falKeys.mjs').FalKeysApi
   ledgerSetupStop(projectId: string, signal?: AbortSignal): Promise<'stopped' | 'stop_pending_confirmation'>
   longVideoLedgerApprove(projectId: string, quote: BoundQuote, preview: LedgerPreview, signal?: AbortSignal): Promise<'approved' | 'approval_pending_confirmation'>
   longVideoImage(projectId: string, file: File, signal?: AbortSignal): Promise<StoredImage>

@@ -39,7 +39,7 @@ MAX_BODY = 4096
 MAX_KEY = 200                                        # RSA-3072 with OAEP and SHA-256 carries at most 318 bytes
 FAL_KEY_RE = re.compile(r"[!-9;-~]{1,100}:[!-9;-~]{1,100}")
 ALLOWED = frozenset(ENTRIES.values())
-SAVED_LINE = "fal-key-saved"                         # the one fixed line that the email alert looks for
+SAVED_LINE, UNCLEAR_LINE = "fal-key-saved", "fal-key-unclear"     # the two fixed lines that the email alert looks for
 
 
 class Refused(Exception):
@@ -173,7 +173,7 @@ class KeyService:
                 raise Refused("vault_refused") from None
             except VaultUnclear:
                 self.ledger.command("record_key_unclear", {"permit": permit})
-                self._say("fal-key-unclear", entry)
+                self._say(UNCLEAR_LINE, entry)
                 return {"state": "unclear"}
         finally:
             del key

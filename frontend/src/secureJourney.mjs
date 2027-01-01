@@ -5,6 +5,7 @@ import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
 import { MAX_LOGO_BYTES, readCaptions, readKeptScript, readLogo, readOldPrompts, readScriptLines, readStills, readVersion, readVersionList, readVersionPreview,
   readMoney, readWords } from './filmVersions.mjs'
 import { readServices } from './studioServices.mjs'
+import { createFalKeys } from './falKeys.mjs'
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, makePreviewPlan, readBoundQuote, readStoredImage, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
   readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
@@ -711,6 +712,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readSetupResult(data, step)
     },
+    falKeys: projectId => createFalKeys({ request, project: validateProjectId(projectId) }),      // 5.5 (R205)
     async ledgerSetupStop(projectId, signal) {                  // 5.4.2: a Stop depends on no switch
       const id = validateProjectId(projectId)
       const data = await request('/projects/' + id + '/ledger/setup/stop', { method: 'POST', signal, interactive: false })

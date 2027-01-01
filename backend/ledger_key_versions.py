@@ -34,6 +34,7 @@ import hmac
 
 from fal_capacity_ledger import (FINAL, ROLE_ADOPT_LONG, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, SHA256_RE,
                                  LedgerRefused, _canon_json, _iso, _utc, confirm_hash)
+from sign_in_claims import NotFresh, check_fresh_sign_in
 from ledger_key_names import ENTRIES, PERMIT_RE, PURPOSES, ROLE_KEYS, VERSION_RE
 
 _SCOPE_ROLE = {"billing": "billing", "requests": "requests", "clip": "adopter"}
@@ -87,6 +88,12 @@ class KeyVersions:
     def _part(slot, name):
         return json.loads((slot or {}).get(name) or "null")
 
+    def _in_use(self, purpose, slot, act):
+        """A new render key is in use from its activation on, before its first paid shot has proven it."""
+        active, cand = self._part(slot, "active"), self._part(slot, "candidate")
+        return cand if (purpose == "render" and cand and act and act.get("state") == "active"
+                        and act["vaultVersion"] == cand["version"]) else active
+
     def _now(self):
         return self.l.clock()
 
@@ -119,6 +126,22 @@ class KeyVersions:
         _need(len({v["keyIdFp"] for v in versions.values()}) == 4 and len({v["version"] for v in versions.values()}) == 4)
         return {"versions": versions}
 
+    def read_start_preview(self, caller, *, versions):
+        """For Studio: the install names version and end date of each key; which key each one is comes from the ledger's own
+        rows (the activation, the approved scope). The command checks all of it again."""
+        self.l._role(caller, ROLE_API)
+        _need(type(versions) is dict and set(versions) == set(PURPOSES)
+              and all(type(v) is dict and set(v) == {"version", "expiresAt"} for v in versions.values()))
+        _need(all(self._slot(p) is None for p in PURPOSES), "keys_started")
+        act, scope = self.l._activation(self.l._begin()), self.l._scope()
+        _need(act is not None and act.get("state") == "active" and scope is not None, "activation_missing")
+        pinned = {k["role"]: k["keyIdFp"] for k in scope["readKeys"]}
+        _need(set(_SCOPE_ROLE.values()) <= set(pinned), "keys_mismatch")
+        _need(versions["render"]["version"] == act["vaultVersion"], "activation_mismatch")
+        values = self.start_values({p: {**versions[p], "keyIdFp": act["keyIdFp"] if p == "render" else pinned[_SCOPE_ROLE[p]]}
+                                    for p in PURPOSES})
+        return {"values": values, "confirm": confirm_hash("keyStart", self.l.account, self.l.env, ["keyslots"], values)}
+
     def start(self, caller, token, *, operation_id, versions):
         """Once, at the install. The render key must be the one of the present activation, the read keys the ones of the
         approved scope: this writes down what is so, and can switch nothing."""
@@ -142,17 +165,19 @@ class KeyVersions:
         return result
 
     # ------------------------------------------------------------------ R209: the check, before anything is saved
-    def open_check(self, caller, *, purpose, key_id_fp):
-        """Only the fingerprint of the key's ID. It changes no key, so it needs no new sign-in. One is open at a time."""
+    def open_check(self, caller, *, purpose, key_id_fp=None):
+        """Only the fingerprint of the key's ID. Without one: the key that is in use now (R244). It changes no key, so it
+        needs no new sign-in. One is open at a time."""
         self.l._role(caller, ROLE_API)
-        _purpose(purpose), _fp(key_id_fp)
+        _purpose(purpose)
         acct = self.l._begin()
         slot = self._slot(purpose)
         _need(slot is not None, "keys_not_started")
+        key_id_fp = self._in_use(purpose, slot, self.l._activation(acct))["keyIdFp"] if key_id_fp is None else _fp(key_id_fp)
         cid = secrets.token_hex(16)
         prior = self.l._get("keycheck:" + acct["keyCheckId"]) if acct.get("keyCheckId") else None
         ops = [self.l._new("keycheck:" + cid, purpose=purpose, keyIdFp=key_id_fp, state="open", reason="", at=_iso(self._now()),
-                           recheck=key_id_fp == (self._part(slot, "active") or {}).get("keyIdFp"))]
+                           recheck=key_id_fp == self._in_use(purpose, slot, self.l._activation(acct))["keyIdFp"])]
         if prior is not None and prior["state"] == "open":
             ops.append(self.l._upd(prior, state="superseded"))
         self.l._finish(acct, ops + [self.l._audit("keyCheckOpen", caller, purpose=purpose, check=cid)], keyCheckId=cid)
@@ -232,9 +257,14 @@ class KeyVersions:
             _need(not other.get("candidate"), "key_change_unfinished")
             _need(not other.get("retiring"), "key_change_unfinished")
         open_permit = self.l._get("keypermit:" + acct["keyPermitId"]) if acct.get("keyPermitId") else None
-        _need(open_permit is None or open_permit["state"] in ("done", "refused", "void") or (
-            open_permit["state"] == "issued" and self._now() > _utc(open_permit["expiresAt"])), "key_change_unfinished")
+        # an unused permit ends as soon as a new one is issued: only the newest is ever accepted
+        _need(open_permit is None or open_permit["state"] in ("issued", "done", "refused", "void"), "key_change_unfinished")
         return slot
+
+    def read_permit_preview(self, caller, *, check_id):
+        """For Studio: the values ADMIN confirms, and their confirmation, from the same place as the command's own."""
+        values = self.permit_values(caller, check_id=check_id)
+        return {"values": values, "confirm": confirm_hash("keyPermit", self.l.account, self.l.env, ["keycheck:" + check_id], values)}
 
     def permit_values(self, caller, *, check_id):
         """What ADMIN sees and confirms. Built in one place, used by the preview and by the command."""
@@ -251,7 +281,6 @@ class KeyVersions:
         """``sign_in``: the verified claims of ADMIN's own token (the service passes them, never the caller). The sign-in
         must be newer than Fal's answer, and one sign-in gives one permit. The permit's text is returned once and stored
         only as a digest."""
-        from fresh_sign_in import NotFresh, check_fresh_sign_in
         acct = self.l._begin()
         values = self.permit_values(caller, check_id=check_id)
         uti = self._owner_once(caller, token, "keyPermit", ["keycheck:" + check_id], values)
@@ -309,7 +338,7 @@ class KeyVersions:
             reason = "key_version_changed"
         if reason:                                  # a permit that met anything unexpected never works again
             self.l._finish(acct, [self.l._upd(row, state="refused", reason=reason), self.l._audit("keyPermitRefused", caller, reason=reason)])
-            return {"state": "refused", "reason": reason}
+            return {"state": "refused", "reason": reason, "entry": None, "mark": None, "vaultExpiresAt": None}
         mark = secrets.token_hex(16)
         ops = [self.l._upd(row, state="used", usedAt=_iso(self._now()), mark=mark, serviceOid=caller.oid),
                self.l._audit("keyPermitUsed", caller, purpose=row["purpose"])]
@@ -319,7 +348,7 @@ class KeyVersions:
                 ops.append(self.l._upd(act, state="revoked"))
         self.l._finish(acct, ops)
         # the vault's own date ends a day early, so that a job stops on our side first
-        return {"state": "write", "entry": row["entry"], "mark": mark,
+        return {"state": "write", "reason": None, "entry": row["entry"], "mark": mark,
                 "vaultExpiresAt": _iso(_utc(row["keyExpiresAt"]) - timedelta(days=1))}
 
     # ------------------------------------------------------------------ after the write
@@ -328,7 +357,7 @@ class KeyVersions:
         n = int(slot.get("count", 0)) + 1
         new = {"version": version, "keyIdFp": row["keyIdFp"], "expiresAt": row["keyExpiresAt"], "at": _iso(self._now())}
         return [self.l._upd(row, state="done", version=version),
-                self._put(slot, candidate=new, failed=0, count=n),
+                self._put(slot, candidate=new, failed=0, count=n, proven=False),
                 self.l._new(f"keyhist:{row['purpose']}:{n:06d}", version=version, replaces=row["replaces"], byOid=row["ownerOid"],
                             savedAt=new["at"], expiresAt=row["keyExpiresAt"]),
                 self.l._audit(command, caller, purpose=row["purpose"], version=version)]
@@ -406,11 +435,12 @@ class KeyVersions:
             got = next((g for g in (self._part(slot, "candidate"), got) if g and g["version"] == act["vaultVersion"]
                         and g["keyIdFp"] == act["keyIdFp"]), None)
         _need(got is not None, "key_version_missing")
-        return {"entry": ENTRIES[purpose], "version": got["version"], "keyIdFp": got["keyIdFp"]}
+        return {"entry": ENTRIES[purpose], "version": got["version"], "keyIdFp": got["keyIdFp"],
+                "proven": use == "proof" and slot.get("proven") is True}
 
     # ------------------------------------------------------------------ R211: the proof, then the old version goes
     def _promote(self, slot):
-        return self._put(slot, active=self._part(slot, "candidate"), candidate=None, retiring=self._part(slot, "active"), failed=0)
+        return self._put(slot, active=self._part(slot, "candidate"), candidate=None, retiring=self._part(slot, "active"), failed=0, proven=False)
 
     def record_proof(self, caller, *, purpose, version, worked):
         """Billing, requests: one complete run of the balance reader. Clip: the first clip it saved. The render key is not
@@ -426,27 +456,32 @@ class KeyVersions:
             return {"state": "active"}                                       # said twice
         _need(cand is not None and cand["version"] == version, "key_version_changed")
         if worked:
-            _need(self.l._idle(acct), "not_idle")                            # the job says it again at its next run
+            if not self.l._idle(acct):                                       # kept; taken in when nothing is built
+                if slot.get("proven") is not True:
+                    self.l._finish(acct, [self._put(slot, proven=True), self.l._audit("keyWorked", caller, purpose=purpose, version=version)])
+                return {"state": "proven"}
             self.l._finish(acct, [self._promote(slot), self.l._audit("keyProven", caller, purpose=purpose, version=version)])
             return {"state": "active"}
+        if slot.get("proven") is True:                                       # it has worked; a later fault is not the key's
+            return {"state": "proven"}
         failed = int(slot.get("failed", 0)) + 1
         if failed < MAX_FAILED:
             self.l._finish(acct, [self._put(slot, failed=failed), self.l._audit("keyProofFailed", caller, purpose=purpose, failed=failed)])
             return {"state": "candidate"}
-        self.l._finish(acct, [self._put(slot, candidate=None, retiring=cand, failed=0),
+        self.l._finish(acct, [self._put(slot, candidate=None, retiring=cand, failed=0, proven=False),
                               self.l._audit("keyDiscarded", caller, purpose=purpose, version=version)])
         return {"state": "discarded"}
 
     def prove_render(self, caller):
         """The first finished paid shot with the new key: Fal took it, the clip is saved, the charge is matched. Worked out
         from the ledger's own rows. Every send after the candidate was saved used it, because the old activation ended
-        before the write and a send is bound to the activation. None: not yet."""
+        before the write and a send is bound to the activation."""
         self.l._role(caller, ROLE_ADOPT_LONG)
         acct = self.l._begin()
         slot = self._slot("render")
         cand, act = self._part(slot, "candidate"), self.l._activation(acct)
         if cand is None or act is None or (act["vaultVersion"], act["keyIdFp"]) != (cand["version"], cand["keyIdFp"]):
-            return None
+            return {"state": "waiting"}
         for att in self.l._rows("attempt:"):
             if not att.get("sendingAt") or _utc(att["sendingAt"]) <= _utc(cand["at"]):
                 continue
@@ -458,7 +493,7 @@ class KeyVersions:
             self.l._finish(acct, [self._promote(slot), self.l._audit("keyProven", caller, purpose="render", version=cand["version"],
                                                                      item=item["RowKey"])])
             return {"state": "active"}
-        return None
+        return {"state": "waiting"}
 
     def discard(self, caller, *, purpose, version):
         """Studio's "Discard" for a saved key that is not in use: it is switched off and the present one stays. A render key
@@ -472,14 +507,14 @@ class KeyVersions:
         _need(self.l._idle(acct), "not_idle")
         _need(not (purpose == "render" and act is not None and act.get("state") == "active" and act["vaultVersion"] == version),
               "key_in_use")
-        self.l._finish(acct, [self._put(slot, candidate=None, retiring=cand, failed=0),
+        self.l._finish(acct, [self._put(slot, candidate=None, retiring=cand, failed=0, proven=False),
                               self.l._audit("keyDiscarded", caller, purpose=purpose, version=version)])
         return {"state": "discarded"}
 
     def read_switch_off(self, caller):
         """For the key service: versions that are to be switched off. Only one that a proven key replaced, or a discarded
-        candidate, ever gets here."""
-        self.l._role(caller, ROLE_KEYS)
+        candidate, ever gets here. The balance reader may look too, so that it can ask the service to do it."""
+        self.l._role(caller, ROLE_KEYS, ROLE_COLLECT)
         out = []
         for p in PURPOSES:
             slot = self._slot(p)
@@ -503,7 +538,23 @@ class KeyVersions:
                               self.l._audit("keySwitchedOff", caller, purpose=purpose, version=version)])
         return {"off": True}
 
+    def read_keys_end(self):
+        """For today's 14-day warning: the first end, in Fal, among the three read keys in use. "" if not known."""
+        slots = [self._part(self._slot(p), "active") for p in ("billing", "requests", "clip")]
+        return min((x["expiresAt"] for x in slots), key=_utc) if all(slots) else ""
+
     # ------------------------------------------------------------------ R212, R244: what Studio shows
+    def _program(self, act):
+        """R244: which program and identity the render key is activated for, and whether its approved rules are in force."""
+        if act is None or act.get("state") != "active":
+            return None
+        try:
+            in_force = bool(self.l._activated_endpoints(act))
+        except LedgerRefused:
+            in_force = False
+        run = json.loads(act["deployment"])
+        return {"image": run["imageDigest"], "identity": run["clientId"], "rulesInForce": in_force}
+
     def read_status(self, caller):
         """Every key by purpose, from the ledger alone. Never a key, never a fingerprint. The end date is Fal's, of the key
         IN USE, so the warning follows a replacement. Vault dates are never used for it."""
@@ -513,16 +564,16 @@ class KeyVersions:
         for p in PURPOSES:
             slot = self._slot(p)
             if slot is None:
-                return {"started": False, "keys": []}
+                return {"started": False, "keys": [], "idle": None, "sendingStopped": None, "endsFirst": None}
             active, cand = self._part(slot, "active"), self._part(slot, "candidate")
-            used = cand if (p == "render" and cand and act and act.get("state") == "active"
-                            and act["vaultVersion"] == cand["version"]) else active
+            used = self._in_use(p, slot, act)
+            new_in_use = cand is not None and used["version"] == cand["version"]
             left = _utc(used["expiresAt"]) - now
             hist = self.l._get(f"keyhist:{p}:{int(slot['count']):06d}") if int(slot.get("count", 0)) else None
-            keys.append({"purpose": p, "expiresAt": used["expiresAt"], "daysLeft": max(left.days, 0), "warn": left <= WARN,
-                         "state": ("proving" if used is cand else "waiting_for_activation" if p == "render" else "waiting_for_first_run") if cand else "in_use",
+            keys.append({"purpose": p, "version": used["version"], "program": self._program(act) if p == "render" else None, "expiresAt": used["expiresAt"], "daysLeft": max(left.days, 0), "warn": left <= WARN,
+                         "state": ("proving" if new_in_use else "waiting_for_activation" if p == "render" else "waiting_for_first_run") if cand else "in_use",
                          "failedRuns": int(slot.get("failed", 0)), "oldStillOn": slot.get("retiring") not in (None, ""),
-                         "candidateVersion": cand["version"] if cand and used is not cand else None,
+                         "candidateVersion": cand["version"] if cand and not new_in_use else None,
                          "endOldInFalSince": slot.get("lastOffAt") or None,        # the reminder: ADMIN ends the old key in Fal
                          "replacedAt": hist["savedAt"] if hist else None, "byOwner": hist is not None,
                          "checkedAt": latest.get("checkedAt") if latest is not None and latest["purpose"] == p
@@ -532,54 +583,11 @@ class KeyVersions:
                 "endsFirst": min(k["expiresAt"] for k in keys)}
 
 
-# ---------------------------------------------------------------------- how the writer connects this file (Lane 2)
-def _is(pattern):
-    return lambda v: type(v) is str and pattern.fullmatch(v) is not None
-
-
-def _short(v):
-    return type(v) is str and 1 <= len(v) <= 200
-
-
-def _bool(v):
-    return type(v) is bool
-
-
-_PURPOSE, _DICT = (lambda v: type(v) is str and v in PURPOSES), (lambda v: type(v) is dict)
-_LIST = lambda v: type(v) is list and len(v) <= 20                                    # noqa: E731
-_HEX64, _HEX32 = _is(SHA256_RE), _is(ID_RE)
-_READERS = (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_ADOPT_LONG)
-
-# name: (method, roles, needs ADMIN's token, {required: validator}, {optional: validator}). The writer checks the role and
-# the arguments as for its own commands. ``key_permit_issue`` also gets ``sign_in``: the claims of ADMIN's token that the
-# service has just verified, never anything from the request's body.
-WRITER_COMMANDS = {
-    "key_start": ("start", (ROLE_API,), True, {"operation_id": _short, "versions": _DICT}, {}),
-    "key_check_open": ("open_check", (ROLE_API,), False, {"purpose": _PURPOSE, "key_id_fp": _HEX64}, {}),
-    "key_permit_issue": ("issue_permit", (ROLE_API,), True, {"check_id": _HEX32}, {}),
-    "key_discard": ("discard", (ROLE_API,), False, {"purpose": _PURPOSE, "version": _HEX32}, {}),
-    "record_key_check": ("record_check", (ROLE_COLLECT,), False, {"check_id": _HEX32, "found": _bool, "key_list_digest": _HEX64},
-                         {"team_fp": _short, "key_id_fp": _HEX64, "effective": _DICT}),
-    "use_key_permit": ("use_permit", (ROLE_KEYS,), False, {"permit": _HEX64, "key_id_fp": _HEX64}, {}),
-    "record_key_saved": ("record_saved", (ROLE_KEYS,), False, {"permit": _HEX64, "version": _HEX32}, {}),
-    "record_key_unclear": ("record_unclear", (ROLE_KEYS,), False, {"permit": _HEX64}, {"refused": _bool}),
-    "record_key_switched": ("record_switched", (ROLE_KEYS,), False, {"purpose": _PURPOSE, "version": _HEX32}, {}),
-    "settle_key_save": ("settle_unclear", _READERS, False, {"mark": _HEX32, "versions": _LIST}, {}),
-    "record_key_proof": ("record_proof", (ROLE_COLLECT, ROLE_ADOPT_LONG), False, {"purpose": _PURPOSE, "version": _HEX32, "worked": _bool}, {}),
-    "prove_render_key": ("prove_render", (ROLE_ADOPT_LONG,), False, {}, {}),
-}
-WRITER_READS = {
-    "key_status": ("read_status", (ROLE_API,), {}),
-    "key_check": ("read_check", (ROLE_API,), {"check_id": _HEX32}),
-    "key_permit_values": ("permit_values", (ROLE_API,), {"check_id": _HEX32}),
-    "key_open_check": ("read_open_check", (ROLE_COLLECT,), {}),
-    "key_permit": ("read_permit", (ROLE_KEYS,), {"permit": _HEX64}),
-    "key_switch_off": ("read_switch_off", (ROLE_KEYS,), {}),
-    "key_unclear": ("read_unclear", _READERS, {}),
-    "key_version": ("read_version", _READERS, {"purpose": _PURPOSE, "use": _short}),
-}
-REFUSALS = frozenset({
-    "keys_started", "keys_not_started", "keys_mismatch", "key_check_stale", "key_permit_stale", "key_change_unfinished",
-    "key_version_changed", "key_version_missing", "key_save_held", "key_in_use", "sign_in_used", "sign_in_wrong_account",
-    "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
-    "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing"})
+# The writer's names for the methods above; roles, arguments and answers are in ledger_key_names.
+METHODS = {
+    "key_start": "start", "key_check_open": "open_check", "key_permit_issue": "issue_permit", "key_discard": "discard",
+    "record_key_check": "record_check", "use_key_permit": "use_permit", "record_key_saved": "record_saved",
+    "record_key_unclear": "record_unclear", "record_key_switched": "record_switched", "settle_key_save": "settle_unclear",
+    "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_start_values": "read_start_preview", "key_status": "read_status", "key_check": "read_check",
+    "key_permit_values": "read_permit_preview", "key_open_check": "read_open_check", "key_permit": "read_permit",
+    "key_switch_off": "read_switch_off", "key_unclear": "read_unclear", "key_version": "read_version"}
