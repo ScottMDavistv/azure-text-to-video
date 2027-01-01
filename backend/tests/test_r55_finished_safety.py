@@ -1,4 +1,9 @@
 """Release 5.5 (R197 to R199, R259): finished videos are looked at before anyone sees them. Azure is a stand-in."""
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
+
 import json
 import shutil
 from datetime import datetime, timedelta, timezone

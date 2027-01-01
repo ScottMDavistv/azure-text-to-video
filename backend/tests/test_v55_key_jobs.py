@@ -189,7 +189,7 @@ def test_the_services_image_holds_its_own_closure_and_nothing_else():
     assert "COPY fal_key_service/service.py ./fal_key_service.py" in recipe
     line = lambda text: next(x for x in text.splitlines() if x.startswith("FROM "))          # noqa: E731
     assert line(recipe) == line(worker) and "--require-hashes" in recipe and "ffmpeg" not in recipe.lower().split("user")[1]
-    assert "\nUSER 10001:10001\n" in recipe and not re.search(r"^(ENV|ARG) .*KEY", recipe, re.M)
+    assert "\nUSER 10001:10001\n" in recipe and re.findall(r"^(?:ENV|ARG) .*KEY.*$", recipe, re.M) == ["ENV FAL_KEY_SERVICE_ADDRESS=0.0.0.0"]      # an address, never a key
 
 
 def _code(name):

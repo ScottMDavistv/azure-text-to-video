@@ -692,7 +692,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   </>
   const anotherButton = ledgerMode && approval === 'reserved' &&
         <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>
-  const moneyPanel = ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} />
+  const moneyPanel = ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} build={buildView.build} />
   const onStop = stop ? (id: string) => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined
   const canRedo = approval === 'idle' || approval === 'reserved'
   const refresh = () => buildWatch.current?.refresh()

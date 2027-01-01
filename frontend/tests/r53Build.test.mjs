@@ -216,7 +216,7 @@ function page({ ledger, stored = null }) {
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} }, performance, AbortController, Intl })
     return exports
   }
-  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {}), { LongVideoMoney } = load(moneyJs, {})
+  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {}), { LongVideoMoney } = load(moneyJs, { './LongVideoShotMoney': { LongVideoShotMoney: () => null } })
   const Page = load(pageJs, { './LongVideoBuilds': { LongVideoBuilds }, './LongVideoRedo': { LongVideoRedo }, './LongVideoMoney': { LongVideoMoney } }).default
   const calls = { mint: 0, preview: 0, approve: 0 }
   const quote = { id: Q, digest: 'd'.repeat(64), model_id: 'happywan-720p', duration_s: 10, estimated_cents: 110, currency: 'USD',
@@ -262,7 +262,7 @@ test('a plan that does not fit says by how much, and fits by itself once Fal sho
   const p = page({ ledger: { list, status: async () => unconfirmed(), approve: async () => assert.fail('nothing was pressed'),
     preview: async () => { previews += 1; return { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoints: ['x'], maxChargeCents: 150, shotCount: 1, shotSeconds: 10 } } } })
   await p.quote(); p.render(); await settle()
-  assert.match(p.shown(), /Fal balance\$4\.00Held for open work\$0\.00New charges\$1\.01Always kept back\$2\.00Can be used for a new video\$0\.99/)
+  assert.match(p.shown(), /Fal balance\$4\.00Held for open work\$0\.00New bills from Fal\$1\.00Bills not matched to a shot yet\$0\.01Always kept back\$2\.00Can be used for a new video\$0\.99/)
   assert.match(p.shown(), /it counts by itself within a few minutes.*short by \$0\.51/)
   assert.equal(p.button('Build Video').props.disabled, true)
   account = { ...ACCOUNT, balance_nano: '29000000000' }

@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 
 import long_video_routes as lv
 from ledger_client import COMMITTED, REFUSED
@@ -55,13 +56,23 @@ def ask_service(path, body, *, timeout=60, post=None):
     raise StudioHeld("key_outcome_unknown" if path == "/v1/save" and r.status_code >= 500 else "key_service_unavailable")
 
 
+def _wake(get=None):
+    """The key service sleeps while nobody uses it. Woken when a check begins, it is up long before the permit, which lives
+    five minutes and uses up ADMIN's sign-in. Nothing is sent and nothing depends on the answer."""
+    import requests
+    try:
+        (get or requests.get)(_service_url() + "/healthz", timeout=60, allow_redirects=False)
+    except Exception:                                     # asleep, away or not set: the permit step says so if it still is
+        return
+
+
 def _told(outcome):
     if outcome.kind == COMMITTED:
         return outcome.result
     raise StudioHeld((outcome.code or "refused") if outcome.kind == REFUSED else "ledger_unavailable")
 
 
-async def _run(project, request, fn, *, keys=None, writes=True):
+async def _run(project, request, fn, *, keys=None, writes=True, then=None):
     if not keys_on():
         raise lv._problem(404, "not_found")
     if writes:
@@ -75,7 +86,8 @@ async def _run(project, request, fn, *, keys=None, writes=True):
     def run():
         lv._setup_owner(str(project), authorization)
         return fn(lv._setup_client(), body)
-    return JSONResponse(await run_in_threadpool(lv._r184_call, run), headers=lv._NO_STORE)
+    return JSONResponse(await run_in_threadpool(lv._r184_call, run), headers=lv._NO_STORE,
+                        background=BackgroundTask(then) if then else None)      # only after a good answer
 
 
 def _need(ok):
@@ -131,7 +143,7 @@ async def open_check(project_id: UUID, request: Request):
         fp = body.get("fingerprint")
         _need(body["purpose"] in PURPOSES and (fp is None or (type(fp) is str and SHA.fullmatch(fp))))
         return _told(client.command("key_check_open", {"purpose": body["purpose"], **({"key_id_fp": fp} if fp else {})}))
-    return await _run(project_id, request, run, keys=({"purpose"}, {"fingerprint"}))
+    return await _run(project_id, request, run, keys=({"purpose"}, {"fingerprint"}), then=_wake)
 
 
 @router.get("/{project_id}/fal-keys/checks/{check_id}")

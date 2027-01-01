@@ -122,6 +122,22 @@ def test_a_start_that_broke_is_not_followed_by_another_for_five_minutes(shop):
     assert len(worked) == 12 and len(said) == 48                      # as often as with a look every five minutes
 
 
+def test_a_start_that_ends_with_a_fault_rests_like_one_that_broke(shop):
+    """The job raises nothing for a failed message: it ends with a code other than 0."""
+    table, clock = shop
+    worked = []
+    for n in range(60):
+        code = ft.one_at_a_time(ON, table, lambda doc: None, lambda: worked.append(n) or 2, clock=clock)
+        assert code == (2 if worked[-1] == n else 0)
+        clock.go(seconds=60)
+    assert len(worked) == 12
+    worked.clear()
+    for n in range(10):                                               # and one that ends well never rests
+        ft.one_at_a_time(ON, table, lambda doc: None, lambda: worked.append(n) or 0, clock=clock)
+        clock.go(seconds=60)
+    assert len(worked) >= 9
+
+
 # ------------------------------------------------------------------ in the job
 @pytest.fixture
 def wired(monkeypatch, studio):  # noqa: F811

@@ -1,4 +1,9 @@
 """R208, R259: only a sign-in made after the action was opened, with a second factor, by the owner, counts."""
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
+
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
@@ -230,3 +235,15 @@ def test_the_pinned_client_is_the_one_the_gateway_pins():
     from fresh_sign_in import STUDIO_CLIENT
     from studio_owner_gateway import pins
     assert STUDIO_CLIENT == pins.STUDIO_SPA_CLIENT_ID
+
+
+def test_no_argument_of_the_claims_script_can_break_az_on_windows():
+    """There az is a batch file: brackets, quotes, "&", "|", "<", ">", "^" or "%" in an argument change the command."""
+    import re
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[2] / "frontend/sign-in-check/sign_in_claims.ps1").read_text()
+    calls = re.findall(r"Az-Json @\((.*?)\)(?:\s*\||\s*$)", text, re.M)
+    assert len(calls) == 3
+    for call in calls:
+        for word in re.findall(r"'([^']*)'|\"([^\"]*)\"", re.sub(r"\$\(\$app\['id'\]\)", "ID", call)):
+            assert not re.search(r"[()'\"&|<>^%\s]", "".join(word)), word
