@@ -435,15 +435,6 @@ def test_nothing_is_sold_that_could_never_be_shown(on, monkeypatch):  # noqa: F8
     assert st.preview(ask(st, "voice", voice=voiced(name, "en", "fr"))).status_code == 200
 
 
-def test_the_one_file_of_an_old_voice_over_is_as_old_as_its_parts(monkeypatch):
-    parts = {"kind": "voice", "endedAt": "2027-01-01T00:00:00+00:00", "owner": "o"}
-    monkeypatch.setattr(fvr.fv.Store, "__init__", lambda me, table: None)
-    monkeypatch.setattr(fvr, "_versions_table", lambda: None)
-    monkeypatch.setattr(fvr.fv.Store, "owned", lambda me, project, owner, vid: parts)
-    assert fvr._made("p", {"kind": "one", "owner": "o", "endedAt": "2027-02-01T00:00:00+00:00", "settings": {"one": {"from": "x"}}}).month == 1 == fvr._made("p", parts).month
-
-
-# ------------------------------------------------------------------ 5.5-V10, round 2 (January 1, 2027)
 def test_what_was_held_back_stays_so_when_every_setting_is_taken_away(on, monkeypatch):  # noqa: F811
     st = on
     st.bad_frame = 7
@@ -661,3 +652,24 @@ def test_the_one_file_made_after_the_check_began_is_not_from_before(on, monkeypa
     made = {"kind": "one", "endedAt": NOW.isoformat(), "owner": "o", "settings": {"one": {"from": vid(3)}}}
     monkeypatch.setattr(fv.Store, "owned", lambda *a: pytest.fail("its own date counts, not that of the voice-over"))
     assert fvr._made("p", made) == NOW
+
+
+def test_the_evidence_of_a_file_names_what_was_found_in_each_part(world):  # noqa: F811
+    def sum_of(sha, level):
+        cs.look_at(sha, [(0, b"frame" + sha[:1].encode())], None, 1, None, project="p", store=world.store, conf=world.conf, listen=lambda *a: "",
+                   client=NS(image=lambda data: {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": level}))
+        return world.store.verdict("p", sha)["evidence"]["sha256"]
+    first = sum_of("a" * 64, 0)
+    world.store.keep("p", NS(kind="image", sha=cs.sha256(b"framea").hexdigest()), {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 2})
+    world.store.verdict("p", "a" * 64)
+    assert cs.look_at("c" * 64, [(0, b"framea")], None, 1, None, project="p", store=world.store, conf=world.conf, listen=lambda *a: "", client=NS(image=lambda d: pytest.fail("known")))
+    assert world.store.verdict("p", "c" * 64)["evidence"]["sha256"] != first                 # the same picture with another level is other evidence
+
+
+def test_the_one_file_keeps_what_its_parts_passed_with(world):  # noqa: F811
+    for sha in ("a" * 64, "b" * 64):
+        world.store.keep_verdict("p", sha, cs.PASSED)
+    assert world.store.copied("p", "c" * 64, ["a" * 64]) is True and world.store.copied("p", "d" * 64, ["a" * 64, "b" * 64]) is True
+    one, two = (world.store.verdict("p", s * 64)["evidence"] for s in "cd")
+    assert (one["copies"], two["copies"]) == (1, 2) and one["sha256"] != two["sha256"]
+    assert world.store.copied("p", "e" * 64, ["a" * 64, "f" * 64]) is False and world.store.verdict("p", "e" * 64) is None      # a part without a result

@@ -465,7 +465,8 @@ class Store:
         worst = {c: max([v["worst"][c] for v in bad], default=0) for c in CATEGORIES}        # of every finding, also of those not listed
         mine = self.verdict(project, sha)
         if mine is None or (bad and not (mine["state"] == REFUSED and all(worst[c] <= mine["worst"][c] for c in CATEGORIES))):
-            self.keep_verdict(project, sha, REFUSED if bad else PASSED, [f for v in bad for f in v["findings"]], worst=worst)
+            self.keep_verdict(project, sha, REFUSED if bad else PASSED, [f for v in bad for f in v["findings"]], worst=worst,
+                              evidence={"copies": len(parts), "sha256": sha256("\n".join(json.dumps([p, v["state"], v["worst"]], sort_keys=True) for p, v in zip(parts, have)).encode()).hexdigest()})
         return True
 
     def _let_go(self, key, project, sha, found, who, reason):
@@ -800,7 +801,7 @@ def look_at(sha, frames, sound, seconds, language, *, script=None, scene=None, a
                 part([Item("sound", None, words, language)])
     except NoAnswer:
         gap = True
-    parts = sorted(f"{kind}:{one}" for kind, one in seen)
+    parts = sorted(json.dumps([kind, one, {c: found[c] for c in CATEGORIES}, whole], sort_keys=True) for (kind, one), (found, whole) in seen.items())      # what each part is, its four levels, and whether it was read whole
     return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings, whole=not gap,
                               worst={c: max((found[c] for found, _ in seen.values()), default=0) for c in CATEGORIES},
                               evidence={"parts": len(parts), "sha256": sha256("\n".join(parts).encode()).hexdigest()})
