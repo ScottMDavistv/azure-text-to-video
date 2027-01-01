@@ -243,7 +243,7 @@ OWNER_CONFIRM = {
     "revokeActivation": {"values": ["activationId", "stopVersion"]},
 }
 
-from r184_observability import emit as _diag
+from r184_observability import REPLAYED, emit as _diag
 
 
 class LedgerRefused(Exception):
@@ -1533,9 +1533,7 @@ class Ledger:
         if pilot and _utc(quote_expires_at) <= now:
             raise LedgerRefused("quote_expired")
         self._finish(acct, ops, **changes)
-        _diag("writer_command", command="approve", approval_id=approval_id, outcome="committed",
-              max_charge_nano=total, hold_nano=total)
-        return result
+        return result                                    # R249: the writer service logs the one event of an approval
 
     def cancel(self, caller, *, approval_id):
         """Safety-increasing; serialized with every send through the account ETag. v3: on a missing
@@ -2971,6 +2969,7 @@ class Ledger:
             return None
         if row["requestDigest"] != request_digest(command, args):
             raise LedgerRefused("operation_conflict")
+        REPLAYED.set(True)
         return {"result": json.loads(row["result"])}
 
     def _op_new(self, operation_id, command, args, result):
