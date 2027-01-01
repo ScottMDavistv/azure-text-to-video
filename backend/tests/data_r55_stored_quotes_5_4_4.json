@@ -1,0 +1,261 @@
+{
+ "happy1": {
+  "preview": {
+   "concurrency": 1,
+   "currency": "USD",
+   "duration_s": 15,
+   "endpoint_id": "alibaba/happy-wan/text-to-video",
+   "estimated_cents": 150,
+   "expires_at": "2026-12-20T12:10:00.123456+00:00",
+   "model_id": "happywan-720p",
+   "pricing_version": "r60-happywan-720p-v1",
+   "profile": "happywan-720p",
+   "project_id": "00000000-0000-0000-0000-000000000001",
+   "quote_ceiling_cents": 150,
+   "quote_digest": "0485271924c6eb8ba06d6dee0ada2caea147b04bd326b1dd8824face279155f6",
+   "quote_id": "00000000-0000-0000-0000-000000000003",
+   "resolution": "720p",
+   "shot_count": 1,
+   "shots": [
+    {
+     "duration_s": 15,
+     "estimated_cents": 150,
+     "position": 1
+    }
+   ],
+   "state": "quote_preview",
+   "submission_authorized": false
+  },
+  "row": {
+   "PartitionKey": "render-finance-v1",
+   "RowKey": "long-quote:00000000-0000-0000-0000-000000000003",
+   "expiresAt": "2026-12-20T12:10:00.123456+00:00",
+   "issuedAt": "2026-12-20T12:00:00.123456+00:00",
+   "ownerId": "00000000-0000-0000-0000-000000000002",
+   "plan0": "{\"model_id\":\"happywan-720p\",\"shared_brief\":\"x\",\"concurrency\":1,\"shots\":[{\"duration_s\":15,\"prompt\":\"a lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lake\"}]}",
+   "planChunks": 1,
+   "planDigest": "c0f3979ddfa41b6a33cefb0b1e3328b3c79da7bbf725d3be59e0117e6d9bf7ba",
+   "pricingVersion": "r60-happywan-720p-v1",
+   "projectId": "00000000-0000-0000-0000-000000000001",
+   "quoteDigest": "0485271924c6eb8ba06d6dee0ada2caea147b04bd326b1dd8824face279155f6",
+   "schemaVersion": 1,
+   "shotCents": "[150]",
+   "state": "quoted"
+  },
+  "texts": [
+   "x\n\na lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lakea lake"
+  ]
+ },
+ "happy2": {
+  "preview": {
+   "concurrency": 1,
+   "currency": "USD",
+   "duration_s": 12,
+   "endpoint_id": "alibaba/happy-wan/text-to-video",
+   "estimated_cents": 120,
+   "expires_at": "2026-12-20T12:10:00.123456+00:00",
+   "model_id": "happywan-720p",
+   "pricing_version": "r64-happywan-720p-v2",
+   "profile": "happywan-720p",
+   "project_id": "00000000-0000-0000-0000-000000000001",
+   "quote_ceiling_cents": 120,
+   "quote_digest": "64667abe65560ee8d2faec1453a221181b33a3b9fddc743bfc75ca3d87701a55",
+   "quote_id": "00000000-0000-0000-0000-000000000003",
+   "resolution": "720p",
+   "shot_count": 2,
+   "shots": [
+    {
+     "duration_s": 10,
+     "estimated_cents": 100,
+     "position": 1,
+     "reference_images": 1
+    },
+    {
+     "duration_s": 2,
+     "estimated_cents": 20,
+     "position": 2,
+     "reference_images": 0
+    }
+   ],
+   "sound": "scene",
+   "state": "quote_preview",
+   "submission_authorized": false
+  },
+  "row": {
+   "PartitionKey": "render-finance-v1",
+   "RowKey": "long-quote:00000000-0000-0000-0000-000000000003",
+   "expiresAt": "2026-12-20T12:10:00.123456+00:00",
+   "issuedAt": "2026-12-20T12:00:00.123456+00:00",
+   "ownerId": "00000000-0000-0000-0000-000000000002",
+   "plan0": "{\"model_id\":\"happywan-720p\",\"shared_brief\":\"x\",\"concurrency\":1,\"sound\":\"scene\",\"shots\":[{\"duration_s\":10,\"prompt\":\"a lake\",\"references\":[{\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"etag\":\"\\\"1\\\"\",\"size_bytes\":7,\"media_type\":\"image/png\",\"url\":\"https://studio.example/fal-reference/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]},{\"duration_s\":2,\"prompt\":\"b\"}]}",
+   "planChunks": 1,
+   "planDigest": "5d475170d8fe816c7bb741b93544a3b59b7f8e3ae4d75d334b3773571bcc9cff",
+   "pricingVersion": "r64-happywan-720p-v2",
+   "projectId": "00000000-0000-0000-0000-000000000001",
+   "quoteDigest": "64667abe65560ee8d2faec1453a221181b33a3b9fddc743bfc75ca3d87701a55",
+   "schemaVersion": 1,
+   "shotCents": "[100,20]",
+   "state": "quoted"
+  },
+  "texts": [
+   "x\n\na lake\n\nSound: natural scene sounds and speech only. No music, no singing, no soundtrack.",
+   "x\n\nb\n\nSound: natural scene sounds and speech only. No music, no singing, no soundtrack."
+  ]
+ },
+ "legacy": {
+  "preview": {
+   "concurrency": 1,
+   "currency": "USD",
+   "duration_s": 20,
+   "estimated_cents": 200,
+   "expires_at": "2026-12-20T12:10:00.123456+00:00",
+   "pricing_version": "r50-wan26-quote-v1",
+   "profile": "wan26-720p",
+   "project_id": "00000000-0000-0000-0000-000000000001",
+   "quote_ceiling_cents": 200,
+   "quote_digest": "1343d2e2d2ca7c2017d78343293422b25100e86ee5fc7127170705cc02a05238",
+   "quote_id": "00000000-0000-0000-0000-000000000003",
+   "shot_count": 2,
+   "shots": [
+    {
+     "duration_s": 15,
+     "estimated_cents": 150,
+     "position": 1
+    },
+    {
+     "duration_s": 5,
+     "estimated_cents": 50,
+     "position": 2
+    }
+   ],
+   "state": "quote_preview",
+   "submission_authorized": false
+  },
+  "row": {
+   "PartitionKey": "render-finance-v1",
+   "RowKey": "long-quote:00000000-0000-0000-0000-000000000003",
+   "expiresAt": "2026-12-20T12:10:00.123456+00:00",
+   "issuedAt": "2026-12-20T12:00:00.123456+00:00",
+   "ownerId": "00000000-0000-0000-0000-000000000002",
+   "plan0": "{\"shared_brief\":\"a calm look\",\"concurrency\":1,\"shots\":[{\"duration_s\":15,\"prompt\":\"a lake\"},{\"duration_s\":5,\"prompt\":\"a hill\"}]}",
+   "planChunks": 1,
+   "planDigest": "e840bc976d654d1326295876b4cfec5dad2afe2aa50001ac7276015705fb9eba",
+   "projectId": "00000000-0000-0000-0000-000000000001",
+   "quoteDigest": "1343d2e2d2ca7c2017d78343293422b25100e86ee5fc7127170705cc02a05238",
+   "schemaVersion": 1,
+   "state": "quoted"
+  },
+  "texts": [
+   "a calm look\n\na lake",
+   "a calm look\n\na hill"
+  ]
+ },
+ "redo": {
+  "preview": {
+   "base_quote_id": "00000000-0000-0000-0000-000000000008",
+   "concurrency": 1,
+   "currency": "USD",
+   "duration_s": 7,
+   "endpoint_id": "alibaba/happy-wan/text-to-video",
+   "estimated_cents": 70,
+   "expires_at": "2026-12-20T12:10:00.123456+00:00",
+   "film": [
+    {
+     "duration_s": 7,
+     "shot": 1
+    },
+    {
+     "duration_s": 15,
+     "shot": null
+    }
+   ],
+   "model_id": "happywan-720p",
+   "pricing_version": "r64-happywan-720p-v2",
+   "profile": "happywan-720p",
+   "project_id": "00000000-0000-0000-0000-000000000001",
+   "quote_ceiling_cents": 70,
+   "quote_digest": "64b5435e400b39ec251e1d3c442caace03e39b170ac9dda545ba0266752282c5",
+   "quote_id": "00000000-0000-0000-0000-000000000003",
+   "resolution": "720p",
+   "shot_count": 1,
+   "shots": [
+    {
+     "duration_s": 7,
+     "estimated_cents": 70,
+     "position": 1,
+     "reference_images": 0
+    }
+   ],
+   "silent": true,
+   "sound": "silent",
+   "state": "quote_preview",
+   "submission_authorized": false
+  },
+  "row": {
+   "PartitionKey": "render-finance-v1",
+   "RowKey": "long-quote:00000000-0000-0000-0000-000000000003",
+   "expiresAt": "2026-12-20T12:10:00.123456+00:00",
+   "issuedAt": "2026-12-20T12:00:00.123456+00:00",
+   "ownerId": "00000000-0000-0000-0000-000000000002",
+   "plan0": "{\"model_id\":\"happywan-720p\",\"shared_brief\":\"x\",\"concurrency\":1,\"sound\":\"silent\",\"shots\":[{\"duration_s\":7,\"prompt\":\"a lake\"}],\"film\":{\"base_quote_id\":\"00000000-0000-0000-0000-000000000008\",\"silent\":true,\"slots\":[1,{\"quote_id\":\"00000000-0000-0000-0000-000000000008\",\"position\":1,\"bind_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"blob_etag\":\"\\\"2\\\"\",\"size_bytes\":9,\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"duration_s\":15}]}}",
+   "planChunks": 1,
+   "planDigest": "4cd9336434f4ef6996f8e5c6f432821684445c8690852e3864b48a2f4216faaf",
+   "pricingVersion": "r64-happywan-720p-v2",
+   "projectId": "00000000-0000-0000-0000-000000000001",
+   "quoteDigest": "64b5435e400b39ec251e1d3c442caace03e39b170ac9dda545ba0266752282c5",
+   "schemaVersion": 1,
+   "shotCents": "[70]",
+   "state": "quoted"
+  },
+  "texts": [
+   "x\n\na lake"
+  ]
+ },
+ "wan": {
+  "preview": {
+   "concurrency": 1,
+   "currency": "USD",
+   "duration_s": 15,
+   "endpoint_id": "wan/v2.6/text-to-video",
+   "estimated_cents": 150,
+   "expires_at": "2026-12-20T12:10:00.123456+00:00",
+   "model_id": "wan26-720p",
+   "pricing_version": "r51-wan26-720p-v1",
+   "profile": "wan26-720p",
+   "project_id": "00000000-0000-0000-0000-000000000001",
+   "quote_ceiling_cents": 150,
+   "quote_digest": "dc334a1110d4576de864cfef68859df987c730d928ed00ab1c38459c22ddb620",
+   "quote_id": "00000000-0000-0000-0000-000000000003",
+   "resolution": "720p",
+   "shot_count": 1,
+   "shots": [
+    {
+     "duration_s": 15,
+     "estimated_cents": 150,
+     "position": 1
+    }
+   ],
+   "state": "quote_preview",
+   "submission_authorized": false
+  },
+  "row": {
+   "PartitionKey": "render-finance-v1",
+   "RowKey": "long-quote:00000000-0000-0000-0000-000000000003",
+   "expiresAt": "2026-12-20T12:10:00.123456+00:00",
+   "issuedAt": "2026-12-20T12:00:00.123456+00:00",
+   "ownerId": "00000000-0000-0000-0000-000000000002",
+   "plan0": "{\"model_id\":\"wan26-720p\",\"shared_brief\":\"\",\"concurrency\":1,\"shots\":[{\"duration_s\":15,\"prompt\":\"a lake\"}]}",
+   "planChunks": 1,
+   "planDigest": "469ce1b4cb62863ac38a4750b3d4ec7a68c6e494c2e4c547585d6068781f4e02",
+   "pricingVersion": "r51-wan26-720p-v1",
+   "projectId": "00000000-0000-0000-0000-000000000001",
+   "quoteDigest": "dc334a1110d4576de864cfef68859df987c730d928ed00ab1c38459c22ddb620",
+   "schemaVersion": 1,
+   "shotCents": "[150]",
+   "state": "quoted"
+  },
+  "texts": [
+   "a lake"
+  ]
+ }
+}
