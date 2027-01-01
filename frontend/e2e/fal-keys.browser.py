@@ -93,6 +93,7 @@ def post(url, *, json, timeout, allow_redirects):
 
 
 patch.setattr("requests.post", post)
+patch.setattr("requests.get", lambda *a, **k: None)                               # the key service is awake
 app = FastAPI()
 app.include_router(routes.router)
 app.include_router(lv.router)
