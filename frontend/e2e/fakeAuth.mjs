@@ -26,3 +26,6 @@ export async function acquireLedgerOwnerToken() {
   // SecureStudio imports it; no browser fixture may ever ask for owner approval.
   throw new Error('The ledger owner sign-in must not run in this fixture')
 }
+// 5.5 (R205, R259): named by Studio, used by none of these tests
+export const apiScopes = ['test'], ledgerOwnerScopes = ['test-owner']
+export async function signInAgain() { throw new Error('not part of this test') }

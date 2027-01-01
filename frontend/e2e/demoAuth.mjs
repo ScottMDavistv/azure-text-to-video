@@ -32,7 +32,7 @@ export async function acquireLedgerOwnerToken() {
   if (!answer.ok) throw new Error('The demo sign-in did not answer')
   return { accessToken: (await answer.json()).token }
 }
-export const apiScopes = ['demo']
+export const apiScopes = ['demo'], ledgerOwnerScopes = ['demo-owner']
 /** 5.5 (R259): the demo server counts every new sign-in; each one is good for one check. */
 export async function signInAgain() {
   if (!current) throw new Error('Sign in first')

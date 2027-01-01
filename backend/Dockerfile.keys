@@ -34,6 +34,9 @@ COPY ledger_client.py ledger_identity.py ledger_inventory.py ledger_key_names.py
 COPY ledger_writer_protocol.json ./
 COPY fal_key_service/service.py ./fal_key_service.py
 
+# Inside its container it must be reachable for the private ingress in front of it; anywhere else it listens locally only.
+ENV FAL_KEY_SERVICE_ADDRESS=0.0.0.0
+
 USER 10001:10001
 EXPOSE 8080
 CMD ["python", "fal_key_service.py"]
