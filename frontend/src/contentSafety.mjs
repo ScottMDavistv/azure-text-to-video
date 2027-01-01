@@ -78,7 +78,7 @@ export function checkText(check) {
     case 'released': return 'The content check held this back, and the administrator released it.'
     case 'refused': return safetyText({ code: 'content_held', where: check.findings })
     case 'unchecked': return 'This video could not be checked, so it stays private. This does not mean that anything is wrong with it. Checking again renders nothing and has no text to video charge.'
-    case 'waiting': return 'The content check did not answer, so this video stays private. Studio asks again by itself.'
+    case 'waiting': return 'Studio could not ask about the content check just now and will ask again by itself. The video plays if it has passed already.'
     default: return 'Studio is checking this video. It can be played when it has passed. This usually takes a few minutes, and you can close this page.'
   }
 }

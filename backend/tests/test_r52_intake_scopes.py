@@ -41,7 +41,8 @@ STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel",
 SETUP_SCOPE_NAME = "ledger-setup"
 VERSION_SCOPE_NAME, LOGO = "film-versions", "a" * 64         # 5.4 part 2: its own scope
 IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/treated", f"/projects/{P}/film-descriptions", f"/projects/{P}/film-scripts/parsed", f"/projects/{P}/film-scripts",
-               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions", f"/projects/{P}/film-services/start"}
+               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions", f"/projects/{P}/film-services/start",
+               f"/projects/{P}/film-checks", f"/projects/{P}/content-overrides", f"/projects/{P}/film-viewings", f"/projects/{P}/film-viewings/{Q}/release"}                   # 5.5
 SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
 IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview"}
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev

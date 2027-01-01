@@ -83,14 +83,14 @@ def content_check(films, patch):
         return films.s.bearers[headers["authorization"]]
     patch.setattr(fresh_sign_in, "proven", proven)
 
-    def inspect(project, sha, frames, sound, seconds, language):
+    def inspect(project, sha, frames, sound, seconds, language, said):
         azure.broken = (503, b"") if films.says == "down" else None
         bad = made.BAD.encode() if films.says == "violence" else b""
         try:
-            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
+            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, script=said, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
         finally:
             azure.broken = None
-    films.also = {"inspect": inspect, "safety": lambda project, items: cs.check(items, project=project, store=store, client=client, conf=conf)}
+    films.also = {"inspect": inspect, "safety": lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed)}
 
 
 class Demo:

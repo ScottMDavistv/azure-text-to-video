@@ -226,7 +226,7 @@ def test_arabic_is_also_checked_in_english_before_anything_is_spoken(voice_studi
         azure.found, real = {**SAFE, **found}, Azure.__call__
         monkeypatch.setattr(Azure, "__call__", lambda me, url, **kw: (200, answer(me.found)) if b"[en]" in kw["body"] else real(me, url, **kw))
     store, client, conf = lv._safety("p")
-    report = st.run(services=st.azure.services, safety=lambda project, items: cs.check(items, project=project, store=store, client=client, conf=conf))[1]
+    report = st.run(services=st.azure.services, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
     assert (report["state"], report.get("reason")) == (state, reason) and ("speech" in st.azure) is spoken
     st.checked("lv-version-read", st.get("film-versions/" + seen.json().get("version_id", __import__("test_r54_part2").vid(1))))
 
@@ -240,7 +240,7 @@ def test_without_an_answer_the_run_ends_unspoken_and_the_next_one_may_go_on(voic
     doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "ar"))
     assert st.approve(doc, st.preview(doc).json()).status_code == 202
 
-    def nobody(project, items):
+    def nobody(project, items, passed=()):
         raise cs.SafetyRefused("content_unchecked")
     report = st.run(services=st.azure.services, safety=nobody)[1]
     assert (report["state"], report["reason"]) == ("approved", "content_unchecked") and "speech" not in st.azure

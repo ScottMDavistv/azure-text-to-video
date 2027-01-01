@@ -239,6 +239,16 @@ class Store:
                 return
         raise SafetyRefused("safety_unavailable")
 
+    def keep_text(self, project, script, language):
+        """These exact words passed in their own language and in English again. Written before they are spoken."""
+        key = f"words:{project}:{POLICY}:{script}:{language}"
+        if not self._write(key, {"project": project, "policy": POLICY, "sha256": script, "language": language, "at": self.clock().isoformat()}, None) and not self.text_passed(project, script, language):
+            raise SafetyRefused("safety_unavailable")
+
+    def text_passed(self, project, script, language):
+        doc, _ = self._read(f"words:{project}:{POLICY}:{script}:{language}")
+        return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256"), doc.get("language")) == (project, POLICY, script, language)
+
     # ---- finished files: one row for the exact bytes of each MP4
     def verdict(self, project, sha):
         """{"state", "findings"} of exactly this file, or None: not looked at yet. A row that does not agree with itself is None."""
@@ -358,9 +368,10 @@ def _named(item, offence=None, may=False):
     return {**({"item": item.sha, "kind": item.kind} if may else {}), "field": item.field, "number": item.number, "language": item.language, "category": SHOWN[offence[0]] if offence else None, "level": offence[1] if offence else None}
 
 
-def check(items, *, project, store, client, conf, ask=True):
+def check(items, *, project, store, client, conf, ask=True, passed=()):
     """Every item has passed, or SafetyRefused names each one that has not: ``content_refused`` if any was refused, else
-    ``content_unchecked``. ``ask`` False: only decisions that exist count, and nothing is asked or paid."""
+    ``content_unchecked``. ``ask`` False: only decisions that exist count, and nothing is asked or paid. ``passed``:
+    [(script, language)] that is on record as checked when, and only when, every item here passed."""
     if not 0 < len(items) <= MAX_ITEMS:
         raise SafetyRefused("safety_unavailable")
     found, open_ = {}, {}
@@ -394,6 +405,8 @@ def check(items, *, project, store, client, conf, ask=True):
         raise SafetyRefused("content_refused", refused, gap=bool(unchecked))
     if unchecked:
         raise SafetyRefused("content_unchecked", unchecked)
+    for script, language in passed:
+        store.keep_text(project, script, language)
 
 
 # ------------------------------------------------------------------------------- what is checked before paid work
@@ -424,9 +437,10 @@ def script_items(script, languages):
 
 # ------------------------------------------------------------------------------- finished videos (R197, R198)
 # what Azure's sound recognition lists for its fast model. The others cannot be heard again, so their sound stays "could not
-# be checked" until ADMIN decides otherwise
+# be checked", unless the exact words that were spoken passed all three text checks (ADMIN, December 31, 2026)
 HEARD = {"en": "en-US", "fr": "fr-FR", "de": "de-DE", "it": "it-IT", "ja": "ja-JP", "zh": "zh-CN", "ko": "ko-KR", "es": "es-ES"}
 TRANSCRIBE = "2025-10-15"
+BY_TEXT = frozenset({"uk", "sv", "ar"})
 MOST_FRAMES = 240
 
 
@@ -461,9 +475,9 @@ def transcribe(post, token, host, sound, language):
     return heard(data)
 
 
-def look_at(sha, frames, sound, seconds, language, *, project, store, client, conf, listen):
+def look_at(sha, frames, sound, seconds, language, *, script=None, project, store, client, conf, listen):
     """The verdict of one finished file. ``frames``: [(second, JPEG)]; ``sound``: FLAC bytes; ``listen(sound, language)``: the
-    words. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
+    words; ``script``: what was spoken, for the languages that nobody can hear. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
     unchecked if anything could not be checked."""
     have = store.verdict(project, sha)
     if have is not None and final(have):
@@ -483,10 +497,12 @@ def look_at(sha, frames, sound, seconds, language, *, project, store, client, co
             gap = gap or no.gap or str(no) == "content_unchecked"
     part([Item("frame", at + 1, jpeg) for at, jpeg in frames])
     try:
-        if language is not None and language not in HEARD:
+        by_text = language in BY_TEXT and script is not None and store.text_passed(project, script, language)
+        if language is not None and language not in HEARD and not by_text:
             raise NoAnswer
-        store.spend(project, -(-seconds * conf["sound"] // 3600), conf["daily"])
-        words = listen(sound, language)
+        if not by_text:
+            store.spend(project, -(-seconds * conf["sound"] // 3600), conf["daily"])
+        words = "" if by_text else listen(sound, language)
         if words:
             part([Item("sound", None, words, language)])
     except NoAnswer:

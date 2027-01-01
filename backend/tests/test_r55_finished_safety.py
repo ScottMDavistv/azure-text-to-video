@@ -31,10 +31,10 @@ def on(studio, monkeypatch):  # noqa: F811
     monkeypatch.setattr(cs.Store, "__init__", lambda me, table, *, clock=st.s.clock: (setattr(me, "t", table), setattr(me, "clock", clock))[0])
     st.bad_frame = None
 
-    def inspect(project, sha, frames, sound, seconds, language):
+    def inspect(project, sha, frames, sound, seconds, language, said):
         frames = [(at, jpeg + BAD.encode() if at == st.bad_frame else jpeg) for at, jpeg in frames]
-        return cs.look_at(sha, frames, sound, seconds, language, project=project, store=store, client=client, conf=conf, listen=lambda d, c: st.words(d, c))
-    st.look = lambda: st.run(services=st.azure.services, inspect=inspect, safety=lambda project, items: cs.check(items, project=project, store=store, client=client, conf=conf))[1]
+        return cs.look_at(sha, frames, sound, seconds, language, script=said, project=project, store=store, client=client, conf=conf, listen=lambda d, c: st.words(d, c))
+    st.look = lambda: st.run(services=st.azure.services, inspect=inspect, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
     st.store = store
     return st
 
@@ -104,8 +104,9 @@ def test_what_could_not_be_checked_is_looked_at_again_without_rendering(on):
     assert state(st) == "passed" and st.s.fal.posts == posts
 
 
-def test_every_language_passes_by_itself_and_a_sound_nobody_can_hear_does_not(on):
+def test_every_language_passes_by_itself_and_a_sound_nobody_can_hear_does_not(on, monkeypatch):
     st = on
+    monkeypatch.setattr(cs, "BY_TEXT", frozenset())                                       # no proof about the words
     state(st)
     st.look()
     doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "fr", "ar"))
@@ -118,6 +119,25 @@ def test_every_language_passes_by_itself_and_a_sound_nobody_can_hear_does_not(on
     assert code(st.get(f"film-versions/{vid(1)}/file/fr")) == (409, "content_held") and code(st.get(f"film-versions/{vid(1)}/file/ar")) == (409, "content_not_checked")
     assert code(st.get(f"film-versions/{vid(1)}/captions"))[0] == 409
     assert [(f["field"], f["language"]) for f in wish(st, version=vid(1)).json()["findings"]] == [("sound", "fr")]
+
+
+def test_arabic_that_was_checked_as_text_is_trusted_and_only_then(on, monkeypatch):
+    """ADMIN, December 31: the words that are spoken passed three checks, and that is on record before they are spoken."""
+    st, listened = on, []
+    state(st)
+    st.look()
+    st.words = lambda sound, language: listened.append(language) or "a kite"
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "ar"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
+    script, project = doc["voice"]["script"], st.url("").split("/")[2]
+    assert st.store.text_passed(project, script, "ar") and not st.store.text_passed(project, script, "en")
+    row = st.store._read
+    with monkeypatch.context() as m:                                                       # without the record: not checked
+        m.setattr(st.store, "_read", lambda key: (None, None) if key.startswith("words:") else row(key))
+        assert state(st, version=vid(1)) == "checking" and st.look()["state"] == "ready" and state(st, version=vid(1)) == "unchecked"
+    assert code(st.get(f"film-versions/{vid(1)}/file/ar")) == (409, "content_not_checked")
+    assert state(st, version=vid(1), again=True) == "checking" and st.look()["state"] == "ready"
+    assert state(st, version=vid(1)) == "passed" and st.get(f"film-versions/{vid(1)}/file/ar").status_code == 200 and "ar" not in listened
 
 
 def test_a_finding_at_any_second_is_found_and_weighs_more_than_a_gap(world):  # noqa: F811
