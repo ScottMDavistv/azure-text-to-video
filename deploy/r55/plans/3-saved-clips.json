@@ -151,7 +151,7 @@
     "versionsMine": "401 identity_required",
     "start": "401 identity_required",
     "segments": "401 identity_required",
-    "keys": "404 not_found",
+    "keys": "@@KEYS_ANSWER@@",
     "writer.ok": true,
     "writer.protocol": 3,
     "writer.inventory": "@@INVENTORY_DIGEST@@"

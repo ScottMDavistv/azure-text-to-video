@@ -35,7 +35,7 @@ def _clip(d):
           and _whole(d["duration_s"], 3600) and d["state"] in STATES and _maybe(_time, d["saved_at"]) and _maybe(_time, d["until"])
           and ((d["size_bytes"], d["sha256"], d["saved_at"]) == (None, None, None) if d["state"] == "not_saved" else
                _whole(d["size_bytes"]) and _sha(d["sha256"]) and d["saved_at"] is not None)
-          and (d["until"] is not None or d["state"] != "binned") and (d["until"] is None or d["state"] in ("binned", "not_saved")))
+          and (d["until"] is None or d["state"] == "not_saved"))
     return d
 
 
@@ -48,7 +48,7 @@ def receipt(name, quote_id, d):
 
 def read(name, d):
     if name == "lv-segment-list":
-        _need(set(d) == {"project_id", "as_of", "bin_days", "bytes", "videos", "left_out"} and bool(canonical_uuid(d["project_id"])) and _time(d["as_of"]) and _whole(d["bin_days"], 365) and _whole(d["bytes"])
+        _need(set(d) == {"project_id", "as_of", "bytes", "videos", "left_out"} and bool(canonical_uuid(d["project_id"])) and _time(d["as_of"]) and _whole(d["bytes"])
               and type(d["videos"]) is list and len(d["videos"]) <= 500 and _whole(d["left_out"])
               and all(type(v) is dict and set(v) == {"quote_id", "approved_at", "clips", "binned", "bytes", "newest_at"} and bool(canonical_uuid(v["quote_id"])) and _maybe(_time, v["approved_at"])
                       and _maybe(_time, v["newest_at"]) and _whole(v["clips"], 99) and _whole(v["binned"], 99) and _whole(v["bytes"]) for v in d["videos"])

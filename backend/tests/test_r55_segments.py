@@ -14,11 +14,11 @@ import os
 import re
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from azure.core.exceptions import ServiceRequestError
 
-import film_segment_bin as job
 import film_segments as seg
 import film_version_routes as fvr
 import long_video_routes as routes
@@ -102,14 +102,6 @@ def binned(st, n=1, quote=None):
     return post(st, f"/{q}/{n}/bin", {"confirm": had["confirm"]})
 
 
-def sweep(st, delete=True, **env):
-    out = io.StringIO()
-    code_ = job.main(env={"AZURE_CLIENT_ID": "x", "STUDIO_VERSIONS_TABLE_ACCOUNT": "synthetic", "STUDIO_VERSIONS_TABLE": "versions", "STUDIO_FINISHING_PROJECT": PROJECT,
-                          "STUDIO_FILMS_CONTAINER": "https://synthetic.blob.core.windows.net/films", "STUDIO_SEGMENT_LIBRARY": "1", **({"STUDIO_SEGMENT_BIN": "delete"} if delete else {}), **env},
-                     deps=(seg.Bin(st.table, clock=st.s.clock), st.films), out=out)
-    return code_, json.loads(out.getvalue())
-
-
 def clips(st, quote=None):
     return get(st, f"/{quote or st.quote_id}").json()["clips"]
 
@@ -118,7 +110,7 @@ def clips(st, quote=None):
 def test_every_saved_clip_is_listed_and_downloads_byte_for_byte(lib):
     st = lib
     doc = get(st).json()
-    assert [(v["quote_id"], v["clips"], v["binned"]) for v in doc["videos"]] == [(st.quote_id, 2, 0)] and doc["bin_days"] == 30 and doc["videos"][0]["approved_at"]
+    assert [(v["quote_id"], v["clips"], v["binned"]) for v in doc["videos"]] == [(st.quote_id, 2, 0)] and doc["videos"][0]["approved_at"]
     rows = clips(st)
     assert [(r["position"], r["state"], r["duration_s"], r["until"]) for r in rows] == [(1, "saved", 5, None), (2, "saved", 5, None)]
     assert doc["bytes"] == sum(r["size_bytes"] for r in rows)
@@ -173,7 +165,7 @@ def test_the_bin_keeps_the_exact_file_and_gives_it_back(lib):
     assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": "0" * 64})) == (409, "confirm_mismatch")
     assert post(st, f"/{st.quote_id}/1/bin", {"confirm": used["confirm"], "more": 1}).status_code == 422
     row = binned(st).json()["clip"]
-    assert (row["position"], row["state"]) == (1, "binned") and row["until"] == (st.s.clock() + timedelta(days=30)).isoformat()
+    assert (row["position"], row["state"]) == (1, "binned") and row["until"] is None
     assert binned(st).status_code == 200                                                # a second press changes nothing
     assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "segment_in_bin")
     assert [(v["clips"], v["binned"]) for v in get(st).json()["videos"]] == [(1, 1)]
@@ -189,98 +181,22 @@ def test_the_bin_keeps_the_exact_file_and_gives_it_back(lib):
     assert events == ["binned", "back"]
 
 
-def test_after_30_days_only_the_clip_is_deleted_and_records_and_charges_stay(lib):
+def test_a_clip_stays_stored_however_long_it_is_in_the_bin(lib):
+    """ADMIN, Jan 1, 2027: a bin without deleting in 5.5."""
     st = lib
+    before = {k: (v["etag"], v["path"].read_bytes()) for k, v in st.films.objects.items()}
     binned(st)
-    money, others = st.s.money(), set(st.films.objects)
-    st.s.clock.step(days=29, hours=23)
-    code_, report = sweep(st)
-    assert code_ == 0 and {**report, "at": 0} == {"at": 0, "job": "segment-bin", "deletes": True, "due": 0, "deleted": 0, "held": 0, "failed": 0}
-    assert post(st, f"/{st.quote_id}/1/back").status_code == 200 and binned(st).status_code == 200      # the 30 days begin again
-    st.s.clock.step(hours=2)
-    assert sweep(st)[1]["due"] == 0
-    st.s.clock.step(days=30)
-    assert (sweep(st, delete=False)[1]["due"], st.films.deleted) == (1, [])             # the switch is off: it only counts
-    code_, report = sweep(st)
-    assert (code_, report["deleted"]) == (0, 1) and len(st.films.deleted) == 1 and "/shots/001/" in st.films.deleted[0]
-    assert others - set(st.films.objects) == set(st.films.deleted)
-    assert sweep(st)[1]["due"] == 0 and len(st.films.deleted) == 1
-    assert [r["state"] for r in clips(st)] == ["gone", "saved"]                          # the owner wanted it: not "missing"
-    assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "segment_gone") and code(post(st, f"/{st.quote_id}/1/back")) == (409, "segment_gone")
-    assert code(binned(st)) == (409, "segment_gone")
-    assert st.s.money() == money and st.s.play(st.quote_id).status_code == 200 and seen(st.s, st.quote_id)["phase"] == "ready"
+    st.s.clock.step(days=400)
+    assert clips(st)[0]["state"] == "binned" and clips(st)[0]["until"] is None
+    assert post(st, f"/{st.quote_id}/1/back").json()["clip"]["state"] == "saved"
+    assert {k: (v["etag"], v["path"].read_bytes()) for k, v in st.films.objects.items()} == before and st.films.deleted == []
 
 
-def test_a_cut_off_job_goes_on_and_never_deletes_what_was_given_back(lib, monkeypatch):
-    st = lib
-    binned(st)
-    binned(st, 2)
-    st.s.clock.step(days=31)
-    real = MemBlob.delete_blob
-
-    def lost(self, **kw):
-        real(self, **kw)
-        raise ServiceRequestError("synthetic: the answer was lost")
-    monkeypatch.setattr(MemBlob, "delete_blob", lost)
-    assert sweep(st)[0] == 2 and len(st.films.deleted) == 2
-    assert [r["state"] for r in clips(st)] == ["gone", "gone"] and code(post(st, f"/{st.quote_id}/1/back")) == (409, "segment_gone")
-    monkeypatch.setattr(MemBlob, "delete_blob", real)
-    assert sweep(st)[1] | {"at": 0} == {"at": 0, "deletes": True, "due": 2, "deleted": 2, "held": 0, "failed": 0, "job": "segment-bin"} and len(st.films.deleted) == 2
-
-
-def test_given_back_in_the_same_moment_it_is_not_deleted(lib):
-    st = lib
-    binned(st)
-    st.s.clock.step(days=31)
-
-    def first(ops):
-        st.table.before_batch = None
-        assert post(st, f"/{st.quote_id}/1/back").status_code == 200
-    st.table.before_batch = first
-    assert sweep(st)[1]["deleted"] == 0 and st.films.deleted == [] and clips(st)[0]["state"] == "saved"
-
-
-@pytest.mark.parametrize("change", ["etag", "key", "project", "stamp", "after"])
-def test_a_record_that_does_not_fit_deletes_nothing(lib, change):
-    st = lib
-    binned(st)
-    at = next(k for k in st.table.rows if k[1].startswith("clip:"))
-    doc = json.loads(st.table.rows[at]["doc"])
-    st.s.clock.step(days=31)
-    if change == "etag":
-        doc["etag"] = '"other"'
-    if change == "key":
-        doc["key"] = f"long-videos/{PROJECT}/{st.quote_id}/final.mp4"
-    if change == "project":
-        doc["project"] = "00000000-0000-4000-8000-000000000001"
-    if change == "after":
-        doc["deleteAfter"] = (st.s.clock() + timedelta(days=1)).isoformat()
-    if change == "stamp":
-        st.table.stamps[at] = None
-    st.table.rows[at] = {**st.table.rows[at], "doc": json.dumps(doc)}
-    before = set(st.films.objects)
-    sweep(st)
-    assert set(st.films.objects) == before
-
-
-@pytest.mark.parametrize("env", [{"FAL_KEY": "x"}, {"LEDGER_WRITER_URL": "x"}, {"STUDIO_FAL_VAULT_NAME": "x"}, {"STUDIO_FILMS_CONTAINER": "https://elsewhere.example/x"}, {"STUDIO_FINISHING_PROJECT": "x"},
-                                 {"AZURE_CLIENT_ID": ""}])
-def test_the_job_refuses_wrong_settings(lib, env):
-    assert sweep(lib, **env)[0] == 3
-
-
-@pytest.mark.parametrize("value", ["", "0", "true"])
-def test_nothing_is_deleted_while_the_library_is_off(lib, value):
-    """Without the library a new plan may take a clip that is in the bin. So its 30 days count for nothing then."""
-    st = lib
-    assert binned(st).status_code == 200
-    st.s.clock.t += timedelta(days=31)
-    before = set(st.films.objects)
-    code_, said = sweep(st, STUDIO_SEGMENT_LIBRARY=value)
-    assert code_ == 3 and said["refused"] == "nothing is deleted while the library is off"
-    assert set(st.films.objects) == before
-    assert sweep(st, delete=False, STUDIO_SEGMENT_LIBRARY=value)[1]["due"] == 1          # looking is always allowed
-    assert sweep(st)[1]["deleted"] == 1 and len(before - set(st.films.objects)) == 1     # on again: as before
+def test_no_program_of_the_library_can_delete():
+    root = Path(seg.__file__).parent
+    for name in ("film_segments.py", "film_segment_routes.py"):
+        assert not re.search(r"delete_blob|delete_entity|delete_container|set_blob_tier", (root / name).read_text())
+    assert not (root / "film_segment_bin.py").exists()
 
 
 # ------------------------------------------------------------------ plans that use a clip
@@ -368,7 +284,7 @@ def test_switched_off_again_the_marks_still_count_and_never_switched_on_nothing_
     at = (seg.PARTITION, seg.Bin.key(st.quote_id, 1))
     st.table.rows[at] = {**st.table.rows[at], "doc": json.dumps({**json.loads(st.table.rows[at]["doc"]), "state": state})}
     monkeypatch.setenv(seg.SETTING, "closed")
-    assert code(get(st)) == (404, "segments_off") and sweep(st, STUDIO_SEGMENT_LIBRARY="closed")[0] == 3
+    assert code(get(st)) == (404, "segments_off")
     assert code(st.s.redo(st.quote_id, {2: "synthetic again"})) == (422, "redo_base_unavailable")
     monkeypatch.delenv(seg.SETTING)                                     # as in 5.4.4: no row is read or written
     monkeypatch.setattr(st.table, "get_entity", lambda *a, **k: pytest.fail("the table was asked") if k.get("partition_key") == seg.PARTITION else None)
@@ -393,12 +309,6 @@ def test_a_file_of_the_same_size_that_is_another_one_is_not_called_saved(lib):
     name = next(k for k in st.films.objects if "/shots/001/" in k)
     st.films.objects[name] = {**st.films.objects[name], "etag": '"another"'}
     assert [c["state"] for c in clips(st)][:2] == ["missing", "saved"]
-
-
-def test_no_plan_lives_as_long_as_a_clip_stays_in_the_bin():
-    from fal_capacity_ledger import FINAL_DISCOVERY
-    from ledger_builds import PUBLISH_WINDOW
-    assert seg.KEPT_FOR >= 2 * max(PUBLISH_WINDOW, FINAL_DISCOVERY)
 
 
 @pytest.mark.parametrize("row", [{"planChunks": 1}, {"planChunks": 1, "plan0": "{"}, {"planChunks": "x"}, {"planChunks": 1, "plan0": '{"film": {"slots": 5}}'}])

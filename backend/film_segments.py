@@ -1,20 +1,23 @@
 """Release 5.5 (R220): the private list of saved clips, and the bin.
 
 STUDIO_SEGMENT_LIBRARY: missing or empty is 5.4.4, nothing here is read or written. "1" is on. Any other value, for example
-"closed", is how it is switched off again once it was on: no page, no change, no deletion, but every mark of the bin still counts.
+"closed", is how it is switched off again once it was on: no page and no change, but every mark of the bin still counts.
 
 A clip is one shot as Fal made it, saved by the joining job at the one path and under the one ETag that the ledger's receipt
 names. This module reads those receipts and never changes one.
 
 The bin is a mark, not a move. A clip in the bin stays where it is, byte for byte and under the same ETag, because the
 receipt and every later plan that uses the clip name exactly that ETag: a copy that was moved away and back would be
-another file to them. So giving it back is exact, and nothing but the job that empties the bin ever needs a right to delete.
+another file to them. So giving it back is exact.
+
+In 5.5 nothing is ever deleted (ADMIN, Jan 1, 2027): a clip stays in the bin until it is taken back. Really deleting is a later
+step of its own. It needs the proof, right before it, that no plan can still use the clip, and an approval that outlasts one job.
 
 - ``used``      never in the bin. The row is there because a plan that uses the clip was sent for approval (``reserve``).
 - ``binned``    the owner put it there. No list offers it, no download and no new plan takes it. It can be given back.
 - ``back``      given back: a clip like any other. Its history stays.
-- ``deleting``  the 30 days are over and the job has begun. It cannot be given back any more.
-- ``deleted``   the file is gone. The record, the receipt and every charge stay.
+- ``deleting``, ``deleted``  nothing in 5.5 writes these two. They are kept for that later step, and count as not to be used already
+                now, so that a program of 5.5 that comes back beside a later one never offers such a clip.
 
 The record also says to anyone who finds no file that the owner wanted it so, and that it is not damage.
 
@@ -35,7 +38,6 @@ SETTING, FAL_DAYS = "STUDIO_SEGMENT_LIBRARY", "STUDIO_FAL_EXPIRY_DAYS"
 PARTITION = "film-segments-v1"
 USED, BINNED, BACK, DELETING, DELETED = "used", "binned", "back", "deleting", "deleted"
 OUT = frozenset({BINNED, DELETING, DELETED})       # not to be used for anything new
-KEPT_FOR = timedelta(days=30)
 ON_ITS_WAY, FORGET = timedelta(hours=1), timedelta(days=60)                    # an approval that was sent in the last moment of its quote has arrived or failed by then
 MAX_POSITION = 99
 MOST = 500                                         # videos in one list
@@ -154,7 +156,7 @@ class Bin:
             return doc
         now = self.clock()
         new = {"project": project, "owner": owner, "quote": quote_id, "position": position, "bindId": clip["bindId"], "key": clip["blobKey"], "etag": clip["blobEtag"],
-               "size": clip["sizeBytes"], "sha256": clip["sha256"], "state": BINNED, "binnedAt": now.isoformat(), "deleteAfter": (now + KEPT_FOR).isoformat(),
+               "size": clip["sizeBytes"], "sha256": clip["sha256"], "state": BINNED, "binnedAt": now.isoformat(),
                "deletedAt": None, "plans": doc.get("plans", {}) if doc else {}, "n": doc["n"] if doc else 0}
         if not self.write(new, etag, "binned", owner):
             raise SegmentUncertain("segments_busy")
@@ -168,7 +170,7 @@ class Bin:
             if doc is not None and doc.get("plans", {}).get(plan) == until:
                 return
             base = doc or {"project": project, "owner": owner, "quote": slot.quote_id, "position": slot.position, "bindId": slot.bind_id, "etag": slot.blob_etag, "size": slot.size_bytes, "sha256": slot.sha256,
-                           "key": f"long-videos/{project}/{slot.quote_id}/shots/{slot.position:03d}/{slot.bind_id}.mp4", "state": USED, "binnedAt": None, "deleteAfter": None, "deletedAt": None, "n": 0}
+                           "key": f"long-videos/{project}/{slot.quote_id}/shots/{slot.position:03d}/{slot.bind_id}.mp4", "state": USED, "binnedAt": None, "deletedAt": None, "n": 0}
             recent = {p: t for p, t in base.get("plans", {}).items() if self.clock() - datetime.fromisoformat(t) < FORGET}       # older ones are found by their stored quotes
             if self.write({**base, "plans": {**recent, plan: until}}, etag, "reserved", owner):
                 return
@@ -180,7 +182,7 @@ class Bin:
         _need(doc["state"] not in (DELETING, DELETED), "segment_gone")
         if doc["state"] == BACK:
             return doc
-        new = {**doc, "state": BACK, "binnedAt": None, "deleteAfter": None}
+        new = {**doc, "state": BACK, "binnedAt": None}
         if not self.write(new, etag, what, owner):
             raise SegmentUncertain("segments_busy")
         return new
@@ -327,7 +329,7 @@ def videos(container, client, binned, project, now):
         newest = max(f["at"] for f in found).astimezone(timezone.utc).isoformat()
         row["newest_at"] = max(row["newest_at"] or newest, newest)
     rows = sorted(out.values(), key=lambda r: (r["approved_at"] or r["newest_at"] or "", r["quote_id"]), reverse=True)
-    return {"project_id": project, "as_of": now.isoformat(), "bin_days": KEPT_FOR.days, "bytes": sum(r["bytes"] for r in rows), "videos": rows[:MOST], "left_out": max(0, len(rows) - MOST)}
+    return {"project_id": project, "as_of": now.isoformat(), "bytes": sum(r["bytes"] for r in rows), "videos": rows[:MOST], "left_out": max(0, len(rows) - MOST)}
 
 
 def one(client, binned, project, quote_id, position, seconds, there, shot=None, *, days=None):
@@ -344,6 +346,6 @@ def one(client, binned, project, quote_id, position, seconds, there, shot=None, 
     doc, _, _ = binned.read(quote_id, position)
     row = {**blank, "size_bytes": r["sizeBytes"], "sha256": r["sha256"], "saved_at": r["committedAt"]}
     if doc is not None and doc["state"] in OUT:
-        return {**row, "state": "binned" if doc["state"] == BINNED else "gone", "until": doc["deleteAfter"] if doc["state"] == BINNED else None}
+        return {**row, "state": "binned" if doc["state"] == BINNED else "gone"}
     whole = any((f["key"], f["size"], f["etag"]) == (r["blobKey"], r["sizeBytes"], r["blobEtag"].strip('"')) for f in there)
     return {**row, "state": "saved" if whole else "missing"}
