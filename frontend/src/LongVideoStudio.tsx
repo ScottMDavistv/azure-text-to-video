@@ -8,6 +8,7 @@ import { createBuildWatch, forgetBuild, keyEndsText, readinessText, readWhenRead
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { LongVideoRedo } from './LongVideoRedo'
 import { LongVideoShotImages, type AddImage, type PickedImage } from './LongVideoShotImages'
+import { safetyText } from './contentSafety.mjs'
 import { LongVideoMoney } from './LongVideoMoney'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
@@ -84,7 +85,7 @@ const ARRIVING = new Set(['price_unavailable', 'account_missing'])
 
 function ledgerProblem(cause: unknown, fallback: string) {
   const code = cause instanceof VideoApiError ? cause.code : undefined
-  return (code && LEDGER_REASONS[code]) || fallback
+  return safetyText(cause) ?? ((code && LEDGER_REASONS[code]) || fallback)
 }
 
 function downloadProblem(cause: unknown) {

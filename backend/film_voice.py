@@ -188,6 +188,20 @@ def units(spoken):
     return out
 
 
+def back_to_english(spoken, script):
+    """5.5 (R194): the languages that Azure's content check was not made for, with the lines that are also checked in an
+    English translation before anything is spoken: {language: [line]}. Only while the check is on."""
+    from content_safety import LESS_SURE
+    codes = {r["language"] for r in spoken["languages"]} | {script["source"]}
+    return {c: [x["text"][c] for x in script["lines"]] for c in sorted(codes & LESS_SURE)}
+
+
+def all_units(spoken, script, *, safety):
+    """What one run may pay for: the speech and, with the content check on, those translations."""
+    out, back = units(spoken), sum(units16(t) for lines in back_to_english(spoken, script).values() for t in lines) if safety else 0
+    return {**out, "translate": back} if back else out
+
+
 def checked(doc, script, shots):
     """The voice part of a version's settings with everything the server knows added. ``doc``: {"script", "languages":
     [{"language", "voice"}], "scene_percent", "captions"}. 5.5 (R243): "together": true asks for the one file with every
@@ -288,7 +302,7 @@ def estimate(script, shots, language, longer=1.0):
 # 5.5 (R243): what one run takes, on the safe side. Speech: a start for every sentence and half of its own length.
 # Pictures: measured with FFmpeg on 2 CPU. Both are measured again at the install with the real voices.
 _A_SENTENCE, _A_SPOKEN_SECOND = 1.5, 0.5
-_A_LANGUAGE, _LOGO, _ONE_FILE = 0.25, 1.5, 0.25             # for each second of film
+_A_LANGUAGE, _LOGO, _ONE_FILE = 0.25, 1.4, 0.03            # for each second of film; measured Dec 31, 2026: 0.20, 1.25, 0.01
 
 
 def run_seconds(script, languages, seconds, logo):

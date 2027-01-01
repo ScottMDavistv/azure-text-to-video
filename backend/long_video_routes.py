@@ -782,11 +782,56 @@ def _r184_quote(project_id, authorization, quote_id, digest=None):
     return quote
 
 
+def _safety(project_id):
+    """(store, client, settings) of the content check, or None while it is off. 5.5 (R157)."""
+    import content_safety as cs
+    conf = cs.settings(os.environ)
+    if conf is None:
+        return None
+    from azure_post import SCOPE, post_once
+    from film_version_routes import _versions_table
+    from ledger_identity import managed_identity_credential
+    env = os.environ
+    cred = managed_identity_credential(env["AZURE_CLIENT_ID"], env)
+    return cs.Store(_versions_table()), cs.Client(conf, lambda: cred.get_token(SCOPE).token, post_once), conf
+
+
+def safe(project_id, items):
+    """Every one of these has passed the content check, or it is refused here. ``items``: a function, called only when the
+    check is on. Before a price can be approved and again at the approval: a decision that exists is only read."""
+    import content_safety as cs
+    on = _safety(project_id)
+    if on is not None:
+        store, client, conf = on
+        cs.check(items(), project=project_id, store=store, client=client, conf=conf)
+
+
+def _safe_quote(project_id, quote):
+    def items():
+        import content_safety as cs
+        import reference_images
+        if not any(s.references for s in quote.shots):
+            return cs.quote_items(quote, None)
+        with _reference_container() as container:
+            def picture(r):
+                from hashlib import sha256
+                data = container.get_blob_client(reference_images.blob_key(project_id, r.image)).download_blob(
+                    offset=0, length=reference_images.MAX_STORED + 1, max_concurrency=1).readall()
+                if sha256(data).hexdigest() != r.image:                 # the stored picture is named by its own bytes
+                    raise cs.SafetyRefused("safety_unavailable")
+                return data
+            return cs.quote_items(quote, picture)
+    safe(project_id, items)
+
+
 def _r184_call(fn):
+    from content_safety import SafetyRefused
     from ledger_identity import LedgerConfigError
     from ledger_studio import StudioHeld
     try:
         return fn()
+    except SafetyRefused as refused:
+        raise HTTPException(422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
     except StudioHeld as error:
         code = str(error)
         raise _problem({"confirm_mismatch": 409, "approval_exists": 409, "lane_fenced": 409,
@@ -866,6 +911,7 @@ async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
 
     def run():
         quote = _r184_quote(str(project_id), authorization, str(quote_id))
+        _safe_quote(str(project_id), quote)                     # before a maximum is shown, so a refused plan is never approved
         client, _ = _r184_deps()
         return ledger_studio.preview(client, quote, datetime.now(timezone.utc))
     result = await run_in_threadpool(_r184_call, run)
@@ -884,6 +930,7 @@ async def _r184_approve(project_id, quote_id, request):
 
     def run():
         quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
+        _safe_quote(project_id, quote)
         client, rows = _r184_deps()
         import reference_images
         pictures = any(s.references for s in quote.shots)

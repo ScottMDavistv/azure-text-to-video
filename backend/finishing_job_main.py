@@ -176,6 +176,21 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
 
 
+def _also_in_english(spoken, script, services, check):
+    """5.5 (R194): before the first word is spoken. A finding ends the version; no answer ends only this run."""
+    import content_safety as cs
+    items = [cs.Item("line", n, text, code) for code, lines in voice.back_to_english(spoken, script).items()
+             for n, text in enumerate(services.translate(lines, code, "en"), 1)]
+    if not items:
+        return
+    try:
+        check(items)
+    except cs.SafetyRefused as refused:
+        if str(refused) == "content_refused":
+            raise voice.VoiceRefused("content_refused") from None
+        raise TryAgain(str(refused)) from None
+
+
 def _one(version, source, outputs, *, root, deadline, room, keep):
     """5.5 (R243): a finished voice-over's own files in one file. They are read under the fingerprints that were approved and
     copied; a missing or changed one ends the work. Nothing here can speak, translate or ask Fal."""
@@ -198,7 +213,7 @@ def _one(version, source, outputs, *, root, deadline, room, keep):
     return [keep(one.together(parts, root=root, max_bytes=min(room, fv.MAX_ONE), deadline=deadline), "video/mp4")]
 
 
-def make(version, *, films, uploads, outputs, deadline, source=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
+def make(version, *, films, uploads, outputs, deadline, source=None, safety=None, mine=lambda: True, services=None, check=lambda: None, go=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
     version; asked right before every file is stored. ``check``: raises after a Stop or when it is too late; asked right
     before every paid call. ``go``: the same for the time alone, with nothing to read."""
@@ -215,7 +230,7 @@ def make(version, *, films, uploads, outputs, deadline, source=None, mine=lambda
     if spoken and voice.checked({k: spoken[k] for k in spoken}
                                 | {"languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]}, script, base["shots"]) != spoken:
         raise voice.VoiceRefused("script_changed")
-    units = voice.units(spoken) if spoken else film_words.units(film_words.checked(words, script), script) if words else {}
+    units = voice.all_units(spoken, script, safety=safety is not None) if spoken else film_words.units(film_words.checked(words, script), script) if words else {}
     if units != wanted.get("units", {}):
         raise voice.VoiceRefused("script_changed")
     if units and services is None:
@@ -250,6 +265,8 @@ def make(version, *, films, uploads, outputs, deadline, source=None, mine=lambda
                 film = fm.make_film(film, logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)[0]
             else:
                 fm.film_facts(film, base["seconds"], root=root, deadline=deadline)
+            if safety is not None:
+                _also_in_english(spoken, script, called, lambda items: safety(version["project"], items))
             return {"files": _voices(version, film, script, root=root, services=called, deadline=deadline, room=room, keep=keep)}, None
         if version["kind"] == "film":
             path, _, _ = fm.make_film(root / "film.mp4", logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)
@@ -269,7 +286,7 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic, ends=None, need=0):
+def handle(version_id, store, limits, *, films, uploads, outputs, services=None, safety=None, first=False, clock=time.monotonic, ends=None, need=0):
     """(what to do with the message: "delete" or seconds to wait, report). ``ends``: the start's one fixed end, for every
     message the same; None: a start that begins now. ``need``: the time that must be left when a run is counted."""
     began, step = clock(), {}                                      # before the claim: the lease can only end later than this says
@@ -310,7 +327,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             try:
                 check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
-                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, check=check, go=go)
+                                      source=lambda vid: store.owned(version["project"], version["owner"], vid), mine=mine, services=services, safety=safety, check=check, go=go)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version), in_time=last)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 if str(refused) == "took_too_long" and not whole:
@@ -412,10 +429,25 @@ def validate_settings(env):
         raise ValueError("films, uploads and versions need their own containers")
     if any(env.get(n) for n in ("STUDIO_SPEECH_URL", "STUDIO_SPEECH_RESOURCE", "STUDIO_TRANSLATOR_HOST", "STUDIO_MODEL_HOST", "STUDIO_MODEL_NAME")):
         fs.settings(env)                                            # all of them, or none
+    from content_safety import SafetyRefused, settings as safety
+    try:
+        safety(env)                                                 # off, or whole
+    except SafetyRefused:
+        raise ValueError("the content check's settings are not whole") from None
     limits = fv.Limits(env)
     if limits.project is None:
         raise ValueError("missing setting STUDIO_FINISHING_PROJECT")
     return limits
+
+
+def _safety(env, cred):
+    """The content check with this job's own identity, or None while it is off."""
+    import content_safety as cs
+    conf = cs.settings(env)
+    if conf is None:
+        return None
+    client = cs.Client(conf, lambda: cred.get_token(fs.SCOPE).token, fs.post_once)
+    return lambda project, items: cs.check(items, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf)
 
 
 def _production(env):
@@ -428,6 +460,7 @@ def _production(env):
         return ContainerClient.from_container_url(env[name], credential=cred, connection_timeout=5, read_timeout=60, retry_total=1)
     return (QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=cred, retry_total=1), fv.Store(fv.open_table(env, cred)),
             {"films": container("STUDIO_FILMS_CONTAINER"), "uploads": container("STUDIO_REFERENCE_CONTAINER"), "outputs": container("STUDIO_VERSIONS_CONTAINER"),
+             "safety": _safety(env, cred),
              "services": (lambda meter: fs.Services(env, lambda scope: cred.get_token(scope).token, meter)) if env.get("STUDIO_SPEECH_URL") else None})
 
 

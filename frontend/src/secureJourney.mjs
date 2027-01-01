@@ -341,6 +341,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       // The gateway passes a long-video refusal's reason only as one fixed lower-case code.
       if (typeof refusal?.code === 'string' && /^[a-z][a-z_]{2,40}$/.test(refusal.code)) failure.code = refusal.code
       for (const k of ['line', 'shot']) if (failure.code && Number.isInteger(refusal[k]) && refusal[k] > 0 && refusal[k] <= 999) failure[k] = refusal[k]
+      if (failure.code && Array.isArray(refusal.where)) failure.where = refusal.where
       throw failure
     }
     if (video || videoLimit) {

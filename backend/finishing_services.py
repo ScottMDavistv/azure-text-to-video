@@ -4,21 +4,17 @@ Every call is made at most once in a run, and only while the run's meter has roo
 exactly what the approved settings were priced for. The run was paid before the first call (``film_versions.claim``),
 so a lost answer is already counted. No text, address or token is logged or put into an error.
 """
-import http.client
 import json
-import socket
-import ssl
 import time
 from urllib.parse import urlsplit
 from xml.sax.saxutils import quoteattr
 
 import film_versions as fv
 import film_voice as voice
+from azure_post import CALL_SECONDS, SCOPE, post_once
 from finishing_media import MediaRefused
 
-SCOPE = "https://cognitiveservices.azure.com/.default"
 ARM = "https://management.azure.com"
-CALL_SECONDS = 60                                             # the longest one call may take, answer included
 MAX_SPEECH = voice.RATE * 2 * 120                              # two minutes for one sentence
 MAX_JSON = 2 * 1024 * 1024
 TEXTS_AT_ONCE, CHARS_AT_ONCE = 50, 10_000
@@ -52,76 +48,6 @@ def settings(env):
     if out is None:
         raise ValueError("a service address or version is missing or not valid")
     return out
-
-
-class _Bound:
-    """A socket whose every step has only the time that is left. Nothing runs beside it, so when the call returns or
-    raises, its connection is closed and nothing of it goes on."""
-    until = None
-
-    def _left(self):
-        if self.until is not None:
-            left = self.until - time.monotonic()
-            if left <= 0:
-                raise TimeoutError
-            self.settimeout(left)
-
-    def recv_into(self, *a, **k):
-        self._left()
-        return super().recv_into(*a, **k)
-
-    def send(self, *a, **k):
-        self._left()
-        return super().send(*a, **k)
-
-    def sendall(self, *a, **k):
-        self._left()
-        return super().sendall(*a, **k)
-
-
-class _Tls(_Bound, ssl.SSLSocket):
-    pass
-
-
-class _Plain(_Bound, socket.socket):
-    """Only for a synthetic service on this computer."""
-
-
-def _tls():
-    import certifi
-    context = ssl.create_default_context(cafile=certifi.where())
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.sslsocket_class = _Tls
-    return context
-
-
-def post_once(url, *, headers, body, limit, seconds=CALL_SECONDS, before=lambda: None):
-    """(status, at most ``limit`` bytes), or an error after ``seconds`` in all, however slowly an answer arrives. No
-    redirect, no proxy, no retry. ``body`` None reads. ``before``: raises to give up, asked when the connection is ready and
-    nothing but the request itself is left to send."""
-    until, at = time.monotonic() + seconds, urlsplit(url)
-    secure = at.scheme == "https"
-    if not secure and at.hostname != "127.0.0.1":
-        raise ValueError("https only")
-    sock = socket.create_connection((at.hostname, at.port or 443), timeout=min(10, seconds))
-    try:
-        if secure:
-            sock.settimeout(max(0.001, until - time.monotonic()))
-            sock = _tls().wrap_socket(sock, server_hostname=at.hostname)
-        else:
-            sock = _Plain(fileno=sock.detach())
-        sock.until = until
-        conn = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(at.hostname, at.port)
-        conn.sock = sock
-        before()
-        conn.request("GET" if body is None else "POST", at.path + ("?" + at.query if at.query else ""), body=body, headers=headers)
-        with conn.getresponse() as r:
-            data = b""
-            while len(data) <= limit and (part := r.read(min(64 * 1024, limit + 1 - len(data)))):
-                data += part
-            return r.status, data
-    finally:
-        sock.close()
 
 
 class Services:

@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+import content_safety as cs
 import film_logo as fl
 import film_versions as fv
 import film_voice as voice
@@ -295,13 +296,14 @@ def _plan(project, authorization, doc):
         if type(doc["voice"]) is not dict or "together" in doc["voice"] or ("tone" in doc["voice"] and doc["voice"]["tone"] not in tones_on()):      # the first is never asked for: the server's own switch decides
             raise voice.VoiceRefused("voice_settings_invalid")
         settings["voice"] = voice.checked({**doc["voice"], **({"together": True} if one_file_on() else {})}, script, base["shots"])
-        settings["units"] = voice.units(settings["voice"])
+        settings["units"] = voice.all_units(settings["voice"], script, safety=cs.settings(os.environ) is not None)
     if "words" in parts:
         if type(doc["words"]) is dict and doc["words"].get("task") == "describe":
             raise voice.VoiceRefused("words_settings_invalid")       # only describe_film makes these
         settings["words"] = film_words.checked(doc["words"], script)
         settings["units"] = film_words.units(settings["words"], script)
     if about is not None:
+        lv.safe(project, lambda: _said(doc["voice"], settings, script))
         now = fv.Limits(os.environ).services
         if not services_on() or now is None:
             raise fv.VersionRefused("services_off")
@@ -311,6 +313,19 @@ def _plan(project, authorization, doc):
         if voice.run_seconds(script, [r["language"] for r in settings["voice"]["languages"]], base["seconds"], "logo" in settings) > ONE_RUN:
             raise fv.VersionRefused("too_much_for_one_run")
     return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
+
+
+def _said(spoken, settings, script):
+    """5.5 (R194): everything that a service will read, speak or show. For a language that Azure's check was not made for, the
+    job also checks a translation back into English, before it speaks anything."""
+    words = settings.get("words")
+    if words is not None and words["task"] == "logo":
+        return [cs.Item("description", None, words["description"])]
+    if spoken is None:
+        codes = [words["language"]] if words["task"] == "shorten" else [script["source"]]
+    else:
+        codes = sorted({r["language"] for r in settings["voice"]["languages"]} | {script["source"]})
+    return cs.script_items(script, codes)
 
 
 ONE_RUN = 780                                                       # of the job's 840 seconds

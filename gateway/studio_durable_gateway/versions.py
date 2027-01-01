@@ -43,7 +43,7 @@ REASONS = frozenset({
     "one_file_too_large", "one_file_there", "too_much_for_one_run", "not_enough_disk", "version_missing", "file_missing"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
-                    "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
+                    "service_unavailable", "speech_refused", "translation_refused", "content_refused", "content_unchecked", "safety_unavailable", "safety_limit_reached", "model_refused", "over_the_approved_amount"}
 STATES = frozenset({"intent", "approved", "expired", "ready", "failed"})
 KINDS = ("film", "stills", "voice", "words", "one")
 LANGUAGES = ("en", "fr", "de", "it", "uk", "sv", "ja", "zh", "ko", "ar", "es")

@@ -3,6 +3,8 @@
 // own small state. It writes nothing private to browser storage: only IDs of videos that were downloaded and of approvals
 // that are still being confirmed. (The draft of a voice-over is kept by filmWork.mjs, for this tab only.)
 
+import { safetyText } from './contentSafety.mjs'
+
 export const LANGUAGES = Object.freeze({
   en: 'English', fr: 'French', de: 'German', it: 'Italian', uk: 'Ukrainian', sv: 'Swedish', ja: 'Japanese', zh: 'Mandarin', ko: 'Korean', ar: 'Arabic', es: 'Spanish',
 })
@@ -110,6 +112,8 @@ const REASON_TEXT = Object.freeze({
   daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
   one_file_too_large: 'One file with all these languages would be larger than 500 MB, so it could not be downloaded. Choose fewer languages.', one_file_there: 'This voice-over already has its file with all languages.',
   too_much_for_one_run: 'This is more than one run can finish. Nothing was made or charged. Choose fewer languages or shorten the script.', version_missing: 'This voice-over was not found. Open the page again.', file_missing: 'A file of this voice-over is missing, so nothing was made from it.',
+  content_refused: 'The content check did not allow the script after it was translated back into English. Nothing was spoken. Change the line, or leave out this language.', content_unchecked: 'The script could not be checked, so nothing was spoken. Try again later.',
+  safety_unavailable: 'The content check is not available, so nothing was spoken. Try again later.', safety_limit_reached: 'Today’s limit for content checks is used up. It starts again at midnight UTC.',
   version_too_expensive: 'This would cost more than the limit for one version. Choose fewer languages.', storage_full: 'The storage limit is reached. Nothing is deleted by itself.',
   logo_invalid: 'This file could not be read as a picture. Use a PNG, JPEG or WebP.', logo_too_large: 'This logo file is too large. Use one of up to 5 MB.', logo_too_small: 'This logo is too small.',
   logo_empty: 'Nothing of the logo would be left.', logo_background_not_plain: 'The background is not one plain color, so it cannot be removed.', logo_missing: 'The logo file was not found. Choose it again.',
@@ -142,6 +146,8 @@ export function versionProblem(cause) {
   if (cause?.status === 403) return 'Only the project owner can do this.'
   if (cause?.status === 401) return 'Sign in again to continue.'
   if (notTurnedOn(cause)) return REASON_TEXT.versions_off
+  const unsafe = safetyText(cause)
+  if (unsafe) return unsafe
   const code = cause?.code
   if (!code) return cause?.status === 503 ? 'The service is starting or busy. Try again in a minute.' : cause?.status === 413 ? 'That file is too large.' : 'This could not be confirmed. Try again; asking twice is safe.'
   const where = cause.line ? `Line ${cause.line}: ` : cause.shot ? `Shot ${cause.shot}: ` : ''
