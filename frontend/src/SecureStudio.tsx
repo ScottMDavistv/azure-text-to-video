@@ -856,8 +856,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       const video = await real.file(id, language, signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
       return video
-    }, viewing: async (id: string, signal?: AbortSignal) => {
-      const video = await real.viewing(id, signal)
+    }, viewing: async (id: string, fresh: string, signal?: AbortSignal) => {
+      const video = await real.viewing(id, fresh, signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
       return video
     } }

@@ -54,7 +54,7 @@ export function StudioReleaseItems({ films, cause }: { films: FilmsApi; cause: u
 export function StudioReleaseFilm({ films, quote, version, files, onReleased }: {
   films: FilmsApi; quote: string; version: string | null; files: readonly { item: string; language: string | null }[]; onReleased: () => void
 }) {
-  const [look, setLook] = useState<{ id: string; item: string; url: string; askedAt: number } | null>(null), [reason, setReason] = useState('')
+  const [look, setLook] = useState<{ id: string; item: string; url: string; askedAt: number; fresh: string } | null>(null), [reason, setReason] = useState('')
   const [looked, setLooked] = useState(false), [over, setOver] = useState(false)
   const { busy, notice, step } = useStep()
   const url = look?.url, askedAt = look?.askedAt
@@ -74,14 +74,14 @@ export function StudioReleaseFilm({ films, quote, version, files, onReleased }: 
     setLooked(false)
     const fresh = await films.signInAgain()
     const askedAt = Date.now(), begun = await films.beginViewing(quote, version, item, fresh, signal)
-    const video = await films.viewing(begun.id, signal)
+    const video = await films.viewing(begun.id, fresh, signal)
     signal.throwIfAborted()                                       // only the whole file gets here
     if (timeLeft(askedAt, Date.now()) === 0) { setOver(true); return }
-    setLook({ id: begun.id, item, url: URL.createObjectURL(video), askedAt })
+    setLook({ id: begun.id, item, url: URL.createObjectURL(video), askedAt, fresh })      // the token lives only as long as the private look
   })
   const release = () => step(async signal => {
     if (!look || !looked) return
-    await films.releaseFilm(look.id, look.item, reason.trim(), signal)        // the sign-in of the private look covers this step
+    await films.releaseFilm(look.id, look.item, reason.trim(), look.fresh, signal)        // the sign-in of the private look covers this step
     setLook(null)
     onReleased()
   })

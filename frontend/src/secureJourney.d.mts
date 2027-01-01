@@ -51,8 +51,8 @@ export type FilmsApi = {
   signInAgain(): Promise<string>
   releaseItem(what: { kind: 'text' | 'image'; item: string; reason: string }, fresh: string, signal?: AbortSignal): Promise<void>
   beginViewing(quoteId: string, versionId: string | null, item: string, fresh: string, signal?: AbortSignal): Promise<{ id: string; endsAt: string }>
-  viewing(id: string, signal?: AbortSignal): Promise<Blob>
-  releaseFilm(viewingId: string, item: string, reason: string, signal?: AbortSignal): Promise<void>
+  viewing(id: string, fresh: string, signal?: AbortSignal): Promise<Blob>
+  releaseFilm(viewingId: string, item: string, reason: string, fresh: string, signal?: AbortSignal): Promise<void>
   words(id: string, signal?: AbortSignal): Promise<Words>
   captions(id: string, signal?: AbortSignal): Promise<Captions>
   stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>

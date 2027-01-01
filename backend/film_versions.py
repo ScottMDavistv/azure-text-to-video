@@ -122,19 +122,24 @@ def output_room(kind, base, settings):
 def sentence_room(base, settings):
     """5.5 (R242): the most that the kept sentences of a voice-over can take, for all its runs together: twice the film's length
     of raw sound for each language. What is longer can never fit the film, and ends the version."""
+    if settings.get("words"):                                 # a language task's own answers, each at most as large as its result
+        return 2 * MAX_OUTPUT["words"]
     spoken = settings.get("voice")
     return len(spoken["languages"]) * (2 * base["seconds"] * 48_000 * 2 + 1024 * 1024) if spoken else 0
 
 
+KEPT = ("voice", "words")                       # every paid answer of these is kept, so a run that starts again does not pay for it again
+
+
 def whole_room(kind, base, settings, keep):
     """What an approval holds: every run's output and, switched on, the kept sentences once."""
-    return MAX_RUNS[kind] * output_room(kind, base, settings) + (sentence_room(base, settings) if keep and kind == "voice" else 0)
+    return MAX_RUNS[kind] * output_room(kind, base, settings) + (sentence_room(base, settings) if keep and kind in KEPT else 0)
 
 
 def keeps(version):
     """True: this version's approval holds the room, so its finished sentences are kept. One from before, or switched off: no."""
     args = version["kind"], version["base"], version["settings"]
-    return version["kind"] == "voice" and version["heldBytes"] >= whole_room(*args, True)
+    return version["kind"] in KEPT and version["heldBytes"] >= whole_room(*args, True)
 
 
 def _sounds(base, languages):

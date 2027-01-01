@@ -258,6 +258,7 @@ def _one(project, authorization, doc):
     v = store.owned(project, owner, source)
     if v["state"] != fv.READY or v["kind"] != "voice" or v["base"]["quote_id"] != doc["quote_id"]:
         raise fv.VersionRefused("version_missing")
+    _version_may_be_seen(project, v)                                  # 5.5 (R199): nothing is copied out of files that are held back
     owner, base = _base(project, authorization, v["base"]["quote_id"])
     if (owner, base) != (v["owner"], v["base"]):
         raise fv.VersionRefused("film_missing")
@@ -289,7 +290,9 @@ def _plan(project, authorization, doc):
     settings = {}
     with lv._reference_container() as container:
         if "logo" in parts:
-            known = fl.facts(fl.stored(container, project, doc["logo"]["image"]))
+            picture = fl.stored(container, project, doc["logo"]["image"])
+            lv.safe(project, lambda: [cs.Item("logo", None, picture, shrink=lv.smaller_picture)])      # before a still, a price or a video shows it
+            known = fl.facts(picture)
             settings["logo"] = fl.checked({**known, "appearances": doc["logo"]["appearances"]}, base["seconds"])
         about = doc["voice"] or doc["words"]
         script = _script(container, project, about["script"]) if type(about) is dict and "script" in about else None
@@ -300,7 +303,7 @@ def _plan(project, authorization, doc):
             raise voice.VoiceRefused("voice_settings_invalid")
         settings["voice"] = voice.checked({**doc["voice"], **({"together": True} if one_file_on() else {})}, script, base["shots"])
         checked = cs.settings(os.environ) is not None
-        if not checked and cs.since(os.environ) is not None and {r["language"] for r in settings["voice"]["languages"]} & cs.BY_TEXT:
+        if not checked and lv.check_began() is not None and {r["language"] for r in settings["voice"]["languages"]} & cs.BY_TEXT:
             raise cs.SafetyRefused("safety_unavailable")              # without its text checks such a voice-over could never be shown later
         settings["units"] = voice.all_units(settings["voice"], script, safety=checked)
     if "words" in parts:
@@ -459,8 +462,9 @@ async def approve_version(project_id: UUID, request: Request):
         try:
             v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
             return _view(_send(store, v, limits))
-        except fv.VersionRefused:                                    # not made, for certain
-            put_back()
+        except fv.VersionRefused:                                    # not made by this press, for certain;
+            if store.get(doc["version_id"]) is None:                 # and no other one with the same ID made it beside this one
+                put_back()
             raise
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
 
@@ -570,7 +574,7 @@ def _version_may_be_seen(project, v, name=None):
             return [s for _, _, s, _ in _films_of(v)]
         _copied(cs.Store(_versions_table()), project, v)
         return [s for n, _, s, _ in [*_films_of(v), *_copies_of(v)] if n == name] or ["0" * 64]
-    lv.may_be_seen(project, shas, _made(project, v) if cs.since(os.environ) is not None else None)
+    lv.may_be_seen(project, shas, lambda: _made(project, v))
 
 
 @router.post("/{project_id}/film-checks", status_code=202)
@@ -588,7 +592,8 @@ async def check_film(project_id: UUID, request: Request):
         ids = [doc["quote_id"]] + ([doc["version_id"]] if doc["version_id"] is not None else [])
         if not all(fv._uuid(i) for i in ids) or type(doc["again"]) is not bool:
             raise fv.VersionRefused("invalid_request")
-        if safety.since(os.environ) is None:
+        began = lv.check_began()
+        if began is None:
             raise fv.VersionRefused("versions_off")
         owner, base = _base(pid, authorization, doc["quote_id"], seen=False)
         store, checks = fv.Store(_versions_table()), safety.Store(_versions_table())
@@ -610,7 +615,7 @@ async def check_film(project_id: UUID, request: Request):
                 out["incomplete"] = part
                 out["may_release"] = [] if not override else [{"item": f[2], "language": f[3]} for f in files if checks.may_be_released(pid, f[2])]
             return out
-        if lv.from_before(checks, safety.since(os.environ), made):
+        if lv.from_before(checks, began, made):
             return answer("before")
         if v is not None and _copies_of(v):
             _copied(checks, pid, v)
@@ -725,7 +730,7 @@ async def list_versions(project_id: UUID, request: Request):
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
         out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner) if v["kind"] != "check"], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
-        out |= {"safety": True} if cs.since(os.environ) is not None else {}
+        out |= {"safety": True} if lv.check_began() is not None else {}
         out |= {"segments": True} if film_segments.on(os.environ) else {}              # 5.5 (R220): Studio shows the page "Saved clips"
         return out | ({"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else {}) | ({"tones": {c: tones_on() for c in sorted(voice.TONED)}} if hd_on(limits) and tones_on() else {}) | ({"one_file": True} if one_file_on() else {}) \
             | ({"prices": {"film": fv.MAX_RUNS["film"] * limits.run}} if os.environ.get("STUDIO_FILM_PRICES") == "1" else {})     # 5.5 (R241): an estimate for the page; only a preview can be approved
