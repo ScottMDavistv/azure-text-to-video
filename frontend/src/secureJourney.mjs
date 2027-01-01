@@ -1,5 +1,6 @@
 import { segmentsApi } from './filmSegments.mjs'
 import { readMoneyApart } from './moneyApart.mjs'
+import { readOneWork, readWork } from './workIds.mjs'
 import { readFilmCheck } from './contentSafety.mjs'
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
@@ -601,6 +602,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const id = validateProjectId(projectId), quote = validateProjectId(quoteId)
       try { return readMoneyApart(await request('/projects/' + id + '/long-video/quotes/' + quote + '/money', { signal, interactive: false }), id, quote) }
       catch (cause) { if (cause?.status === 404 || cause?.status === 405) return null; throw cause }
+    },
+    /** 5.5 (R242): every approved piece of work with its one lasting ID, and what lies behind one of them. Reads only. */
+    work(projectId) {
+      const id = validateProjectId(projectId), root = '/projects/' + id + '/work'
+      return { list: async signal => readWork(await request(root, { signal, interactive: false }), id),
+        one: async (workId, signal) => readOneWork(await request(root + '/' + validateProjectId(workId), { signal, interactive: false }), id, workId) }
     },
     // Release 5.4: the prompts a finished video was made from. Asked for only by "Start from the old prompt".
     async longVideoPrompts(projectId, quoteId, signal) {

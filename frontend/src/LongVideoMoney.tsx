@@ -1,5 +1,6 @@
 import type { AccountSummary, Build } from './longVideoBuild.mjs'
 import { LongVideoShotMoney } from './LongVideoShotMoney'
+import { WorkList } from './WorkList'
 
 // The spending ledger's own summary, refreshed with the build list. Display only: every figure comes from the
 // ledger; nothing is worked out here. 5.5 (R188): held, booked and billed are never mixed in one figure.
@@ -8,7 +9,7 @@ const at = (value: string | null) => value ? new Date(value).toLocaleTimeString(
 
 export function LongVideoMoney({ account, lastRead, build = null }: { account: AccountSummary | null; lastRead: number | null; build?: Build | null }) {
   const shots = build && <LongVideoShotMoney build={build} lastRead={lastRead} />
-  if (!account) return lastRead === null ? null : <><p role="status">Spending details are not available right now. They refresh by themselves.</p>{shots}</>
+  if (!account) return lastRead === null ? null : <><p role="status">Spending details are not available right now. They refresh by themselves.</p>{shots}<WorkList lastRead={lastRead} /></>
   const rows: [string, string][] = [
     ['Fal balance', account.balanceCents === null ? 'Unavailable' : usd(account.balanceCents)],
     ['Held for open work', usd(account.heldCents)],
@@ -40,6 +41,7 @@ export function LongVideoMoney({ account, lastRead, build = null }: { account: A
       <dl>{more.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
       <p className="muted">Booked is what our ledger counts as spent: a finished shot counts with its approved maximum, also when Fal billed less. So booked and billed differ, and they are never added together.</p></details>
     {shots}
+    <WorkList lastRead={lastRead} />
     <p className="muted">Balance read {at(account.observedAt)}. Updated {at(account.asOf)}. It updates by itself.</p>
   </section>
 }

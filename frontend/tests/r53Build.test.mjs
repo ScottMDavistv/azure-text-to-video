@@ -216,7 +216,7 @@ function page({ ledger, stored = null }) {
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} }, performance, AbortController, Intl })
     return exports
   }
-  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {}), { LongVideoMoney } = load(moneyJs, { './LongVideoShotMoney': { LongVideoShotMoney: () => null } })
+  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {}), { LongVideoMoney } = load(moneyJs, { './LongVideoShotMoney': { LongVideoShotMoney: () => null }, './WorkList': { WorkList: () => null } })
   const Page = load(pageJs, { './LongVideoBuilds': { LongVideoBuilds }, './LongVideoRedo': { LongVideoRedo }, './LongVideoMoney': { LongVideoMoney } }).default
   const calls = { mint: 0, preview: 0, approve: 0 }
   const quote = { id: Q, digest: 'd'.repeat(64), model_id: 'happywan-720p', duration_s: 10, estimated_cents: 110, currency: 'USD',
