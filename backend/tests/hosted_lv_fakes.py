@@ -48,7 +48,9 @@ class MemTable:
         with self.lock:
             key = (partition_key, row_key)
             if key not in self.rows:
-                raise ResourceNotFoundError("missing")
+                gone = ResourceNotFoundError("missing")
+                gone.error_code = "ResourceNotFound"                 # Azure's own word for a row; a missing table says TableNotFound
+                raise gone
             return Row(self.rows[key], self.versions[key], self.times.get(key))
 
     def query_entities(self, query_filter=None, **_):

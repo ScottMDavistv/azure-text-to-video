@@ -3,7 +3,7 @@
 STUDIO_SEGMENT_LIBRARY: "1" is on. Anything else, also missing, is off: no page and no change. Whether marks of the bin count does not
 hang on this setting. The first mark ever writes one lasting row, ``library``, and every plan that wants a saved clip reads that row
 first (review V12). So a setting that is lost, or an API of 5.5 that never had it, cannot overlook a mark. While the row was never
-written, that one read is all that differs from 5.4.4. A program of 5.4.4 does not know the row: it must be proven stopped before
+written, that read and one more, which proves that it was the right table, are all that differs from 5.4.4. A program of 5.4.4 does not know the row: it must be proven stopped before
 the library is switched on, and must not come back while a clip is in the bin (``deploy/r55/README.md``).
 
 A clip is one shot as Fal made it, saved by the joining job at the one path and under the one ETag that the ledger's receipt
@@ -70,15 +70,18 @@ def on(env):
     return env.get(SETTING) == "1"
 
 
-def marks_count(env, table):
+def marks_count(env, table, project):
     """Was a clip ever put into the bin here? The lasting row says so, whatever this program's setting is. Asked for every plan that
-    wants a saved clip. ``table``: a function. SegmentUncertain: nobody knows, also when the table's setting is missing: "never" needs
-    the table's own answer."""
-    if on(env):
-        return True
+    wants a saved clip. ``table``: a function. SegmentUncertain: nobody knows. "Never" needs the answer of the right table: its setting
+    is there, and the table holds this project's own budget row of the voice services. Every install writes that row, because it begins
+    with their Stop. An empty or another table does not have it, and is no proof."""
     if not env.get("STUDIO_VERSIONS_TABLE"):
         raise SegmentUncertain("segments_unavailable")
-    return Bin(table()).active()
+    rows = Bin(table())
+    if rows.active():
+        return True
+    rows.at_home(project)
+    return on(env)
 
 
 def fal_days(env):
@@ -111,6 +114,13 @@ def receipt(client, project, quote_id, position):
 
 
 # ------------------------------------------------------------------------------- the bin's rows
+def no_such_row(exc):
+    """The table answered, and it has no such row. Only these two words of Azure say so. A missing table also answers 404, and so may
+    something between us and the table: then nobody knows."""
+    code = getattr(exc, "error_code", None)
+    return getattr(code, "value", code) in ("ResourceNotFound", "EntityNotFound")
+
+
 class Bin:
     def __init__(self, table, *, clock=lambda: datetime.now(timezone.utc)):
         self.t, self.clock = table, clock
@@ -124,27 +134,41 @@ class Bin:
         from azure.core.exceptions import AzureError, ResourceNotFoundError
         try:
             row = self.t.get_entity(partition_key=PARTITION, row_key=self.key(quote_id, position), retry_total=0)
-        except ResourceNotFoundError:
+        except ResourceNotFoundError as exc:
+            if not no_such_row(exc):
+                raise SegmentUncertain("segments_unavailable") from None
             return None, None, None
         except AzureError:
             raise SegmentUncertain("segments_unavailable") from None
         return json.loads(row["doc"]), row.metadata["etag"], row.metadata.get("timestamp")
 
-    def active(self):
+    def _there(self, partition, key):
         from azure.core.exceptions import AzureError, ResourceNotFoundError
         try:
-            self.t.get_entity(partition_key=PARTITION, row_key=LIBRARY, retry_total=0)
+            self.t.get_entity(partition_key=partition, row_key=key, retry_total=0)
             return True
-        except ResourceNotFoundError:
+        except ResourceNotFoundError as exc:
+            if not no_such_row(exc):
+                raise SegmentUncertain("segments_unavailable") from None
             return False
         except AzureError:
             raise SegmentUncertain("segments_unavailable") from None
+
+    def active(self):
+        return self._there(PARTITION, LIBRARY)
+
+    def at_home(self, project):
+        """This is the table of the project's finished videos, and not an empty or another one."""
+        from film_versions import PARTITION as VERSIONS
+        if not self._there(VERSIONS, "budget:" + project):
+            raise SegmentUncertain("segments_unavailable")
 
     def activate(self, project, who):
         """Before the first mark, for good. Nothing in this program takes it back."""
         from azure.core.exceptions import AzureError, ResourceExistsError
         if self.active():
             return
+        self.at_home(project)                          # a mark in the wrong table would be seen by nobody
         try:
             self.t.create_entity({"PartitionKey": PARTITION, "RowKey": LIBRARY, "project": project, "doc": canonical({"since": self.clock().isoformat(), "by": who})}, retry_total=0)
         except ResourceExistsError:
@@ -232,12 +256,13 @@ def over(until, now):
 
 def settle(client, plans, now):
     """Each plan that holds the clip and that the ledger does not know: once its price has ended, the ledger writes for good that it is
-    closed, and refuses an approval that arrives later because of that row. That is the proof; how long ago it was is none."""
-    from ledger_studio import StudioHeld, cancel
+    closed, and refuses an approval that arrives later because of that row. That is the proof; how long ago it was is none. A plan that
+    was approved in the meantime is not touched: the ledger decides both in one step, and ``uses`` then finds the approval."""
+    from ledger_studio import StudioHeld, close_if_never_approved
     for q, until in sorted((plans or {}).items()):
         if over(until, now) and _ledger(client, "approval", {"key": "approval:" + q}) is None:
             try:
-                cancel(client, q)
+                close_if_never_approved(client, q)
             except StudioHeld:
                 raise SegmentUncertain("segments_unavailable") from None
 
@@ -308,7 +333,7 @@ class _WithoutBinned:
 
     def get_blob_client(self, name):
         found = CLIP.fullmatch(name)
-        if found and self._binned(found["quote"], int(found["position"])):
+        if found and self._binned(found["project"], found["quote"], int(found["position"])):
             return _NotThere()
         return self._container.get_blob_client(name)
 
@@ -325,10 +350,10 @@ def without_binned(container, env, table):
     """For a redo and for the approval of one: a clip in the bin is refused as any missing clip is, before anything is paid.
     ``table``: a function, called only when a saved clip is looked at."""
 
-    def binned(quote_id, position):
+    def binned(project, quote_id, position):
         from azure.core.exceptions import ServiceRequestError
         try:
-            if not marks_count(env, table):
+            if not marks_count(env, table, project):
                 return False
             doc = Bin(table()).read(quote_id, position)[0]
         except SegmentUncertain:
@@ -340,14 +365,14 @@ def without_binned(container, env, table):
 def reserve(env, table, quote):
     """Right before ``quote`` is sent for approval: every saved clip that it uses is held for it, each in the clip's own row. From
     then on the clip cannot go into the bin until this plan is over, or can no longer be approved. StudioHeld, in the words that a
-    missing clip has: nothing was asked for. While no clip was ever in the bin: the lasting row is read, nothing is written.
+    missing clip has: nothing was asked for. While no clip was ever in the bin: two rows are read, nothing is written.
     ``table``: a function."""
     slots = {(s.quote_id, s.position): s for s in quote.film_slots if s.shot is None}
     if not slots:
         return
     from ledger_studio import StudioHeld
     try:
-        if not marks_count(env, table):
+        if not marks_count(env, table, quote.project_id):
             return
         rows = Bin(table())
         for slot in slots.values():

@@ -386,3 +386,45 @@ def test_too_dear_or_two_at_once_is_back_even_when_not_everything_is_known(gap):
         assert vs.verdict([look(END, [*base, r("long", DAY + timedelta(minutes=1), 24 * 60 - 2)])], END)["verdict"] == "BACK"
     finally:
         vs.CEILING_CENTS = keep
+
+
+def test_one_run_that_is_still_at_work_counts_in_cost_and_overlap():
+    """Review V12, round 3, HIGH 1: one unfinished run was left out of both, and the answer was still OK."""
+    busy = [r(f"r{n:02d}", DAY + timedelta(minutes=15 * n), 14.9) for n in range(95)]
+    now = r("now", END - timedelta(minutes=10), None)
+    got, without = vs.verdict([look(END, [EARLY, *busy, now])], END), vs.verdict([look(END, [EARLY, *busy])], END)
+    assert got["verdict"] == "OK" and round(got["last24h"] - without["last24h"], 2) == round(600 * vs.second() / 10_000, 2)
+    beside = vs.verdict([look(END, [EARLY, *busy, now, r("other", END - timedelta(minutes=8), 2)])], END)
+    assert beside["verdict"] == "BACK" and "now and other ran at the same time" in beside["why"]
+
+
+def test_the_part_of_a_run_at_work_can_be_what_goes_over_the_limit(monkeypatch):
+    runs = [EARLY, r("long", DAY + timedelta(hours=1), 60), r("now", END - timedelta(minutes=14), None)]
+    monkeypatch.setattr(vs, "CEILING_CENTS", 74 * 60 * vs.second() / 10_000 - 0.01)
+    assert vs.verdict([look(END, runs)], END)["verdict"] == "BACK"
+    monkeypatch.setattr(vs, "CEILING_CENTS", 74 * 60 * vs.second() / 10_000 + 0.01)
+    assert vs.verdict([look(END, runs)], END)["verdict"] == "OK"
+
+
+@pytest.mark.parametrize("change", [{"status": "Unknown"}, {"status": "Succeeded"}, {"status": None}])
+def test_a_run_without_an_end_that_is_not_at_work_is_hold(change):
+    got = vs.verdict([look(END, [EARLY, {**r("now", END - timedelta(minutes=3), None), **change}])], END)
+    assert got["verdict"] == "HOLD" and "a run has no proven end" in got["why"] and got["last24h"] is None
+
+
+def test_a_run_at_work_that_the_next_look_no_longer_shows_is_hold():
+    before = END - timedelta(minutes=10)
+    first, second = look(before, [EARLY, r("now", before - timedelta(minutes=1), None)]), look(END, [EARLY], logged=[])
+    assert vs.verdict([first, second], END)["verdict"] == "HOLD"
+
+
+@pytest.mark.parametrize("text", ["2027-01-13T05:00:00", "2027-01-13 05:00:00Z", "2027-01-13T05:00:00+01:00", "2027-01-13T05:00:00-07:00", "2027-01-13", "", None, 5])
+def test_a_time_that_does_not_say_that_it_is_utc_is_hold(text):
+    with pytest.raises(ValueError):
+        vs._at(text)
+    got = vs.verdict([look(END, [EARLY, {**r("a", DAY + timedelta(hours=5), 1), "start": text}])], END)
+    assert got["verdict"] == "HOLD" and got["last24h"] is None
+
+
+def test_azures_and_our_own_ways_to_write_utc_are_read():
+    assert vs._at("2027-01-13T05:00:00+00:00") == vs._at("2027-01-13T05:00:00Z") == vs._at("2027-01-13T05:00:00.000Z") == datetime(2027, 1, 13, 5, tzinfo=timezone.utc)
