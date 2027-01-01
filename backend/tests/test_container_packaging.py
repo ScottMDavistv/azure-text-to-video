@@ -685,7 +685,9 @@ def test_the_image_with_the_fal_key_has_no_code_for_versions():
     recipe = (BACKEND / "Dockerfile.worker").read_text()
     assert "*.py ./" not in recipe.replace("[g-z]*.py ./", "") and "\nRUN rm " not in recipe
     packed, seen = payload(BACKEND / "Dockerfile.worker"), set()
-    assert {p.name for p in BACKEND.glob("*.py")} - packed.keys() == about_versions("Dockerfile") | about_versions("Dockerfile.finishing")
+    signs_in = {"fresh_sign_in.py"}           # R208: only programs that the owner speaks to check a sign-in; this one never does
+    assert {p.name for p in BACKEND.glob("*.py")} - packed.keys() == (
+        about_versions("Dockerfile") | about_versions("Dockerfile.finishing") | signs_in)
     # no job that this image starts needs one of them
     stack = ["worker_runtime", "ledger_worker_main", "ledger_jobs_main", "ledger_adopter_main"]
     while stack:

@@ -6,7 +6,7 @@ import {
 } from '@azure/msal-browser'
 import { createEntraAuth, getRedirectUri, type MsalClient } from './entraAuthCore.ts'
 
-const tenantId = '773e9051-c546-4b75-9432-90f4f8242660'
+export const tenantId = '773e9051-c546-4b75-9432-90f4f8242660'
 const apiClientId = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
 
 export { getRedirectUri }
@@ -51,4 +51,9 @@ export async function acquireApiToken(interactive = true): Promise<Authenticatio
 
 export async function acquireLedgerOwnerToken(interactive = true): Promise<AuthenticationResult> {
   return auth.acquireScopedToken(ledgerOwnerScopes, interactive)
+}
+
+/** R208 / R259: a new Microsoft sign-in for exactly one action. */
+export async function signInAgain(scopes: string[]): Promise<AuthenticationResult> {
+  return auth.signInAgain(scopes)
 }
