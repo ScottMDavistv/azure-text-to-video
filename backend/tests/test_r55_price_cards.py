@@ -424,8 +424,11 @@ def test_a_card_renewed_beside_the_old_one_lets_a_video_finish_and_prices_the_ne
     assert until(s, q["quote_id"], ("ready", "failed", "stopped"), 240)["phase"] == "ready" and s.fal.posts == 2
     s.minutes(10)
     nxt = s.quote()
-    got = s.preview(nxt).json()
-    assert got["values"]["prices"]["happywan-720p-5s"]["card"] == new["digest"]
+    got = s.preview(nxt)
+    if usd == "0.10":
+        assert got.json()["values"]["prices"]["happywan-720p-5s"]["card"] == new["digest"]
+    else:                                                            # dearer than the quote says: not even shown
+        assert (got.status_code, got.json()["detail"]["code"]) == (409, "confirm_mismatch")
 
 
 def test_the_order_of_two_cards_does_not_matter_and_a_third_or_a_twin_is_refused(make):
@@ -460,6 +463,84 @@ def test_work_from_before_cards_is_measured_by_fals_own_figures(make, usd, estim
     s.w.ledger.cards, s.estimate = cards(card(s.clock, usd=usd)), estimate
     s.minutes(20)
     assert s.fal.posts == sent
+
+
+# ------------------------------------------------------------------ review V8 round 2, HIGH 1: one maximum, from the quote to the hold
+def test_the_ledgers_maximum_has_to_be_the_quotes_own(make):
+    s = switched_on(make)
+    q = s.quote()
+    hold = s.preview(q).json()
+    assert hold["values"]["maxChargeNano"] == str(q["estimated_cents"] * 10**7) == s.w.row("build:" + q["quote_id"])["maxChargeNano"]
+    s.w.ledger.cards = cards(card(s.clock, usd="0.12"))              # the price rises between the quote and the preview
+    other = s.quote()
+    got = s.preview(other)
+    assert (got.status_code, got.json()["detail"]["code"]) == (409, "confirm_mismatch")
+    assert s.money()[1] == 0 and not s.w.ledger._rows("approval:")
+
+
+def test_the_writer_takes_only_the_maximum_that_was_checked_and_shown(make):
+    """Also against a caller that leaves the API's own check out."""
+    s = switched_on(make)
+    q = s.quote()
+    hold = s.preview(q).json()
+    key = next(k for k in s.w.table.rows if k[1] == "build:" + q["quote_id"])
+    s.w.table.rows[key]["maxChargeNano"] = str(USD - 1)
+    got = s.build(q, hold)
+    assert (got.status_code, got.json()["detail"]["code"]) == (409, "confirm_mismatch") and s.money()[1] == 0
+
+
+# ------------------------------------------------------------------ HIGH 2: the time of the real commit decides
+@pytest.mark.parametrize("seconds, sent", [(5, 2), (60, 0)])
+@pytest.mark.parametrize("answer", ["arrives", "is lost"])
+def test_an_approval_that_was_stored_too_late_is_never_sent(make, seconds, sent, answer):
+    """The write itself takes longer than the margin; the storage's own clock says so."""
+    s = switched_on(make)
+    ending(s, seconds=30)
+    mine = s.w.ledger.cards
+    q = s.quote()
+    hold = s.preview(q).json()
+    real = s.w.table.submit_transaction
+
+    def slow(operations, **kw):
+        if any(o[1]["RowKey"].startswith("basis:") for o in operations):
+            s.w.clock.step(seconds=seconds)
+            real(operations, **kw)
+            if answer == "is lost":
+                from azure.core.exceptions import ServiceResponseError
+                raise ServiceResponseError("lost")
+            return None
+        return real(operations, **kw)
+    s.w.table.submit_transaction = slow
+    s.build(q, hold)
+    s.w.table.submit_transaction = real
+    s.w.ledger.cards = {k: {**v, "expiresAt": (s.clock() + timedelta(days=9)).isoformat()} for k, v in mine.items()}      # the card itself is fine again
+    row = s.w.row("approval:" + q["quote_id"])
+    assert row["state"] == "active" and s.money()[1] == USD
+    s.minutes(25)
+    assert s.fal.posts == sent
+    if not sent:                                                     # held, for ADMIN to stop or the cutoff to end
+        assert s.money()[1] == USD and all(s.w.row(f"item:{q['quote_id']}:{n:03d}")["state"] == "admitted" for n in range(2))
+        assert s.api.post(s.url(f"quotes/{q['quote_id']}/cancel"), headers=OWNER_H).status_code == 200
+        s.minutes(15)
+        assert s.money() == (0, 0) and s.fal.posts == 0
+
+
+def test_an_unknown_storage_time_counts_as_late(make):
+    s, q = approved(make)
+    s.w.table.times.clear()
+    s.w.table.now = None
+    s.minutes(10)
+    assert s.fal.posts == 0
+
+
+def test_build_pressed_again_on_a_stopped_video_does_not_say_approved(make):
+    s = switched_on(make)
+    q = s.quote()
+    hold = s.preview(q).json()
+    assert s.build(q, hold).json()["state"] == "approved" == s.build(q, hold).json()["state"]
+    assert s.api.post(s.url(f"quotes/{q['quote_id']}/cancel"), headers=OWNER_H).status_code == 200
+    again = s.build(q, hold)
+    assert (again.status_code, again.json()["detail"]["code"]) == (409, "approval_exists")
 
 
 # ------------------------------------------------------------------ what the collector says
