@@ -428,7 +428,8 @@ class FalEvidenceSource:
     def _tag_window(self, now, generation):
         """The look-back for bills and tags. 5.3: never shorter than the plan that still holds the fence, so
         any tick (not only the hourly sweep) can prove it drained; never longer than the sweep."""
-        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 else PLAN_WINDOW
+        # R246: the rounds through the history read all of it again already, in pieces that Fal's limit allows
+        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 and not (self.coverage and self.coverage_only) else PLAN_WINDOW
         floor = _utc(self.tag_floor) if self.tag_floor else None
         return min(max(window, now - floor), SWEEP_WINDOW) if floor is not None else window
 
