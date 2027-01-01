@@ -16,6 +16,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from uuid import uuid4
 
 PARTITION = "content-safety-v1"
 POLICY = "2026-12-31.1"
@@ -26,6 +27,7 @@ CATEGORIES = tuple(REFUSED_FROM)
 SHOWN = {"Sexual": "sexual", "Hate": "hate", "SelfHarm": "self_harm", "Violence": "violence"}
 LEVELS = (0, 2, 4, 6)
 API = "2024-09-01"
+VIEWING, LOOKS = timedelta(minutes=20), 400                     # R259: one private look, and the parts a player may ask for
 PIECE, OVERLAP = 1000, 100                                     # one billed record; Azure is surer about short texts
 MAX_TEXT, MAX_IMAGE = 60_000, 4 * 1024 * 1024
 MAX_ITEMS = 400
@@ -59,7 +61,7 @@ def settings(env):
             raise ValueError
     except (KeyError, ValueError):
         raise SafetyRefused("safety_unavailable") from None
-    return {**whole, "host": host, "read": read}
+    return {**whole, "host": host, "read": read, "override": env.get("STUDIO_SAFETY_OVERRIDE") == "1"}
 
 
 def since(env):
@@ -171,6 +173,15 @@ def _small(data):
     return out.getvalue()
 
 
+def _said(reason):
+    return type(reason) is str and 3 <= len(reason.strip()) <= 300 and reason.isprintable()
+
+
+def _worst(findings):
+    """{category: the highest level} of every finding, also of those that are too many to list."""
+    return {c: max([f["level"] for f in findings if f["category"] == SHOWN[c]], default=0) for c in CATEGORIES}
+
+
 class Store:
     """Decisions and the day's money, in the table of the finished-video versions, in a partition of their own."""
 
@@ -209,9 +220,12 @@ class Store:
 
     def known(self, project, item):
         """The complete levels of exactly this, or None. A row that does not agree with itself counts as none."""
-        doc, _ = self._read(self._key(project, item))
+        return self._levels(project, item.kind, item.sha)
+
+    def _levels(self, project, kind, sha):
+        doc, _ = self._read(f"decision:{project}:{POLICY}:{kind}:{sha}")
         try:
-            ok = doc is not None and (doc["project"], doc["policy"], doc["kind"], doc["sha256"]) == (project, POLICY, item.kind, item.sha) \
+            ok = doc is not None and (doc["project"], doc["policy"], doc["kind"], doc["sha256"]) == (project, POLICY, kind, sha) \
                 and set(doc["levels"]) == set(CATEGORIES) and all(type(v) is int and v in LEVELS for v in doc["levels"].values())
         except (KeyError, TypeError):
             ok = False
@@ -255,24 +269,87 @@ class Store:
             have, etag = self._read(key)
             if have is not None and have.get("state") in (PASSED, REFUSED):
                 return have["state"]
-            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "at": self.clock().isoformat()}, etag):
+            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "worst": _worst(findings), "at": self.clock().isoformat()}, etag):
                 return state
         raise SafetyRefused("safety_unavailable")
+
+    def _file_levels(self, project, sha):
+        """The worst level of each category in a refused file that may be released, or None."""
+        have = self.verdict(project, sha)
+        if have is None or have["state"] != REFUSED:
+            return None
+        found = have["worst"] if "worst" in have else None
+        return found if found is not None and overridable(found) else None
 
     def release(self, project, sha, *, who, reason):
         """R259: ADMIN lets go of exactly this file, once and for good on record. Only what was refused, and never above a
         fixed limit. Who may ask, and how fresh the sign-in is, is decided before this is called."""
-        have = self.verdict(project, sha)
-        found = {c: max([f["level"] for f in have["findings"] if f["category"] == SHOWN[c]], default=0) for c in CATEGORIES} if have else {}
-        if have is None or have["state"] != REFUSED or not overridable(found) or type(reason) is not str or not 3 <= len(reason.strip()) <= 300:
+        found = self._file_levels(project, sha)
+        if found is None or not _said(reason):
             raise SafetyRefused("override_not_allowed")
+        self._let_go(f"release:{project}:{POLICY}:{sha}", project, sha, found, who, reason)
+
+    def _let_go(self, key, project, sha, found, who, reason):
         doc = {"project": project, "policy": POLICY, "sha256": sha, "who": who, "reason": reason.strip(), "levels": found, "at": self.clock().isoformat()}
-        if not self._write(f"release:{project}:{POLICY}:{sha}", doc, None) and not self.released(project, sha):
+        if not self._write(key, doc, None) and not self._gone(key, project, sha):
             raise SafetyRefused("safety_unavailable")
 
-    def released(self, project, sha):
-        doc, _ = self._read(f"release:{project}:{POLICY}:{sha}")
+    def _gone(self, key, project, sha):
+        doc, _ = self._read(key)
         return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256")) == (project, POLICY, sha)
+
+    def released(self, project, sha):
+        return self._gone(f"release:{project}:{POLICY}:{sha}", project, sha)
+
+    def release_item(self, project, kind, sha, *, who, reason):
+        """The same for one text or picture before paid work, by the levels that are on record for exactly it."""
+        found = self._levels(project, kind, sha)
+        if found is None or not overridable(found) or not _said(reason):
+            raise SafetyRefused("override_not_allowed")
+        self._let_go(f"allowed:{project}:{POLICY}:{kind}:{sha}", project, sha, found, who, reason)
+
+    def item_released(self, project, kind, sha):
+        return self._gone(f"allowed:{project}:{POLICY}:{kind}:{sha}", project, sha)
+
+    def may_be_released(self, project, sha):
+        """Refused, not released yet, and below every fixed limit."""
+        return self._file_levels(project, sha) is not None and not self.released(project, sha)
+
+    # ---- the private look at a file that is held back, before it may be released
+    def begin_viewing(self, project, sha, *, who, quote, version):
+        if not self.may_be_released(project, sha):
+            raise SafetyRefused("override_not_allowed")
+        now, vid = self.clock(), str(uuid4())
+        doc = {"project": project, "id": vid, "sha256": sha, "who": who, "quote": quote, "version": version, "began": now.isoformat(),
+               "ends": (now + VIEWING).isoformat(), "looks": [], "used": None}
+        if not self._write(f"viewing:{project}:{vid}", doc, None):
+            raise SafetyRefused("safety_unavailable")
+        return doc
+
+    def _viewing(self, project, vid, who):
+        doc, etag = self._read(f"viewing:{project}:{vid}")
+        if doc is None or (doc["project"], doc["id"], doc["who"]) != (project, vid, who) or self.clock() >= datetime.fromisoformat(doc["ends"]) or doc["used"] is not None:
+            raise SafetyRefused("viewing_over")
+        return doc, etag
+
+    def look(self, project, vid, *, who):
+        """One part of the file is asked for: recorded first, then sent."""
+        for _ in range(8):
+            doc, etag = self._viewing(project, vid, who)
+            if len(doc["looks"]) >= LOOKS:
+                raise SafetyRefused("viewing_over")
+            if self._write(f"viewing:{project}:{vid}", {**doc, "looks": [*doc["looks"], self.clock().isoformat()]}, etag):
+                return doc
+        raise SafetyRefused("safety_unavailable")
+
+    def use_viewing(self, project, vid, *, who, sha, reason):
+        """The session is used up first, so that two presses can never release twice or something else."""
+        doc, etag = self._viewing(project, vid, who)
+        if doc["sha256"] != sha or not doc["looks"] or not _said(reason) or not self.may_be_released(project, sha):
+            raise SafetyRefused("override_not_allowed")
+        if not self._write(f"viewing:{project}:{vid}", {**doc, "used": self.clock().isoformat()}, etag):
+            raise SafetyRefused("viewing_over")
+        self.release(project, sha, who=who, reason=reason)
 
     def may_be_seen(self, project, shas):
         """Every one of these files has passed or was released; else a refusal that names the state."""
@@ -287,8 +364,9 @@ class Store:
         return doc["spent"] if doc is not None and doc["day"] >= self.clock().date().isoformat() else 0
 
 
-def _named(item, offence=None):
-    return {"field": item.field, "number": item.number, "language": item.language, "category": SHOWN[offence[0]] if offence else None, "level": offence[1] if offence else None}
+def _named(item, offence=None, may=False):
+    """``may``: ADMIN can release it, so its kind and fingerprint are named too. Both say nothing about the words."""
+    return {**({"item": item.sha, "kind": item.kind} if may else {}), "field": item.field, "number": item.number, "language": item.language, "category": SHOWN[offence[0]] if offence else None, "level": offence[1] if offence else None}
 
 
 def check(items, *, project, store, client, conf, ask=True):
@@ -321,8 +399,8 @@ def check(items, *, project, store, client, conf, ask=True):
         have = found.get((item.kind, item.sha))
         if have is None:
             unchecked.append(_named(item))
-        elif judged(have)[0] == REFUSED:
-            refused.append(_named(item, judged(have)[1]))
+        elif judged(have)[0] == REFUSED and not (overridable(have) and store.item_released(project, item.kind, item.sha)):
+            refused.append(_named(item, judged(have)[1], conf.get("override", False) and overridable(have)))
     if refused:
         raise SafetyRefused("content_refused", refused)
     if unchecked:

@@ -1,0 +1,172 @@
+"""Release 5.5 (R259): ADMIN's override, one exact item at a time. Azure and the fresh sign-in are stand-ins."""
+import sys
+from datetime import timedelta
+from types import ModuleType
+
+import pytest
+
+import content_safety as cs
+from studio_durable_gateway import app as gw, versions as gwv
+from test_r54_part2 import OTHER_H, OWNER_H
+from test_r54_part3 import make, studio  # noqa: F401
+from test_r55_content_safety import BAD, Azure, refused, run, world  # noqa: F401
+from test_r55_finished_safety import code, on, state, wish  # noqa: F401
+
+WHY = "A kite, not a weapon."
+
+
+@pytest.fixture
+def signed(monkeypatch):
+    """Lane 3's check, as a stand-in with the agreed shape."""
+    mod = ModuleType("fresh_sign_in")
+    mod.NotFresh, mod.who = type("NotFresh", (Exception,), {}), None
+
+    def proven(project, headers):
+        if mod.who is None:
+            raise mod.NotFresh
+        return mod.who
+    mod.proven = proven
+    monkeypatch.setitem(sys.modules, "fresh_sign_in", mod)
+    monkeypatch.setenv("STUDIO_SAFETY_OVERRIDE", "1")
+    return mod
+
+
+@pytest.fixture
+def held(on, signed):  # noqa: F811
+    on.bad_frame = 7
+    state(on)
+    assert on.look()["state"] == "ready"
+    got = wish(on).json()
+    assert got["state"] == "refused" and len(got["may_release"]) == 1
+    on.item, on.signed = got["may_release"][0]["item"], signed
+    on.owner = next(iter(on.store.t.rows.values()))["project"] and on.s.bearers[OWNER_H["Authorization"]]
+    return on
+
+
+def view(st, item=None, headers=OWNER_H, version=None):
+    doc = {"quote_id": st.quote_id, "version_id": version, "item": item or st.item}
+    got = st.s.api.post(st.url("film-viewings"), json=doc, headers=headers)
+    if got.status_code == 201:
+        assert gwv.payload_ok("lv-viewing", doc) and gwv.receipt("lv-viewing", got.json(), doc) == got.json()
+    return got
+
+
+def let_go(st, viewing, item=None, reason=WHY, headers=OWNER_H):
+    return st.s.api.post(st.url(f"film-viewings/{viewing}/release"), json={"item": item or st.item, "reason": reason}, headers=headers)
+
+
+def test_two_steps_release_exactly_the_file_that_was_looked_at(held):
+    st, s = held, held.s
+    money, posts = s.money(), s.fal.posts
+    assert code(view(st)) == (422, "sign_in_again")
+    st.signed.who = st.owner
+    begun = view(st)
+    assert begun.status_code == 201
+    one = begun.json()["viewing_id"]
+    assert code(let_go(st, one)) == (422, "override_not_allowed")                                        # nothing was looked at yet
+    assert view(st, headers=OTHER_H).status_code == 403 == st.get(f"film-viewings/{one}/video", headers=OTHER_H).status_code
+    seen = st.get(f"film-viewings/{one}/video")
+    assert seen.status_code == 200 and "no-store" in seen.headers["cache-control"] and cs.sha256(seen.content).hexdigest() == st.item
+    assert st.get(f"film-viewings/{one}/video", Range="bytes=0-99").status_code == 206
+    assert code(s.play(st.quote_id)) == (409, "content_held")                                            # looking releases nothing
+    for reason in ("", "  ", "ab", "x" * 301, "a\nb", 5, None):
+        assert code(let_go(st, one, reason=reason)) == (422, "override_not_allowed")
+    assert code(let_go(st, one, item="0" * 64)) == (422, "override_not_allowed")
+    st.signed.who = None
+    assert code(let_go(st, one)) == (422, "sign_in_again")
+    st.signed.who = st.owner
+    done = let_go(st, one)
+    assert done.status_code == 200 and gwv.receipt("lv-film-release", done.json(), {"item": st.item, "reason": WHY})
+    assert code(let_go(st, one)) == (409, "viewing_over") == code(st.get(f"film-viewings/{one}/video"))  # once, and then it is over
+    assert s.play(st.quote_id).status_code == 200 and state(st) == "released"
+    assert code(view(st)) == (422, "override_not_allowed")                                               # there is nothing left to release
+    assert (s.money(), s.fal.posts) == (money, posts)
+    row = st.store._read(f"release:{st.url('').split('/')[2]}:{cs.POLICY}:{st.item}")[0]
+    assert (row["who"], row["reason"], row["sha256"], row["levels"]["Violence"], row["policy"]) == (st.owner, WHY, st.item, 4, cs.POLICY) and row["at"]
+
+
+def test_a_session_ends_by_itself_and_belongs_to_one_person(held):
+    st = held
+    st.signed.who = st.owner
+    one = view(st).json()["viewing_id"]
+    with pytest.raises(cs.SafetyRefused, match="viewing_over"):
+        st.store.look(st.url("").split("/")[2], one, who="somebody else")
+    with pytest.raises(cs.SafetyRefused, match="viewing_over"):
+        st.store.look("another project", one, who=st.owner)
+    clock = st.store.clock
+    st.store.clock = lambda: clock() + cs.VIEWING
+    with pytest.raises(cs.SafetyRefused, match="viewing_over"):
+        st.store.look(st.url("").split("/")[2], one, who=st.owner)
+    st.signed.who = "another owner"
+    assert code(view(st)) == (422, "sign_in_again")                                                      # a fresh sign-in of somebody else
+
+
+def test_switched_off_or_without_the_sign_in_check_nothing_is_offered(held, monkeypatch):
+    st = held
+    st.signed.who = st.owner
+    one = view(st).json()["viewing_id"]
+    monkeypatch.setitem(sys.modules, "fresh_sign_in", None)
+    assert code(view(st)) == (422, "override_off")
+    monkeypatch.setenv("STUDIO_SAFETY_OVERRIDE", "0")
+    assert code(view(st)) == (422, "override_off") == code(st.get(f"film-viewings/{one}/video")) and "may_release" not in wish(st).json()
+    assert code(st.s.play(st.quote_id)) == (409, "content_held")
+
+
+def test_a_released_text_passes_and_one_changed_letter_does_not(world):  # noqa: F811
+    conf, s, text = {**world.conf, "override": True}, world.store, BAD + " a red kite"
+    def go(words, azure, conf=conf):
+        return cs.check([cs.Item("shot", 3, words)], project="p", store=s, client=cs.Client(conf, lambda: "t", azure), conf=conf)
+    why, where = refused(lambda: go(text, Azure({"Violence": 4})))
+    row = where[0]
+    assert why == "content_refused" and row["item"] == cs.sha256(text.encode()).hexdigest() and row["kind"] == "text" and gw._where(where) == {"where": where}
+    assert "item" not in refused(lambda: go(text, Azure(), world.conf))[1][0]                             # switched off: the answer is as before
+    for args in (("q", "text", row["item"]), ("p", "image", row["item"]), ("p", "text", "0" * 64)):
+        assert refused(lambda: s.release_item(*args, who="admin", reason=WHY))[0] == "override_not_allowed"
+    s.release_item("p", "text", row["item"], who="admin", reason=WHY)
+    s.release_item("p", "text", row["item"], who="admin", reason=WHY)                                     # pressed twice
+    go(text, Azure({"Violence": 4}))
+    go(text, Azure({"Violence": 4}), world.conf)                                                          # what was released stays released
+    assert refused(lambda: go(text + "s", Azure({"Violence": 4})))[0] == "content_refused"
+    assert refused(lambda: cs.check([cs.Item("shot", 3, text)], project="q", store=s, client=cs.Client(conf, lambda: "t", Azure({"Violence": 4})), conf=conf))[0] == "content_refused"
+
+
+@pytest.mark.parametrize("found,may", [({"Violence": 6}, False), ({"Sexual": 4}, False), ({"Sexual": 2}, True), ({"Hate": 4}, True), ({"SelfHarm": 6}, False), ({"Hate": 2, "Sexual": 4}, False)])
+def test_no_override_above_a_fixed_limit(world, found, may):  # noqa: F811
+    conf, s = {**world.conf, "override": True}, world.store
+    _, where = refused(lambda: cs.check([cs.Item("look", None, BAD)], project="p", store=s, client=cs.Client(conf, lambda: "t", Azure(found)), conf=conf))
+    sha = cs.sha256(BAD.encode()).hexdigest()
+    assert ("item" in where[0]) is may
+    if not may:
+        assert refused(lambda: s.release_item("p", "text", sha, who="admin", reason=WHY))[0] == "override_not_allowed"
+    rows = [{"field": "frame", "number": 1, "language": None, "category": cs.SHOWN[c], "level": v} for c, v in found.items()]
+    s.keep_verdict("p", "a" * 64, cs.REFUSED, rows)
+    if may:
+        assert s.begin_viewing("p", "a" * 64, who="admin", quote="q", version=None)["ends"]
+    else:
+        assert refused(lambda: s.begin_viewing("p", "a" * 64, who="admin", quote="q", version=None))[0] == "override_not_allowed"
+
+
+def test_a_finding_that_is_too_many_to_list_still_counts(world):  # noqa: F811
+    many = [{"field": "frame", "number": n, "language": None, "category": "violence", "level": 4} for n in range(1, 61)] + [{"field": "sound", "number": None, "language": "fr", "category": "sexual", "level": 6}]
+    world.store.keep_verdict("p", "b" * 64, cs.REFUSED, many)
+    assert not world.store.may_be_released("p", "b" * 64)
+
+
+def test_what_could_not_be_checked_has_no_override(world):  # noqa: F811
+    conf = {**world.conf, "override": True}
+    _, where = refused(lambda: cs.check([cs.Item("look", None, "a kite")], project="p", store=world.store, client=cs.Client(conf, lambda: "t", Azure(broken=(503, b""))), conf=conf))
+    assert "item" not in where[0]
+    world.store.keep_verdict("p", "c" * 64, cs.UNCHECKED)
+    assert refused(lambda: world.store.begin_viewing("p", "c" * 64, who="admin", quote="q", version=None))[0] == "override_not_allowed"
+
+
+def test_the_gateway_refuses_anything_else():
+    item = "a" * 64
+    assert gwv.payload_ok("lv-item-release", {"kind": "text", "item": item, "reason": WHY}) and not gwv.payload_ok("lv-item-release", {"kind": "film", "item": item, "reason": WHY})
+    for bad in ({"item": "x", "reason": WHY}, {"item": item, "reason": ""}, {"item": item, "reason": WHY, "who": "me"}, {"item": item}):
+        assert not gwv.payload_ok("lv-film-release", bad)
+    row = {"field": "shot", "number": 1, "language": None, "category": "hate", "level": 2, "item": item, "kind": "text"}
+    assert gw._where([row]) == {"where": [row]}
+    for bad in ({"item": "x"}, {"kind": "film"}, {"text": "x"}, {"category": None, "level": None}):
+        assert gw._where([{**row, **bad}]) == {}
+    assert timedelta(0) < cs.VIEWING <= timedelta(minutes=30)
