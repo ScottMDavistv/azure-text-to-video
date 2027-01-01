@@ -8,6 +8,7 @@ import asyncio
 import base64
 from collections import deque
 import contextvars
+import dataclasses
 from dataclasses import dataclass
 import hmac
 import http.client
@@ -332,6 +333,12 @@ REFERENCE_AT_ONCE, REFERENCE_PER_MINUTE, REFERENCE_PER_GRANT = 8, 240, 40
 # 5.4 (review H3): opening the page wakes the API only for a browser the owner signed in on before. The mark is
 # signed, so a restart or another replica needs no memory to refuse everyone else. It opens nothing else.
 SEEN_COOKIE, SEEN_FOR_S, SEEN_AGAIN_S = "__Host-vr_seen", 30 * 86400, 7 * 86400
+
+
+@dataclasses.dataclass(frozen=True)
+class _Asked(routes.Route):
+    """A read of one named thing, with the ID that was asked for."""
+    asked: str = ""
 
 
 class SeenMark:
@@ -1057,7 +1064,11 @@ class DurableOwnerGateway(OwnerGateway):
             read_routes += (money.ROUTE,)
         if self.work_ids:
             read_routes += work.READS
-        return routes.match(method, path, query, read_routes=read_routes)
+        route, project = routes.match(method, path, query, read_routes=read_routes)
+        if route.name in (money.ROUTE.name, work.ONE.name):                 # the answer has to be about exactly this one
+            found = route.pattern.match(path)
+            route = _Asked(**vars(route), asked=found[found.lastindex])
+        return route, project
 
     def _video_limit(self, route):
         return LONG_VIDEO_MAX_BYTES if route.name in (EXPORT_ROUTE.name, versions.FILE.name, versions.VIEWING.name, segments.FILE.name) else super()._video_limit(route)
@@ -1091,7 +1102,7 @@ class DurableOwnerGateway(OwnerGateway):
             return route.name, 200, "forwarded"
         if route.name == money.ROUTE.name:                                                                     # 5.5 (R188)
             try:
-                answer = money.read(await asyncio.to_thread(_response_object, response), self.binding.project_id)
+                answer = money.read(await asyncio.to_thread(_response_object, response), self.binding.project_id, route.asked)
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Amounts unavailable.")
                 return route.name, 502, "upstream-unexpected"
@@ -1099,7 +1110,7 @@ class DurableOwnerGateway(OwnerGateway):
             return route.name, 200, "forwarded"
         if route.name in work.NAMES:                                                                           # 5.5 (R242)
             try:
-                answer = work.read(route.name, await asyncio.to_thread(_response_object, response), self.binding.project_id)
+                answer = work.read(route.name, await asyncio.to_thread(_response_object, response), self.binding.project_id, getattr(route, "asked", None))
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Work unavailable.")
                 return route.name, 502, "upstream-unexpected"

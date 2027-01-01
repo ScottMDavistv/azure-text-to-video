@@ -56,6 +56,7 @@ class World:
     def __init__(self, balance_usd=20, legacy_usd=0, pilot=False):
         self.clock = Clock()
         self.table = MemTable()
+        self.table.now = self.clock
         self.ledger = Ledger(self.table, account=ACCOUNT, environment=ENV, clock=self.clock,
                              shapes=SPEC, owner_oids=[OWNER], tag_secret=b"k", pilot_rules=pilot)
         self.ledger.init_account()

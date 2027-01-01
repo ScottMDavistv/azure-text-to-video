@@ -17,7 +17,7 @@ from long_video_routes import _NO_STORE, _authorization, _problem
 
 router = APIRouter(prefix="/projects", tags=["film-segments"])
 _STATUS = {"segment_missing": 404, "segments_off": 404, "segment_gone": 409, "segment_in_use": 409, "segment_in_bin": 409, "segment_not_in_bin": 409,
-           "confirm_mismatch": 409, "segment_unproven": 409}
+           "confirm_mismatch": 409, "segment_unproven": 409, "segment_not_checked": 409}
 
 
 def _on(project_id, position=None):
@@ -75,7 +75,8 @@ async def list_segments(project_id: UUID, request: Request):
         fvr._owner_of(pid, authorization)                            # before any storage or ledger read
         client, _ = lv._r184_deps()
         with lv._saved_videos() as container:
-            return seg.videos(container, client, _bin(), pid, datetime.now(timezone.utc))
+            out = seg.videos(container, client, _bin(), pid, datetime.now(timezone.utc))
+        return {**out, "no_files": True} if _check_is_on() else out
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
@@ -160,16 +161,10 @@ async def from_bin(project_id: UUID, quote_id: UUID, position: int, request: Req
     return JSONResponse(await _run(write), headers=_NO_STORE)
 
 
-def _may_be_seen(client, quote, clip):
-    """5.5 (R199): a clip has no check of its own. It was looked at as a part of its finished video, every second and both edges
-    of each shot, and its sound too if that video has the shots' sound. So it goes out only when that video passed. A release of
-    the video is for that one file and lets no clip go. From before the check is only a clip whose video, if it was ever
-    finished, is from before it as well."""
-    final = seg._ledger(client, "final", {"approval_id": quote.quote_id})
-    heard = final is not None and not quote.silent
-    dates = [lv.finished_at(quote, x.get("committedAt") or "") for x in (clip, final) if x is not None]
-    made = None if None in dates else max(dates)
-    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], made, released=False)
+def _check_is_on():
+    """5.5 (R199, ADMIN, January 1, 2027): a clip has no content check of its own, and the one of its finished video is not about
+    this file. So while finished videos need a check, no single clip goes out, also none from before. Finished videos do."""
+    return lv.check_began() is not None
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/file")
@@ -188,7 +183,7 @@ async def segment_file(project_id: UUID, quote_id: UUID, position: int, request:
         mark = _bin().read(qid, position)[0]
         seg._need(mark is None or mark["state"] != seg.BINNED, "segment_in_bin")
         seg._need(mark is None or mark["state"] not in seg.OUT, "segment_gone")
-        _may_be_seen(client, quote, clip)
+        seg._need(not _check_is_on(), "segment_not_checked")
         with ExitStack() as resources:
             container = resources.enter_context(lv._saved_videos())
             found = PublishedVideo(pid, quote.owner_id, qid, clip["sizeBytes"], clip["sha256"], clip["blobEtag"], clip["blobKey"])

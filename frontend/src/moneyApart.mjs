@@ -6,7 +6,7 @@ import { cents } from './longVideoBuild.mjs'
 
 export const MONEY_WORDS = Object.freeze({
   held: 'Held, not sent yet', pending: 'Sent. Fal’s bill is not complete yet', settled: 'Settled with Fal’s bill',
-  booked: 'Booked, without a bill from Fal', none: 'Nothing spent', review: 'Being checked: the records do not agree',
+  booked: 'Booked with its approved maximum. Not settled with a bill', none: 'Nothing spent', review: 'Being checked: the records do not agree',
 })
 const AMOUNTS = ['held_nano', 'booked_nano', 'billed_nano']
 const nano = v => typeof v === 'string' && /^[0-9]{1,24}$/.test(v)
@@ -28,5 +28,5 @@ export function moneyText(money) {
   if (any('review')) return 'Fal’s records for a shot do not agree yet, so these amounts can still change.'
   if (any('pending')) return 'Fal’s bills are not complete yet. Until they are, the rest stays held.'
   if (any('held')) return 'Shots that are not sent yet are held, not spent.'
-  return any('booked') ? 'Nothing is held. A shot without a bill from Fal stays booked with its approved maximum.' : 'Settled. Nothing is held.'
+  return any('booked') ? 'Nothing is held. A shot that was not settled with Fal’s bill stays booked with its approved maximum.' : 'Settled. Nothing is held.'
 }

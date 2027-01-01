@@ -28,6 +28,8 @@ from ledger_studio import StudioHeld
 
 router = APIRouter(prefix="/projects", tags=["work"])
 MAX_TRIES = 20                                        # attempts looked at for one shot
+BUILDS_PAGE = 50                                      # the ledger's own page (fal_capacity_ledger.BUILDS_PAGE); a test holds them equal
+ONCE = ("none", "once", "more", "unknown")
 _RENDER = {"rendering": "open", "finishing": "open", "ready": "done", "stopped": "stopped", "failed": "failed"}
 _VERSION = {fv.APPROVED: "open", fv.READY: "done", fv.FAILED: "failed"}
 
@@ -47,8 +49,9 @@ def _render_row(b):
 
 
 def renders(client, project, now, env):
+    """(the renders, whether these are all): the ledger gives its newest page only."""
     rows = ledger_builds.builds(client, project, now, env)["builds"]
-    return [_render_row(b) for b in rows if b["approved_at"] and b["phase"] in _RENDER]
+    return [_render_row(b) for b in rows if b["approved_at"] and b["phase"] in _RENDER], len(rows) < BUILDS_PAGE
 
 
 def _read(client, kind, key):
@@ -74,8 +77,29 @@ def _step(client, work_id, shot):
             "held_nano": shot["held_nano"], "booked_nano": shot["booked_nano"], "billed_nano": shot["billed_nano"], "state": shot["state"]}
 
 
+def _sent(steps, done):
+    """One word for how often Fal was asked. Never "once" for something that was not seen whole."""
+    if any(s["sendings"] > 1 or len(s["requests"]) > 1 for s in steps):
+        return "more"
+    if any(s["tries"] >= MAX_TRIES or s["state"] == "review" or len(s["requests"]) > s["sendings"] for s in steps) or (done and not all(s["sendings"] for s in steps)):
+        return "unknown"
+    return "once" if any(s["sendings"] for s in steps) else "none"
+
+
 def render(client, quote, now, env):
-    """The chain of one render, or None without an approval."""
+    """The chain of one render, or None without an approval. It takes several reads; if the amounts moved in between, it is read
+    again, so that the amounts, the state and the shots belong together."""
+    for _ in range(3):
+        doc = _render(client, quote, now, env)
+        after = long_video_money.money(client, quote, now)
+        if doc is None or after is None:
+            return None
+        if [{k: s[k] for k in after["shots"][0]} for s in doc["steps"]] == after["shots"]:
+            return doc
+    raise StudioHeld("ledger_unavailable")
+
+
+def _render(client, quote, now, env):
     cost = long_video_money.money(client, quote, now)
     if cost is None:
         return None
@@ -85,7 +109,7 @@ def render(client, quote, now, env):
     steps = [_step(client, quote.quote_id, s) for s in cost["shots"]]
     return {**_render_row(b), "plan": quote.quote_digest, "held_nano": cost["held_nano"], "booked_nano": cost["booked_nano"],
             "billed_nano": cost["billed_nano"], "tries": sum(s["tries"] for s in steps), "results": int(b["phase"] == "ready"), "steps": steps,
-            "once": all(s["sendings"] <= 1 and len(s["requests"]) <= 1 for s in steps)}
+            "once": _sent(steps, b["phase"] == "ready")}
 
 
 # ------------------------------------------------------------------ versions, from their own table
@@ -100,7 +124,7 @@ def version(v):
         return None
     held = v["reserved"] - (v["runPrice"] if v["charging"] else 0)
     return {**_version_row(v), "plan": v["digest"], "held_nano": _nano(held), "booked_nano": _nano(v["runs"] * v["runPrice"]), "billed_nano": None,
-            "tries": v["runs"], "results": int(v["state"] == fv.READY), "steps": [], "once": True}
+            "tries": v["runs"], "results": int(v["state"] == fv.READY), "steps": [], "once": ONCE[min(v["runs"], 2)]}
 
 
 def _versions(project):
@@ -127,11 +151,13 @@ async def all_work(project_id: UUID, request: Request):
     def run(project, authorization):
         owner, now = fvr._owner_of(project, authorization), datetime.now(timezone.utc)
         client, _ = lv._r184_deps()
-        rows, store = renders(client, project, now, os.environ), _versions(project)
+        (rows, complete), store = renders(client, project, now, os.environ), _versions(project)
         if store is not None:
-            rows += [_version_row(v) for v in store.listed(project, owner) if v["state"] in _VERSION and v["approvedAt"]]
+            listed = store.listed(project, owner)
+            complete = complete and len(listed) < fv.PAGE // 2 + 40                       # from there on the store leaves older ones out
+            rows += [_version_row(v) for v in listed if v["state"] in _VERSION and v["approvedAt"]]
         rows.sort(key=lambda w: (w["approved_at"], w["work_id"]), reverse=True)
-        return {"project_id": project, "as_of": now.isoformat(), "work": rows[:200]}
+        return {"project_id": project, "as_of": now.isoformat(), "work": rows[:200], "complete": complete and len(rows) <= 200}
     return await _answer(project_id, request, run)
 
 

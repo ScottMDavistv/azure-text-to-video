@@ -89,11 +89,11 @@ class Shell:
         if baseline is None:
             assert self({**before, "other": None})[0] == 0
             baseline = self.file("baseline")
-        return self({**before, "writes": 0}, "-Apply", "-Baseline", baseline[0], "-Sha256", baseline[1])
+        return self({**before, "writes": 0}, "-Apply", "-Baseline", baseline[0], "-Sha256", baseline[1], "-NobodyElse")
 
     def undo(self, before, receipt=None):
         receipt = receipt or self.file("receipt")
-        return self({**before, "writes": 0}, "-Undo", "-Receipt", receipt[0], "-Sha256", receipt[1])
+        return self({**before, "writes": 0}, "-Undo", "-Receipt", receipt[0], "-Sha256", receipt[1], "-NobodyElse")
 
 
 @pytest.fixture
@@ -119,6 +119,9 @@ def test_a_dry_run_changes_nothing_then_apply_adds_two_and_undo_takes_them_out(r
     assert (now["idToken"], now["saml2Token"], now["accessToken"][:2]) == (was["idToken"], was["saml2Token"], was["accessToken"])
     kept = json.loads(Path(run.file("receipt")[0]).read_text())["apps"]["Studio API"]
     assert kept["before"] == was and kept["after"] == now and kept["added"] == ["auth_time", "amr"] and kept["state"] == "changed"
+    notes = sorted(run.at.glob("r208-claims-write-*.json"))
+    assert [json.loads(n.read_text())["app"] for n in notes] == ["Studio API", "Ledger writer"] and all(n.stat().st_mode & 0o222 == 0 for n in notes)
+    assert "Both apps read once more: as decided" in said and json.loads(Path(run.file("receipt")[0]).read_text())["pair"]
     first = run.file("receipt")
     code, again, said = run.apply(st)
     assert code == 0 and again["writes"] == 0 and said.count("already so") == 2
@@ -155,14 +158,15 @@ def test_an_incomplete_read_writes_nothing(run, broken):
     assert run(st)[0] != 0
 
 
-@pytest.mark.parametrize("read, app, writes", [(1, 0, 0), (2, 1, 0), (3, 0, 0), (5, 1, 1)])
+@pytest.mark.parametrize("read, app, writes", [(1, 0, 0), (2, 1, 0), (3, 0, 0), (4, 1, 0), (6, 0, 1), (7, 1, 1), (9, 0, 2), (10, 1, 2)])
 def test_a_change_by_somebody_else_stops_before_the_write(run, read, app, writes):
-    """Reads of -Apply: 1 and 2 decide, 3 is right before the first write, 4 reads it back, 5 is right before the second."""
+    """Reads of -Apply: 1 and 2 decide, 3 and 4 are both apps right before the first write, 5 reads it back, 6 and 7 are both apps
+    right before the second, 8 reads it back, 9 and 10 are the whole pair at the end."""
     before = state()
     before["apps"][LEDGER]["optionalClaims"] = {"idToken": [], "accessToken": [], "saml2Token": []}
     assert run(before)[0] == 0
-    code, st, _ = run.apply({**before, "other": [read, app]}, run.file("baseline"))
-    assert code != 0 and st["writes"] == writes and "theirs" in names(st, [STUDIO, LEDGER][app], "idToken")
+    code, st, said = run.apply({**before, "other": [read, app]}, run.file("baseline"))
+    assert code != 0 and st["writes"] == writes and "as decided" not in said and "theirs" in names(st, [STUDIO, LEDGER][app], "idToken")
 
 
 @pytest.mark.parametrize("lose", ["an ID-token claim", "a SAML claim", "an extra property"])
@@ -179,12 +183,14 @@ def test_a_lost_answer_stops_with_a_receipt_that_says_so(run):
     code, st, _ = run.apply(state(lose="the answer"))
     assert code != 0 and st["writes"] == 1
     assert json.loads(Path(run.file("receipt")[0]).read_text())["apps"]["Studio API"]["state"] == "writing, end not known"
+    code, back, said = run.undo({**st, "lose": None})
+    assert code != 0 and back["writes"] == 0 and "how that write ended" in said
 
 
 def test_only_the_approved_file_is_used(run):
     assert run(state())[0] == 0
     path, _ = run.file("baseline")
-    for flags in (["-Apply"], ["-Undo"], ["-Apply", "-Baseline", path], ["-Apply", "-Baseline", path, "-Sha256", "0" * 64], ["-Undo", "-Receipt", path, "-Sha256", run.file("baseline")[1]], ["-Apply", "-Undo"]):
+    for flags in (["-Apply"], ["-Undo"], ["-Apply", "-Baseline", path], ["-Apply", "-Baseline", path, "-Sha256", "0" * 64, "-NobodyElse"], ["-Apply", "-Baseline", path, "-Sha256", run.file("baseline")[1]], ["-Undo", "-Receipt", path, "-Sha256", run.file("baseline")[1], "-NobodyElse"], ["-Apply", "-Undo"]):
         code, st, _ = run(state(), *flags)
         assert code != 0 and st["writes"] == 0, flags
 

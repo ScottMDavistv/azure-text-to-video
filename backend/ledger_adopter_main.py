@@ -201,7 +201,7 @@ def main(argv=None, *, env=None, connect=None, deps=None, out=sys.stdout):
     elif not args:
         code, report = tick(client, d["fal"], d["container"], d["load"], validate=d["validate"])
         if versions:
-            report["falKeys"] = fal_key_jobs.clip_after(client, env, use_id, report)
+            report["falKeys"] = fal_key_jobs.clip_after(client, env, use_id, report, d["fal"])
     else:
         out.write(json.dumps({"job": "adopter", "refused": "usage: ledger_adopter_main.py [assemble <approval_id>]"}) + "\n")
         return 64

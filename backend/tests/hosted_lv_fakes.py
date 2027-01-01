@@ -23,9 +23,9 @@ from deadline_send import emulate_dispatch
 
 
 class Row(dict):
-    def __init__(self, data, version):
+    def __init__(self, data, version, at=None):
         super().__init__(data)
-        self.metadata = {"etag": f'W/"{version}"'}
+        self.metadata = {"etag": f'W/"{version}"', "timestamp": at}
 
 
 def _guard(options):
@@ -35,7 +35,8 @@ def _guard(options):
 
 class MemTable:
     def __init__(self):
-        self.rows, self.versions = {}, {}
+        self.rows, self.versions, self.times = {}, {}, {}
+        self.now = None               # callable: the storage's own clock, which stamps every batch
         self.lock = RLock()
         self.batches = []
         self.before_batch = None      # callable(operations) -> None; may mutate rows first
@@ -48,7 +49,7 @@ class MemTable:
             key = (partition_key, row_key)
             if key not in self.rows:
                 raise ResourceNotFoundError("missing")
-            return Row(self.rows[key], self.versions[key])
+            return Row(self.rows[key], self.versions[key], self.times.get(key))
 
     def query_entities(self, query_filter=None, **_):
         partition = query_filter.split("'")[1]
@@ -106,6 +107,7 @@ class MemTable:
                 key = (entity["PartitionKey"], entity["RowKey"])
                 self.rows[key] = dict(entity)
                 self.versions[key] = self.versions.get(key, 0) + 1
+                self.times[key] = self.now() if self.now else None
             self.batches.append([op[1]["RowKey"] for op in operations])
         if self.lose_ack_after and self.lose_ack_after(operations):
             self.lose_ack_after = None

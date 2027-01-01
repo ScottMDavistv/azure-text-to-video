@@ -33,6 +33,7 @@ class V3World(base.World):
     def __init__(self, balance_usd=20, activate=True, resume=True):
         self.clock = Clock()
         self.table = MemTable()
+        self.table.now = lambda: self.clock()
         self.ledger = Ledger(self.table, account=ACCOUNT, environment=ENV, clock=self.clock, shapes=SPEC,
                              owner_oids=[OWNER], tag_secret=b"k")          # pilot rules: the default
         assert self.ledger.pilot is True

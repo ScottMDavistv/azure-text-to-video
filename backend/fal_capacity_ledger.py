@@ -1351,7 +1351,7 @@ class Ledger:
         fence = acct.get("keyFence") or ""
         if fence.startswith("activate:"):                # the new render key must be the activated one, and no other
             act = self._activation(acct)
-            if act is not None and act.get("state") == "active" and act["vaultVersion"] == fence[9:]:
+            if act is not None and act.get("state") == "active" and f"{act['vaultVersion']}:{act['keyIdFp']}" == fence[9:]:
                 return
         if fence:
             from ledger_key_names import RESUME_HELD             # this refusal belongs to the keys' own part of the protocol
@@ -1537,6 +1537,8 @@ class Ledger:
                 raise LedgerRefused("build_not_prepared")
             if (build["project"], build["quoteDigest"], build["quoteExpiresAt"]) != (project, quote_digest, quote_expires_at):
                 raise LedgerRefused("operation_conflict")
+            if self.cards is not None and build.get("maxChargeNano") != str(total):
+                raise LedgerRefused("confirm_mismatch")      # R248: not the maximum that Studio checked against its own limit and showed
         if total > self._capacity(cur):
             raise LedgerRefused("insufficient_capacity")
         gens = {}
@@ -1584,10 +1586,24 @@ class Ledger:
             changes["priceCardsUsed"] = True
             if pilot and _utc(quote_expires_at) <= now + COMMIT_MARGIN:
                 raise LedgerRefused("quote_expired")
-            if any(self._basis_ends(cur, shape, PRICE_FRESH_INTENT) <= now + COMMIT_MARGIN for shape in {s["shape"] for s in shots}):
+            ends = min(self._basis_ends(cur, shape, PRICE_FRESH_INTENT) for shape in {s["shape"] for s in shots})
+            if ends <= now + COMMIT_MARGIN:
                 raise LedgerRefused("price_unavailable")
+            # The margin makes a late write rare; this row makes it harmless. It is written in the same transaction and never
+            # again, so the storage's own time of it is when the approval really happened (``_committed_in_time``).
+            ops.append(self._new("basis:" + approval_id, validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends)))
         self._finish(acct, ops, **changes)
         return result                                    # R249: the writer service logs the one event of an approval
+
+    def _committed_in_time(self, item):
+        """R248: whether the approval of this shot was durably written while its price, card and quote were still valid, by the
+        storage's own clock. Unknown counts as late. A late approval is never sent: its hold stays, as for any open plan, until
+        ADMIN stops it or its cutoff ends it."""
+        if not item.get("priceCard"):
+            return True
+        row = self._get("basis:" + item["approval"])
+        at = row.metadata.get("timestamp") if row is not None else None
+        return at is not None and at <= _utc(row["validUntil"])
 
     def cancel(self, caller, *, approval_id):
         """Safety-increasing; serialized with every send through the account ETag. v3: on a missing
@@ -1761,6 +1777,8 @@ class Ledger:
             raise LedgerRefused("stopped")
         if item["state"] != ADMITTED or approval["state"] != "active" or item.get("sent") is True:
             raise LedgerRefused("item_not_admitted")
+        if not self._committed_in_time(item):
+            raise LedgerRefused("item_not_admitted")             # a word every older client knows
         if _utc(approval["cutoff"]) <= self.clock():
             raise LedgerRefused("cutoff_passed")
         if item.get("activeAttempt"):
@@ -1850,7 +1868,8 @@ class Ledger:
             reason = "dispatch_stopped"
         elif pilot and (self._fence(acct) or {}).get("approvalId") != item["approval"]:
             reason = "fence_not_owned"                                # G7
-        elif approval["state"] != "active" or item["state"] != ADMITTED or item.get("activeAttempt") != attempt_key:
+        elif approval["state"] != "active" or item["state"] != ADMITTED or item.get("activeAttempt") != attempt_key \
+                or not self._committed_in_time(item):
             reason = "approval_inactive"
         elif _utc(approval["cutoff"]) <= self.clock():
             reason = "cutoff_passed"

@@ -1,8 +1,8 @@
 export type KeyPurpose = 'render' | 'billing' | 'requests' | 'clip'
 export interface FalKey {
   purpose: KeyPurpose; version: string; program: { image: string; identity: string; rulesInForce: boolean } | null
-  expiresAt: string; daysLeft: number; warn: boolean
-  state: 'in_use' | 'can_return' | 'recorded' | 'ended' | 'wrong_key' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
+  expiresAt: string; usableUntil: string; daysLeft: number; warn: boolean
+  state: 'in_use' | 'not_confirmed' | 'can_return' | 'recorded' | 'ended' | 'wrong_key' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
   failedRuns: number; oldStillOn: boolean; candidateVersion: string | null; endOldInFalSince: string | null
   replacedAt: string | null; savedBy: string | null; seenAt: string | null; checkedAt: string | null
   checksItself: boolean; refusedWhy: string | null

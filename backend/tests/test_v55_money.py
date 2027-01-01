@@ -83,12 +83,28 @@ def test_a_stopped_video_spends_nothing_for_what_was_never_sent(make, on):      
     assert [x["state"] for x in read(s, quote_id)["shots"]] == ["settled", "none", "none"]
 
 
-@pytest.mark.parametrize("held,booked,billed,sent,conflict,want", [
-    ("5", "0", "0", False, False, "held"), ("5", "0", "0", True, False, "pending"), ("2", "3", "3", True, False, "pending"),
-    ("0", "5", "3", True, False, "settled"), ("0", "5", "0", True, False, "booked"), ("0", "0", "0", False, False, "none"),
-    ("0", "5", "5", True, True, "review")])
-def test_one_word_for_each_state(held, booked, billed, sent, conflict, want):
-    assert lvm.word({"holdNano": held, "postedNano": booked, "billedNano": billed, "sent": sent, "conflict": conflict}) == want
+@pytest.mark.parametrize("state,held,booked,billed,sent,conflict,want", [
+    ("admitted", 5, 0, 0, False, False, "held"), ("admitted", 5, 0, 0, True, False, "pending"), ("admitted", 2, 3, 3, True, False, "pending"),
+    ("admitted", 0, 5, 5, True, False, "pending"), ("paused_price", 0, 5, 5, True, False, "pending"),       # billed in full, and still open
+    ("admitted", 0, 0, 0, False, False, "review"), ("final", 0, 5, 3, True, False, "settled"), ("final", 0, 5, 0, True, False, "booked"),
+    ("unresolved", 0, 5, 3, True, False, "booked"), ("unresolved", 0, 0, 0, True, False, "none"), ("released", 0, 0, 0, False, False, "none"),
+    ("final", 0, 5, 5, True, True, "review")])
+def test_one_word_for_each_state(state, held, booked, billed, sent, conflict, want):
+    assert lvm.word({"state": state, "holdNano": str(held), "postedNano": str(booked), "billedNano": str(billed), "sent": sent, "conflict": conflict}) == want
+
+
+def test_settled_follows_the_ledgers_own_words():
+    import fal_capacity_ledger as fcl
+    assert (lvm.FINAL, lvm.UNRESOLVED, lvm.RELEASED) == (fcl.FINAL, fcl.UNRESOLVED, fcl.RELEASED)
+
+
+def test_the_gateway_takes_only_the_video_that_was_asked_for(make, on):                     # noqa: F811
+    s = make(shots=1)
+    quote_id, _ = start(s)
+    doc = read(s, quote_id)
+    money.read(doc, PROJECT, quote_id)
+    with pytest.raises(ValueError):
+        money.read(doc, PROJECT, "00000000-0000-4000-8000-00000000dead")
 
 
 def test_only_the_owner_only_after_an_approval_and_only_switched_on(make, monkeypatch):    # noqa: F811

@@ -5,8 +5,11 @@ R208: let Microsoft put the time of the sign-in and its methods into the access 
 DEFAULT IS A DRY RUN: it reads, prints what it would change, writes the baseline file next to where it is started, and
 changes nothing in Microsoft's directory. Each of the other two needs ADMIN's own approval of exactly this file and hash.
   pwsh -File .\sign_in_claims.ps1
-  pwsh -File .\sign_in_claims.ps1 -Apply -Baseline <file of the dry run> -Sha256 <its reviewed hash>
-  pwsh -File .\sign_in_claims.ps1 -Undo  -Receipt  <file of -Apply>      -Sha256 <its hash>
+  pwsh -File .\sign_in_claims.ps1 -Apply -Baseline <file of the dry run> -Sha256 <its reviewed hash> -NobodyElse
+  pwsh -File .\sign_in_claims.ps1 -Undo  -Receipt  <file of -Apply>      -Sha256 <its hash> -NobodyElse
+
+-NobodyElse: ADMIN has made sure that nobody else, and no other program, changes these two app registrations while this runs. The
+program cannot see that and does not claim to.
 
 -Apply adds two optional claims for ACCESS tokens, "auth_time" and "amr", to two app registrations:
   a5a09b74-... (Studio API) and b84822b9-... (ledger writer).
@@ -15,21 +18,26 @@ Azure resource is touched. Today's programs ignore the two claims.
 
 Microsoft's write replaces all three lists at once. So:
   - every read must show all three lists, each claim complete; otherwise nothing is written;
-  - -Apply writes only while both apps are exactly as in the reviewed baseline, read again right before each write;
-  - the receipt says what was there before, what is there after and what this run added. It is saved before each write too;
+  - -Apply writes only while both apps are exactly as in the reviewed baseline. Right before EACH write BOTH are read again: the one
+    that is next must be as decided, the other as this run has left it. After the last write both are read once more, as a pair;
+  - before each write a new file of its own says what is about to be sent; it is never written over. The receipt says what was
+    there before, what is there after and what this run added, and is saved before each write too;
   - -Undo takes out only what that receipt added, and only while the app is exactly as the receipt left it;
+  - a write without a clear answer stays "end not known": nothing more is written, and its receipt cannot be used for -Undo;
   - if anything differs: stop and report. Nothing is repaired or repeated by itself.
-Microsoft offers no write that is refused when somebody else changed the app in the same second. NOBODY ELSE MAY CHANGE
+Microsoft offers no write that is refused when somebody else changed the app in the same second, and none that changes two apps at
+once: between the two writes one app has the new claims and the other has not. That is harmless, and -Undo goes the same way. NOBODY ELSE MAY CHANGE
 THESE TWO APP REGISTRATIONS WHILE THIS RUNS.
 #>
-param([switch]$Apply, [switch]$Undo, [string]$Baseline, [string]$Receipt, [string]$Sha256)
+param([switch]$Apply, [switch]$Undo, [string]$Baseline, [string]$Receipt, [string]$Sha256, [switch]$NobodyElse)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($Apply -and $Undo) { throw 'Use -Apply or -Undo, not both' }
 if ($Apply -and (-not $Baseline -or $Receipt)) { throw '-Apply needs -Baseline and -Sha256' }
 if ($Undo -and (-not $Receipt -or $Baseline)) { throw '-Undo needs -Receipt and -Sha256' }
 if (($Apply -or $Undo) -and $Sha256 -cnotmatch '^[0-9a-f]{64}$') { throw '-Sha256 must be the 64 characters of the approved file' }
-if (-not ($Apply -or $Undo) -and ($Baseline -or $Receipt -or $Sha256)) { throw 'A dry run takes no file' }
+if (($Apply -or $Undo) -and -not $NobodyElse) { throw 'ADMIN must have made sure of it first: -NobodyElse' }
+if (-not ($Apply -or $Undo) -and ($Baseline -or $Receipt -or $Sha256 -or $NobodyElse)) { throw 'A dry run takes no file' }
 
 $Tenant = '773e9051-c546-4b75-9432-90f4f8242660'
 $Apps   = [ordered]@{ 'Studio API' = 'a5a09b74-aead-455f-9de7-9b844c8a8465'; 'Ledger writer' = 'b84822b9-6591-453f-ab57-3732c37f0af0' }
@@ -104,9 +112,21 @@ function Load($Path, [string]$Kind) {
     if ($d['kind'] -cne $Kind -or $d['tenant'] -cne $Tenant -or (@($d['apps'].Keys | Sort-Object) -join ',') -cne (@($Apps.Keys | Sort-Object) -join ',')) { throw "the file is not a $Kind of this script" }
     return $d
 }
-function Write-App([string]$Who, [string]$Id, $From, $To) {
-    # right before the write: still exactly as it was decided
-    if ((Whole (Read-App $Who $Apps[$Who] $Id)['lists']) -cne (Whole $From)) { throw "$Who : somebody changed the claims meanwhile; nothing was written to it. Stop and report" }
+# Both apps, as a pair: each one exactly as this run has to find it now
+function Check-Pair($Plan) {
+    foreach ($w in $Plan.Keys) {
+        $must = $(if ($Plan[$w]['state'] -cin @('changed', 'already so')) { $Plan[$w]['after'] } else { $Plan[$w]['before'] })
+        if ((Whole (Read-App $w $Apps[$w] $Plan[$w]['id'])['lists']) -cne (Whole $must)) { throw "$w : somebody changed the claims meanwhile; nothing more was written. Stop and report" }
+    }
+}
+# What is about to be sent, in a file of its own that must be new and is on the disk before the write
+function Note-Write([string]$Path, $Doc) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($Doc | ConvertTo-Json -Depth 12))
+    $s = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+    try { $s.Write($bytes, 0, $bytes.Length); $s.Flush($true) } finally { $s.Dispose() }
+    (Get-Item -LiteralPath $Path).IsReadOnly = $true
+}
+function Write-App([string]$Id, $To) {
     $f = [System.IO.Path]::GetTempFileName()
     try {
         @{ optionalClaims = $To } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $f -Encoding utf8NoBOM
@@ -154,18 +174,25 @@ if (-not ($Apply -or $Undo)) {
 }
 
 # 2. Write, one app after the other. The receipt is on the disk before each write
+$number = 0
 try {
     foreach ($who in $plan.Keys) {
         $p = $plan[$who]
         if ($p['state'] -ceq 'already so') { Write-Host "$who : already so"; continue }
+        $number++
+        Note-Write (Join-Path (Get-Location) "r208-claims-write-$Stamp-$number.json") ([ordered]@{ kind = 'about to write'; number = $number; from = $Sha256; at = [DateTime]::UtcNow.ToString('o'); app = $who; id = $p['id']; before = $p['before']; after = $p['after'] })
+        Check-Pair $plan                                             # the last thing before the write
         $p['state'] = 'writing, end not known'
         Save $path $doc | Out-Null
-        Write-App $who $p['id'] $p['before'] $p['after']
+        Write-App $p['id'] $p['after']
         $seen = (Read-App $who $Apps[$who] $p['id'])['lists']
         if ((Whole $seen) -cne (Whole $p['after'])) { $p['state'] = 'different after the write'; $p['seen'] = $seen; throw "$who : read-back does not match; stop and report, do not repeat" }
         $p['state'] = 'changed'
         Write-Host "$who : changed and read back"
     }
+    Check-Pair $plan
+    $doc['pair'] = 'both as decided, read after the last write'
+    Write-Host 'Both apps read once more: as decided'
 } finally {
     Write-Host "Receipt: $path"
     Write-Host "SHA-256: $(Save $path $doc)"
