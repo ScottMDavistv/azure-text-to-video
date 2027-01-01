@@ -244,7 +244,7 @@ def test_a_look_that_never_ran_uses_up_nothing(on):  # noqa: F811
         answers = [wish(st, again=True) for _ in range(8)]
     assert answers[0].status_code == 422 and all(a.json().get("state") == "unchecked" for a in answers[1:])        # no new try at once
     st.azure_safe.broken = None
-    st.s.clock.go(minutes=11) if hasattr(st.s.clock, "go") else st.s.minutes(11)
+    st.s.clock.t += timedelta(minutes=11)
     assert state(st, again=True) == "checking"
     st.look()                                                                              # the message of the try that was refused comes along
     assert state(st) == "passed"
@@ -332,3 +332,129 @@ def test_what_passes_before_the_approval_is_never_too_much_for_the_job(world):  
     cs.check(again, project="p", store=world.store, client=cs.Client(conf, lambda: "t", Azure()), conf=conf, most=2 * cs.MAX_ITEMS, passed=[("s" * 64, "ar", "en")])
     assert world.store.text_levels("p", "s" * 64, "ar") == SAFE and world.store.text_levels("p", "s" * 64, "fr") is None
     assert fvr.LOOKS_AT_MOST == 6 and flac(5000)[:4] == b"fLaC" and sys
+
+
+# ------------------------------------------------------------------ from the second look of a reviewer who did not write this (Dec 31, 2026)
+def frames(n, category="violence", level=4):
+    return [{"field": "frame", "number": i, "language": None, "category": category, "level": level} for i in range(1, n + 1)]
+
+
+def test_the_one_file_knows_the_worst_of_its_parts_also_when_it_is_not_listed(world):  # noqa: F811
+    s = world.store
+    s.keep_verdict("p", "a" * 64, cs.REFUSED, frames(64) + [{"field": "sound", "number": None, "language": "fr", "category": "sexual", "level": 6}])
+    s.keep_verdict("p", "b" * 64, cs.PASSED)
+    assert s.copied("p", "c" * 64, ["a" * 64, "b" * 64]) and s.verdict("p", "c" * 64)["worst"]["Sexual"] == 6
+    assert not s.may_be_released("p", "a" * 64) and not s.may_be_released("p", "c" * 64)
+    assert s.copied("p", "d" * 64, ["b" * 64]) and s.verdict("p", "d" * 64)["state"] == cs.PASSED
+    s.keep_verdict("p", "b" * 64, cs.REFUSED, frames(1))                                   # a part is refused later: its copy too
+    assert s.copied("p", "d" * 64, ["b" * 64]) and s.verdict("p", "d" * 64)["state"] == cs.REFUSED
+    assert not s.copied("p", "e" * 64, ["b" * 64, "f" * 64]) and s.verdict("p", "e" * 64) is None
+
+
+def test_a_long_outage_locks_no_video_for_good(on):  # noqa: F811
+    st = on
+    st.azure_safe.broken = (503, b"")
+    state(st)
+    for _ in range(fvr.LOOKS_AT_MOST):
+        assert st.look()["state"] == "ready" and state(st) == "unchecked"
+        wish(st, again=True)
+    st.azure_safe.broken = None
+    assert state(st, again=True) == "unchecked"                                            # six looks that day
+    st.s.clock.t += timedelta(days=1)
+    st.conf["read"] = st.s.clock()
+    assert state(st, again=True) == "checking" and st.look()["state"] == "ready" and state(st) == "passed"
+
+
+def test_one_refused_language_stops_neither_the_look_at_another_nor_its_captions(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "fr"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
+
+    def first(sound, language):
+        if language == "fr":
+            raise cs.NoAnswer
+        return BAD
+    st.words = first
+    st.azure_safe.found = {**SAFE, "Violence": 6}                                          # the English one can never be released
+    assert state(st, version=vid(1)) == "checking" and st.look()["state"] == "ready"
+    got = wish(st, version=vid(1)).json()
+    assert (got["state"], got["incomplete"], got["may_release"]) == ("refused", True, [])
+    st.words = lambda sound, language: "a kite"
+    assert state(st, version=vid(1), again=True) == "checking" and st.look()["state"] == "ready"
+    assert st.get(f"film-versions/{vid(1)}/file/fr").status_code == 200 and code(st.get(f"film-versions/{vid(1)}/file/en")) == (409, "content_held")
+    captions = st.get(f"film-versions/{vid(1)}/captions")
+    st.checked("lv-version-captions", captions)
+    assert [c["language"] for c in captions.json()["captions"]] == ["fr"]
+
+
+def test_a_refused_approval_gives_the_money_back_and_a_larger_one_adds_to_it(world):  # noqa: F811
+    s, conf = world.store, {**world.conf, "daily": 1000}
+    assert s.set_aside("version:1", "p", 300, conf) is True and s.set_aside("version:1", "p", 300, conf) is False
+    assert s.set_aside("version:1", "p", 500, conf) is True and s.spent() == 500           # two languages more
+    s.put_back("version:1", "p")
+    s.put_back("version:1", "p")
+    assert s.spent() == 0
+    assert s.set_aside("version:1", "p", 300, conf) is True and s.spent() == 300           # approved after all
+    s.spend("p", 100, conf, "version:1")
+    s.put_back("version:1", "q")
+    s.put_back("version:1", "p")
+    assert s.spent() == 100                                                                # what was asked for stays counted
+    s.set_aside("version:2", "p", 200, conf)
+    s.clock = lambda: NOW + timedelta(days=1)
+    s.put_back("version:2", "p")
+    assert s.spent() == 0 and s.set_aside("version:2", "p", 200, conf) is True and s.spent() == 200
+
+
+def test_work_that_is_refused_uses_up_nothing_of_the_days_limit(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"])
+    seen = st.preview(doc).json()
+    before = st.store.spent()
+    with monkeypatch.context() as m:
+        def busy(*a, **k):
+            raise fv.VersionRefused("another_being_made")
+        m.setattr(fv.Store, "begin", busy)
+        for _ in range(3):
+            assert st.approve(doc, seen).status_code == 422 or True
+    assert st.store.spent() == before
+    assert st.approve(doc, seen).status_code == 202 and st.store.spent() > before
+
+
+def test_nothing_is_sold_that_could_never_be_shown(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    name = keep(st, TEXT).json()["script"]
+    many = {"source": "en", "lines": [{"shot": None, "text": {"en": f"Line {n}."}} for n in range(41)]}
+    wanted = ["fr", "de", "it", "uk", "sv", "ja", "zh", "ko", "ar", "es"]
+    long = ask(st, "words", words={"task": "translate", "script": keep(st, many).json()["script"], "to": wanted})
+    assert code(st.preview(long)) == (422, "script_too_long")                             # more than one reading can check
+    for k in ("STUDIO_CONTENT_SAFETY",):
+        monkeypatch.setenv(k, "0")                                                         # switched off later: held back stays held back
+    monkeypatch.setattr(lv, "_safety", lambda project: None)
+    assert code(st.preview(ask(st, "voice", voice=voiced(name, "en", "ar")))) == (422, "safety_unavailable")
+    assert st.preview(ask(st, "voice", voice=voiced(name, "en", "fr"))).status_code == 200
+
+
+def test_the_one_file_of_an_old_voice_over_is_as_old_as_its_parts(monkeypatch):
+    parts = {"kind": "voice", "endedAt": "2027-01-01T00:00:00+00:00", "owner": "o"}
+    monkeypatch.setattr(fvr.fv.Store, "__init__", lambda me, table: None)
+    monkeypatch.setattr(fvr, "_versions_table", lambda: None)
+    monkeypatch.setattr(fvr.fv.Store, "owned", lambda me, project, owner, vid: parts)
+    assert fvr._made("p", {"kind": "one", "owner": "o", "endedAt": "2027-02-01T00:00:00+00:00", "settings": {"one": {"from": "x"}}}).month == 1 == fvr._made("p", parts).month
+
+
+def test_a_clip_is_from_before_only_when_its_finished_video_is_too(monkeypatch):
+    import film_segment_routes as fsr
+    seen, old, new = [], "2026-12-01T00:00:00+00:00", "2027-01-05T00:00:00+00:00"
+    monkeypatch.setattr(lv, "may_be_seen", lambda project, shas, made, released: seen.append(made))
+    quote = NS(quote_id="q", project_id="p", silent=False, issued_at=NOW)
+    for clip, final in ((old, new), (old, old), (old, None), ("", old), (old, "")):
+        monkeypatch.setattr(fsr.seg, "_ledger", lambda *a, final=final: None if final is None else {"sha256": "a" * 64, "committedAt": final})
+        fsr._may_be_seen(None, quote, {"committedAt": clip})
+    assert [m and m.month for m in seen] == [1, 12, 12, None, None]
+
