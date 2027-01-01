@@ -649,15 +649,15 @@ def test_an_answer_that_comes_after_all_still_counts(world, level, counts):  # n
 
 @pytest.mark.parametrize("arrives", [True, False])
 def test_an_answer_whose_record_is_not_proven_lets_nothing_pass(world, monkeypatch, arrives):  # noqa: F811
-    azure, real = Counted(), cs.Store._write
+    azure, real = Counted(), cs.Store._commit
 
-    def write(me, key, doc, etag):
-        if key.startswith(("outcome:", "late:")):
+    def commit(me, *writes):
+        if writes[0][0].startswith(("outcome:", "late:")):
             if arrives:
-                real(me, key, doc, etag)
+                real(me, *writes)
             raise cs.SafetyRefused("safety_unavailable")
-        return real(me, key, doc, etag)
-    monkeypatch.setattr(cs.Store, "_write", write)
+        return real(me, *writes)
+    monkeypatch.setattr(cs.Store, "_commit", commit)
     if arrives:
         once(world, azure, "a kite")                         # the answer to the write was lost; it is found there word for word
     else:
@@ -747,7 +747,7 @@ def test_the_evidence_of_a_file_names_what_was_found_in_each_part(world):  # noq
                    client=NS(image=lambda data: {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": level}))
         return world.store.verdict("p", sha)["evidence"]["sha256"]
     first = sum_of("a" * 64, 0)
-    world.store.keep("p", NS(kind="image", sha=cs.sha256(b"framea").hexdigest()), {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 2})
+    world.store.keep("p", cs.Item("frame", 1, b"framea"), {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 2})
     world.store.verdict("p", "a" * 64)
     assert cs.look_at("c" * 64, [(0, b"framea")], None, 1, None, project="p", store=world.store, conf=world.conf, listen=lambda *a: "", client=NS(image=lambda d: pytest.fail("known")))
     assert world.store.verdict("p", "c" * 64)["evidence"]["sha256"] != first                 # the same picture with another level is other evidence

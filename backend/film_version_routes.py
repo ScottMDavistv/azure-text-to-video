@@ -623,7 +623,7 @@ async def check_film(project_id: UUID, request: Request):
             return answer("before")
         if v is not None and _copies_of(v):
             _copied(checks, pid, v)
-            if all(checks.verdict(pid, f[2]) is not None for f in _copies_of(v)):       # only then every part has a final one
+            if all((s := checks.verdict(pid, f[2])) is not None and safety.final(s) for f in _copies_of(v)):       # only then every part has a final one
                 files = _copies_of(v) if v["kind"] == "one" else [*files, *_copies_of(v)]
         seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
         held = [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]

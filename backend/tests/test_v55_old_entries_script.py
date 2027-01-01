@@ -422,10 +422,15 @@ def test_a_run_of_an_old_job_or_a_changed_role_stops_the_next_change(run):
         assert code != 0 and same["writes"] == [] and "from the reviewed plan" in said
 
 
+def flat(said):
+    """PowerShell breaks a long message where its window ends, with colors and a bar at each new line."""
+    return " ".join(re.sub(r"\n\s*\|", " ", re.sub(r"\x1b\[[0-9;]*m", "", said)).split())
+
+
 def test_a_list_of_runs_that_hides_our_own_run_proves_nothing_and_stops(run):
     assert run(state(), "rights")[0] == 0
     code, same, said = run.apply({**state(), "hides": True}, "rights", run.file("rights", "plan"))
-    assert code != 0 and same["writes"] == [] and "does not show the run that was just started" in said
+    assert code != 0 and same["writes"] == [] and "does not show the run that was just started" in flat(said)
 
 
 def test_a_receipt_about_other_entries_or_another_first_step_does_not_count(run):
