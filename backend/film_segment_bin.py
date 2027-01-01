@@ -8,6 +8,9 @@ It reads no video and no prompt, has no Fal key, no ledger access and no vault. 
 version, a record or a receipt. ``STUDIO_SEGMENT_BIN``: "delete" deletes; anything else, also nothing, only says how many it
 would delete. Every report holds counts and IDs, never an address.
 
+To delete it also needs the library's own setting, ``STUDIO_SEGMENT_LIBRARY``, on, here as in the API. Without the library
+nothing keeps a clip in the bin out of a new plan, so the job then refuses. Switching the library off means: here first.
+
 30 days are far longer than any plan can live that was approved before the clip went into the bin; while it is there, no
 new plan can take it (``film_segments.without_binned``). So this job needs to ask nobody whether a clip is still in use.
 """
@@ -33,6 +36,8 @@ def validate(env):
             raise ValueError("missing setting " + name)
     if not fv.CONTAINER.fullmatch(env["STUDIO_FILMS_CONTAINER"]) or not fv._uuid(env["STUDIO_FINISHING_PROJECT"]):
         raise ValueError("a setting is not valid")
+    if env.get("STUDIO_SEGMENT_BIN") == "delete" and not seg.on(env):
+        raise ValueError("nothing is deleted while the library is off")
 
 
 def over(doc, stamp, now):
