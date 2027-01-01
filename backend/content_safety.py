@@ -333,23 +333,26 @@ class Store:
                 return
         raise SafetyRefused("safety_unavailable")
 
-    def still_admitted(self, work, *, about=None, send=None):
-        """The last look before one paid request. Without a row of ``admit`` for exactly this work nothing is sent. Nothing found since:
-        nothing more is read. Otherwise every decision is read again: a stricter one refuses, a mild one does not. Writes nothing.
-        ``send``: the digest of what is about to be sent, where the approval named it."""
-        doc, _ = self._read(f"admitted:{POLICY}:{work}")
+    def still_admitted(self, *works, about=None, send=None):
+        """The last look before one paid request. ``works``: every admission that belongs to it, judged together against one state of
+        the list of ``again``. Without a row of ``admit`` for exactly each of them nothing is sent. Nothing found since any of them: nothing more is read.
+        Otherwise every decision of all of them is read again between two equal readings of that list: a stricter one refuses, a
+        mild one does not. Writes nothing and asks nobody. ``send``: the digest of what is about to be sent, where the approval named it."""
         try:
-            if doc["work"] != work or (about is not None and doc["about"] != about) or (send is not None and send not in doc["sends"]) or not doc["items"]:
-                raise SafetyRefused("content_unchecked")
-            project, items = doc["project"], [Known({"t": "text", "i": "image"}[one[0]], one[1:]) for one in doc["items"]]
+            docs = [self._read(f"admitted:{POLICY}:{work}")[0] for work in works]
+            for doc, work in zip(docs, works, strict=True):
+                if doc["work"] != work or (about is not None and doc["about"] != about) or (send is not None and send not in doc["sends"]) or not doc["items"]:
+                    raise SafetyRefused("content_unchecked")
+            (project,) = {doc["project"] for doc in docs}
+            items = [Known({"t": "text", "i": "image"}[one[0]], one[1:]) for one in sorted({one for doc in docs for one in doc["items"]})]
             for _ in range(8):
                 before = self.again(project)[0]
-                if sum(before.values()) == doc["again"]:
+                if all(sum(before.values()) == doc["again"] for doc in docs):
                     return
                 self._judge(project, items)
                 if self.again(project)[0] == before:
                     return
-        except (KeyError, TypeError):                                # no row, or one that does not agree with itself
+        except (KeyError, TypeError, ValueError):                    # no row, one that does not agree with itself, or of two projects
             raise SafetyRefused("content_unchecked") from None
         raise SafetyRefused("safety_unavailable")
 

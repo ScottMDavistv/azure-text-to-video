@@ -42,11 +42,21 @@ def films(s, monkeypatch):
     return c
 
 
+def installed(table):
+    """Every install begins with a Stop of the voice services, which writes the project's budget row; then Start."""
+    import film_versions as fv
+    store = fv.Store(table)
+    store.stop(PROJECT)
+    store.start(PROJECT)
+
+
 @pytest.fixture
 def lib(studio, monkeypatch):  # noqa: F811
     st = studio
     st.films = films(st.s, monkeypatch)
     monkeypatch.setenv(seg.SETTING, "1")
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
+    installed(st.table)
     import film_segment_routes as fsr
     monkeypatch.setattr(fsr, "datetime", st.s.time)
     monkeypatch.setattr(fsr, "_bin", lambda: seg.Bin(st.table, clock=st.s.clock))
@@ -280,11 +290,12 @@ def test_a_plan_that_the_ledger_never_heard_of_frees_the_clip_only_by_the_ledger
     asked = get(st, f"/{st.quote_id}/1/uses").json()
     assert not asked["in_use"] and client.read("approval", {"key": "approval:" + gone}).code == "not_found"              # the question alone closes nothing
     with monkeypatch.context() as m:
-        m.setattr(ls, "cancel", lambda *a, **k: {"state": "cancel_pending_confirmation"})    # no clear answer of the ledger
-        assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": asked["confirm"]})) == (409, "segment_in_use")
-        m.setattr(ls, "cancel", lambda *a, **k: (_ for _ in ()).throw(ls.StudioHeld("ledger_unavailable")))
+        m.setattr(ls, "cancel", lambda *a, **k: pytest.fail("the general cancel also stops approved work"))
+        m.setattr(ls, "close_if_never_approved", lambda *a, **k: (_ for _ in ()).throw(ls.StudioHeld("ledger_unavailable")))
         assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": asked["confirm"]})) == (503, "segments_unavailable")
-    assert clips(st)[0]["state"] == "saved" and binned(st).status_code == 200
+    assert clips(st)[0]["state"] == "saved"
+    monkeypatch.setattr(ls, "cancel", lambda *a, **k: pytest.fail("the general cancel also stops approved work"))
+    assert binned(st).status_code == 200
     closed = client.read("approval", {"key": "approval:" + gone}).result
     assert closed["state"] == "cancelled" and closed["lane"] == "" and closed["maxChargeNano"] == "0"                     # for good; a late approval is refused by it
 
@@ -319,19 +330,19 @@ def test_a_lost_setting_overlooks_no_mark(lib, monkeypatch, state, setting):
     assert code(st.s.build(q, hold)) == (422, "redo_base_unavailable")                                                # and no approval of an old one
 
 
-def test_off_and_never_used_one_row_is_asked_for_and_none_is_written(lib, monkeypatch):
+def test_off_and_never_used_two_rows_are_asked_for_and_none_is_written(lib, monkeypatch):
     st = lib
     monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
     monkeypatch.delenv(seg.SETTING)
     asked, real = [], type(st.table).get_entity
 
     def get_entity(*a, **k):
-        asked.append(k.get("row_key")) if k.get("partition_key") == seg.PARTITION else None
+        asked.append(k.get("row_key")) if k.get("row_key") in (seg.LIBRARY, "budget:" + PROJECT) else None
         return real(st.table, *a, **k)
     monkeypatch.setattr(st.table, "get_entity", get_entity)
     q = st.s.redo(st.quote_id, {2: "synthetic again"})
     assert q.status_code == 201 and st.s.build(q.json(), st.s.preview(q.json()).json()).status_code == 200
-    assert set(asked) == {seg.LIBRARY} and not [k for k in st.table.rows if k[0] == seg.PARTITION]
+    assert set(asked) == {seg.LIBRARY, "budget:" + PROJECT} and not [k for k in st.table.rows if k[0] == seg.PARTITION]
 
 
 def test_when_nobody_knows_whether_marks_count_there_is_no_new_plan(lib, monkeypatch):
@@ -453,4 +464,86 @@ def test_without_the_table_nobody_may_say_that_no_clip_was_ever_in_the_bin(setti
     """A lost table setting is no proof that the library was never used: a plan that wants a saved clip is refused."""
     env = {} if setting is None else {seg.SETTING: setting}
     with pytest.raises(seg.SegmentUncertain):
-        seg.marks_count(env, lambda: pytest.fail("there is no table to ask"))
+        seg.marks_count(env, lambda: pytest.fail("there is no table to ask"), PROJECT)
+
+
+def test_an_approval_at_the_very_moment_of_the_bins_question_is_never_cancelled(lib, monkeypatch):
+    """Review V12, round 3, HIGH 3. The ledger did not know the plan when it was asked, and then the approval arrives first."""
+    import ledger_studio as ls
+    st = lib
+    st.s.redo(st.quote_id, {2: "synthetic again"})
+    q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
+    hold = st.s.preview(q).json()
+    real, seen_ = ls.close_if_never_approved, []
+    client = st.s.client(syn.ROLE_API)
+    key = {"key": "approval:" + q["quote_id"]}
+
+    def late(c, plan):
+        assert plan == q["quote_id"] and client.read("approval", key).code == "not_found"
+        with monkeypatch.context() as m:
+            m.setattr(seg, "marks_count", lambda *a: False)              # its clips were held before; only the approval itself is late
+            assert st.s.build(q, hold).status_code == 200
+        seen_.append(real(c, plan))
+        return seen_[-1]
+    monkeypatch.setattr(ls, "close_if_never_approved", late)
+    monkeypatch.setattr(ls, "cancel", lambda *a, **k: pytest.fail("the general cancel also stops approved work"))
+    now = datetime.now().astimezone()
+    with_past = {q["quote_id"]: (now - timedelta(hours=2)).isoformat()}
+    seg.settle(client, with_past, now)
+    assert seen_ == [False]
+    a = client.read("approval", key).result
+    assert a["state"] != "cancelled" and a.get("tombstone") is not True
+    clip = seg.receipt(client, PROJECT, st.quote_id, 1)
+    assert seg.uses(st.s.quotes, client, PROJECT, "o", st.quote_id, 1, clip, now, {}, with_past)[1] is True        # the clip stays held
+
+
+class Says:
+    """The table of the library with one answer of its own."""
+
+    def __init__(self, table, answer):
+        self.table, self.answer = table, answer
+
+    def __getattr__(self, name):
+        return getattr(self.table, name)
+
+    def get_entity(self, partition_key=None, row_key=None, **k):
+        from azure.core.exceptions import ResourceNotFoundError
+        if partition_key == seg.PARTITION:
+            no = ResourceNotFoundError("404")
+            if self.answer is not None:
+                no.error_code = self.answer
+            raise no
+        return self.table.get_entity(partition_key=partition_key, row_key=row_key, **k)
+
+
+@pytest.mark.parametrize("setting", ["1", "closed", None])
+@pytest.mark.parametrize("answer", ["TableNotFound", "AccountNotFound", "", None])
+def test_only_the_tables_own_word_for_a_missing_row_says_that_there_is_none(lib, answer, setting):
+    """Review V12, round 3, HIGH 4: a missing table answers 404 as well."""
+    env = {"STUDIO_VERSIONS_TABLE": "synthetic", **({seg.SETTING: setting} if setting else {})}
+    table = Says(lib.table, answer)
+    with pytest.raises(seg.SegmentUncertain):
+        seg.marks_count(env, lambda: table, PROJECT)
+    with pytest.raises(seg.SegmentUncertain):
+        seg.Bin(table).read(lib.quote_id, 1)
+
+
+def test_azures_own_answers_are_told_apart(lib):
+    from azure.data.tables import TableErrorCode
+    for word, known in ((TableErrorCode.RESOURCE_NOT_FOUND, True), (TableErrorCode.ENTITY_NOT_FOUND, True), (TableErrorCode.TABLE_NOT_FOUND, False)):
+        assert seg.no_such_row(type("E", (), {"error_code": word})()) is known
+    env = {"STUDIO_VERSIONS_TABLE": "synthetic"}
+    for word in ("ResourceNotFound", "EntityNotFound"):
+        assert seg.marks_count(env, lambda: Says(lib.table, word), PROJECT) is False
+
+
+@pytest.mark.parametrize("setting", ["1", "closed", None])
+def test_an_empty_or_another_table_is_no_proof_and_gets_no_mark(lib, setting):
+    env = {"STUDIO_VERSIONS_TABLE": "another", **({seg.SETTING: setting} if setting else {})}
+    empty = type(lib.table)()
+    for table, project in ((empty, PROJECT), (lib.table, "00000000-0000-4000-8000-0000000000ff")):
+        with pytest.raises(seg.SegmentUncertain):
+            seg.marks_count(env, lambda: table, project)
+    with pytest.raises(seg.SegmentUncertain):
+        seg.Bin(empty).activate(PROJECT, "o")
+    assert not empty.rows

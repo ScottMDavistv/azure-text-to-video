@@ -223,11 +223,17 @@ class SyntheticStudio:
                      "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}.items():
             p.setenv(k, v)
         import film_version_routes
+        import film_versions
         self.versions = MemTable()
         for k, v in FINISHING_ENV.items():
             p.setenv(k, v)
         p.setenv("STUDIO_FINISHING_PRICES_READ", self.clock().date().isoformat())
         p.setenv("STUDIO_VERSIONS_TABLE", "FilmVersions")       # 5.5: an empty table is the proof that no content check was ever used
+        # every install begins with a Stop of the voice services, which writes the project's budget row. The saved clips (R220, review
+        # V12) take that row as the proof that this is the right table
+        store = film_versions.Store(self.versions)
+        store.stop(PROJECT)
+        store.start(PROJECT)
         p.setattr(film_version_routes, "_versions_table", lambda: self.versions)
         store = api_world.World(self.root, p)
         self.container = store.container

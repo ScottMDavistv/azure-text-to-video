@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import ledger_identity
-from fal_capacity_ledger import ROLE_SETTLE
+from fal_capacity_ledger import ROLE_ADOPT_LONG, ROLE_SETTLE
 from r53_synthetic import OWNER_H, PROJECT
 from test_r54_part3 import make, studio  # noqa: F401
 import finishing_job_main as job
@@ -117,17 +117,61 @@ def test_the_api_answers_a_stranger_as_the_plan_expects(st, monkeypatch):
 
 
 def test_whether_an_api_without_the_bin_may_come_back(st):
-    if "film_segments" not in __import__("sys").modules and not (Path(job.__file__).parent / "film_segments.py").exists():
+    """Review V12, round 3, HIGH 4: an empty bin is not enough. The plans that hold clips count too, and the table must be the right one."""
+    if "film_segments" not in sys.modules and not (Path(job.__file__).parent / "film_segments.py").exists():
         pytest.skip("5.4.4 has no bin")
     import film_segments as seg
+    assert ask("bin")[1] == 1                                                                # a table without this project's own row proves nothing
+    store, rows = fv.Store(st.table), seg.Bin(st.table)
+    store.stop(PROJECT)
     got, code = ask("bin")
-    assert code == 0 and (got["active"], got["binned"], got["safe"]) == (False, 0, True), got
+    assert code == 0 and (got["active"], got["binned"], got["empty"], got["plans"]) == (False, 0, True, []), got
+    none = ask("holds", "money")[0]
+    assert none["over"] is True and none["plansSha256"] == got["plansSha256"]
+    quote, plan = "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-00000000000d"
     clip = {"blobKey": "k", "blobEtag": "e", "bindId": "b", "sizeBytes": 1, "sha256": "0" * 64}
-    seg.Bin(st.table).put(PROJECT, "o", "00000000-0000-4000-8000-000000000003", 1, clip)
+    rows.put(PROJECT, "o", quote, 1, clip)
     got, code = ask("bin")
-    assert code == 0 and (got["active"], got["binned"], got["safe"]) == (True, 1, False)
-    seg.Bin(st.table).back(PROJECT, "o", "00000000-0000-4000-8000-000000000003", 1)
-    assert ask("bin")[0]["safe"] is True
+    assert code == 0 and (got["active"], got["binned"], got["empty"]) == (True, 1, False)
+    rows.back(PROJECT, "o", quote, 1)
+    slot = SimpleNamespace(quote_id=quote, position=1, bind_id="b", blob_etag="e", size_bytes=1, sha256="0" * 64)
+    rows.reserve(PROJECT, "o", slot, plan, st.s.clock().isoformat())
+    got, code = ask("bin")
+    assert code == 0 and got["empty"] is True and got["plans"] == [plan]
+    held, code = ask("holds", "money", plan)
+    assert code == 0 and (held["unknown"], held["over"]) == (1, False) and held["plansSha256"] == got["plansSha256"]      # on its way, perhaps: no
+    assert ask("holds", "money")[0]["plansSha256"] != got["plansSha256"]                                       # a shorter list does not fit
+    from fal_capacity_ledger import ROLE_API
+    from ledger_studio import close_if_never_approved
+    assert close_if_never_approved(st.s.client(ROLE_API), plan) is True
+    held, code = ask("holds", "money", plan)
+    assert code == 0 and (held["closed"], held["over"]) == (1, True)
+    del st.table.rows[(seg.PARTITION, seg.LIBRARY)]
+    assert ask("bin")[1] == 1                                                                # marks without the lasting row
+
+
+def test_a_plan_at_work_or_a_wrong_list_is_no_way_back(st, monkeypatch):
+    """The first film's own plan: approved and at work, and one that is finished."""
+    if not (Path(job.__file__).parent / "film_segments.py").exists():
+        pytest.skip("5.4.4 has no bin")
+    fv.Store(st.table).stop(PROJECT)
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
+    q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
+    assert st.s.build(q, st.s.preview(q).json()).status_code == 200
+    got, code = ask("holds", "money", q["quote_id"])
+    assert code == 0 and (got["open"], got["over"]) == (1, False)
+    got, code = ask("holds", "money", st.quote_id)
+    assert code == 0 and (got["complete"], got["over"]) == (1, True)
+    with monkeypatch.context() as m:
+        m.setattr(ledger_identity, "connect", lambda env: st.s.client(ROLE_ADOPT_LONG))               # the clip job's own identity
+        files, code = ask("holds", "files", q["quote_id"], st.quote_id)
+        assert code == 0 and files["joined"] == 1 and files["plansSha256"] == ask("holds", "files", st.quote_id, q["quote_id"])[0]["plansSha256"]
+        assert ask("holds", "money", st.quote_id, "00000000-0000-4000-8000-00000000000d")[0]["over"] is False
+    assert ask("holds", "files", st.quote_id)[1] == 1                                          # settlement may not read a receipt: no answer, never a zero
+    assert ask("holds", "both", st.quote_id)[1] == 1
+    for wrong in (["x"], [st.quote_id, st.quote_id], [st.quote_id.upper() + "A"]):
+        got, code = ask("holds", "money", *wrong)
+        assert code == 1 and "over" not in got
 
 
 def test_the_content_checks_settings_are_tried_with_one_harmless_sentence(st, monkeypatch):

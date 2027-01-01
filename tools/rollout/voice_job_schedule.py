@@ -13,7 +13,7 @@ Exit 0 = yes or OK, 2 = no or HOLD, 3 = BACK; the reasons are printed.
   BACK   two runs at once, or a UTC day or the last 24 hours cost more than ADMIN allowed, even if only a part of them is known.
          Then the job goes back to 300 seconds: ``voice_job.ps1 -Back``.
   HOLD   the last 24 hours are not known without a gap: no list, an empty or a cut-off one, a gap between two lists, a run without an
-         end, a run that only the lasting log names, or no fresh look. Nothing is called within the limit then. If the next look does
+         end that is not at work in the last look, a run that only the lasting log names, or no fresh look. Nothing is called within the limit then. If the next look does
          not clear it, the job goes back to 300 seconds as well.
   OK     the last 24 hours are known whole, one run at a time, within the limit.
 Azure's list ends after about a hundred runs and has hidden new ones before. So each look also asks the lasting log which runs wrote
@@ -23,6 +23,7 @@ Why more than one number changes: Azure's queue rule counts hidden messages too 
 (after a Stop, or for a later try) would then start the job every minute for nothing.
 """
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ RUN_SECONDS, CPU, MEMORY = 900, 2, "4Gi"
 # Azure's list price for Container Apps, East US, active use: as in the design, section 3 C. Micro-dollars.
 CPU_SECOND, GIB_SECOND = 24, 3
 CEILING_CENTS = 1100                                            # ADMIN, Jan 1, 2027: $11 a day for a fault, in place of $5.18
+AT_WORK = ("Running", "Processing")                             # Azure's words for a run that has no end yet
 FRESH = timedelta(hours=1)                                      # a look is made every half hour
 USELESS_SECONDS = 60                                            # a start that finds the turn taken; measured at the install
 
@@ -105,7 +107,10 @@ def back(job):
 
 
 def _at(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+    """A moment in UTC that says that it is UTC. Without that word it could be this computer's own time."""
+    if type(text) is not str or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,7})?(Z|\+00:00)", text):
+        raise ValueError("a time is not given in UTC")
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 def overlaps(runs):
@@ -166,17 +171,18 @@ def verdict(looks, now):
         unseen = sorted({g for x in looks for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
         if unseen:
             hold.append(f"{len(unseen)} runs are in the lasting log and in no list, the first {unseen[0]}")
-        done = [r for r in runs if r.get("end")]
+        # a run at work has cost money until the last look, and was there beside every other one until then. Its end is known only if the
+        # last look itself still shows it at work, and not longer than a run may take
+        last = {r["name"] for x in looks if _at(x["at"]) == until for r in x["runs"]}
         begun = [r for r in runs if not r.get("end")]
-        if any(_at(r["start"]) < until - timedelta(seconds=2 * RUN_SECONDS) for r in begun):
+        if any(r["name"] not in last or r.get("status") not in AT_WORK or not timedelta(0) <= until - _at(r["start"]) <= timedelta(seconds=2 * RUN_SECONDS) for r in begun):
             hold.append("a run has no proven end")
+        done = [r if r.get("end") else {**r, "end": max(until, _at(r["start"])).isoformat()} for r in runs]
         back += [f"{a} and {b} ran at the same time" for a, b in overlaps(done)]
-        if len(begun) > 1:
-            back.append("two runs are at work at the same time")
         day = datetime(since.year, since.month, since.day, tzinfo=timezone.utc)
         while day <= until:
             end, cents = day + timedelta(days=1), cost(done, day, day + timedelta(days=1))
-            out["days"][day.date().isoformat()] = cents if since < day and end <= until and not unseen and not any(_at(r["start"]) < end for r in begun) else None
+            out["days"][day.date().isoformat()] = cents if since < day and end <= until and not hold else None
             if cents > CEILING_CENTS:
                 back.append(f"{day.date()} cost {cents / 100:.2f} dollars")
             day = end

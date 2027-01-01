@@ -238,11 +238,15 @@ def _also_in_english(spoken, script, services, check, more=lambda items: None):
     more(items)
 
 
+LOOK_LASTS = 20                                                     # seconds from the beginning of the last look to the request, as in the rendering job
+
+
 def _admitted(version, still):
     """(what is asked before every paid call, what names more items). 5.5 (V10, round 7): exactly this version was admitted with
     everything that goes into it, and nothing stricter was found since. A finding ends the version; no clear answer ends this run."""
     import content_safety as cs
-    work, about, also = f"version:{version['id']}", fv.settings_digest(version["kind"], version["base"], version["settings"]), []
+    work, about = f"version:{version['id']}", fv.settings_digest(version["kind"], version["base"], version["settings"])
+    works = [work]
 
     def ask(what, *a, **k):
         try:
@@ -253,13 +257,11 @@ def _admitted(version, still):
             raise TryAgain(str(refused)) from None
 
     def before():
-        ask(still.still_admitted, work, about=about)
-        if also:
-            ask(still.still_admitted, work + ":english", about=about)
+        ask(still.still_admitted, *works, about=about)           # all of it together, against one state of the evidence
 
     def more(items):                                             # the translations back into English were checked after the approval
         ask(still.admit, version["project"], work + ":english", about, [cs.Known(i.kind, i.sha, i) for i in items])
-        also.append(True)
+        works.append(work + ":english")
     return before, more
 
 
@@ -312,7 +314,15 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
     if units and services is None:
         raise TryAgain("services_off")
     admitted, more = _admitted(version, still) if units and still is not None else (lambda: None, lambda items: None)
-    called = services(fs.Meter(ends=deadline, before=lambda: (admitted(), check()), **units)) if units else None
+
+    def before():
+        """The last thing before the words leave: what is on record, then Stop and time. ``LOOK_LASTS`` after its beginning it proves nothing."""
+        looked = time.monotonic()
+        admitted()
+        check()
+        if time.monotonic() - looked > LOOK_LASTS:
+            raise TryAgain("content_unchecked")
+    called = services(fs.Meter(ends=deadline, before=before, **units)) if units else None
     if called is not None and fv.keeps(version):                     # 5.5 (R242): a finished sentence or answer is never paid for again
         called = finishing_kept.Kept(called, outputs, version, hold=hold, again=TryAgain, uncertain=WriteUncertain)
     room = fv.output_room(version["kind"], base, wanted)
