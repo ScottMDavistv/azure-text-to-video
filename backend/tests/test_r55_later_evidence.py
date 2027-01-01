@@ -1,5 +1,6 @@
 """Release 5.5, content safety: an answer that arrives after something already passed (V10, round 5). The first attempt was given up, the
 second one passed the file, and then the first one's answer is there after all. Nothing that passed with less may go on counting."""
+import json
 import sys as _sys
 from pathlib import Path as _Path
 
@@ -8,7 +9,8 @@ _sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))      
 import pytest
 
 import content_safety as cs
-from test_r54_part2 import vid
+import long_video_routes as lv
+from test_r54_part2 import OWNER_H, vid
 from test_r54_part3 import TEXT, ask, keep, make, studio, voiced  # noqa: F401
 from test_r55_finished_safety import on, state  # noqa: F401
 from test_r55_content_safety import SAFE, refused, world  # noqa: F401
@@ -27,6 +29,14 @@ class Azure:
         self.asked.append(data)
         return BAD if data in self.bad else SAFE
     text = image = _ask
+
+
+def rows(w, what):
+    return {k[1]: json.loads(v["doc"]) for k, v in w.store.t.rows.items() if k[1].startswith(what + ":")}
+
+
+def project_of(st):
+    return st.url("").split("/")[2]
 
 
 def look(w, azure, listen=lambda *a: "", sound=None, language=None, sha=SHA, **kw):
@@ -158,14 +168,105 @@ def test_what_comes_while_a_file_is_worked_out_leaves_it_open(world, monkeypatch
     assert not release and seen(world) == "content_not_checked" and look(world, azure) == cs.REFUSED
 
 
-def test_other_files_are_not_touched_and_a_full_list_records_nothing_silently(world, monkeypatch):  # noqa: F811
+def other(w, azure):
+    return cs.look_at("b" * 64, [(0, b"three")], None, 1, None, project="p", store=w.store, client=azure, conf=w.conf, listen=lambda *a: "")
+
+
+def test_files_made_from_other_parts_are_not_touched(world):  # noqa: F811
     azure, item = Azure(), cs.Item("frame", 1, b"one")
-    cs.look_at("b" * 64, [(0, b"three")], None, 1, None, project="p", store=world.store, client=azure, conf=world.conf, listen=lambda *a: "")
-    overtaken(world, item.marks[0], SAFE, item, lambda: look(world, azure))
+    overtaken(world, item.marks[0], SAFE, item, lambda: (other(world, azure), look(world, azure)))
     world.store.may_be_seen("p", ["b" * 64])
-    monkeypatch.setattr(cs, "MOST_AGAIN", 1)
-    with pytest.raises(cs.SafetyRefused):
-        world.store._named_again("p", ["image:" + "9" * 64])
+
+
+@pytest.mark.parametrize("answer,ends", [(BAD, cs.REFUSED), (SAFE, cs.PASSED)])
+def test_a_full_list_holds_everything_until_it_was_worked_out_again(world, monkeypatch, answer, ends):  # noqa: F811
+    """V10, round 6: what the list can no longer name must not stay eligible. Nobody is asked or paid again."""
+    azure, item = Azure(), cs.Item("frame", 1, b"one")
+    monkeypatch.setattr(cs, "MOST_AGAIN", 0)
+
+    def then():
+        assert (other(world, azure), look(world, azure)) == (cs.PASSED, cs.PASSED) and world.store.copied("p", COPY, [SHA])
+    overtaken(world, item.marks[0], answer, None, then)
+    asked, spent = len(azure.asked), world.store.spent()
+    assert len(rows(world, "late")) == 1 and seen(world) == seen(world, COPY) == seen(world, "b" * 64) == "content_not_checked"
+    assert world.store.known("p", item) == (answer, True)                                    # a decision is joined with it at once
+    assert look(world, azure) == ends and other(world, azure) == cs.PASSED and (len(azure.asked), world.store.spent()) == (asked, spent)
+    world.store.may_be_seen("p", ["b" * 64])
+    assert ends == cs.REFUSED or world.store.may_be_seen("p", [SHA]) is None
+    world.store._commit(world.store._named_again("p", ["image:" + "9" * 64]))                 # and again, each time
+    assert seen(world, "b" * 64) == "content_not_checked"
+
+
+# ------------------------------------------------------------------ before paid work (V10, round 6)
+def test_a_check_that_began_earlier_never_passes_what_was_refused_meanwhile(world):  # noqa: F811
+    first, second = cs.Item("shot", 1, "a kite"), cs.Item("shot", 2, "a boat")
+
+    class Slow(Azure):
+        def text(self, data):
+            if data == "a boat":                                     # while this is asked, something worse is recorded about the first one
+                world.store.keep("p", first, BAD)
+            return super().text(data)
+    azure = Slow()
+
+    cs.check([first], project="p", store=world.store, client=azure, conf=world.conf)
+    assert refused(lambda: cs.check([first, second], project="p", store=world.store, client=azure, conf=world.conf))[0] == "content_refused"
+
+
+def test_what_is_admitted_is_what_is_on_record_at_that_moment(world, monkeypatch):  # noqa: F811
+    store, item = world.store, cs.Item("shot", 1, "a kite")
+    assert refused(lambda: store.admit("p", "film:1", "d", [item]))[0] == "content_unchecked"
+    cs.check([item], project="p", store=store, client=Azure(), conf=world.conf)
+    store.admit("p", "film:1", "d", [item])
+    (first,) = rows(world, "admitted").values()
+    assert first["about"] == "d" and first["parts"] == 1
+    real = cs.Store._commit
+
+    def lands_first(me, *writes):                                    # something stricter is written between the last read and this write
+        if writes[0][0].startswith("admitted:"):
+            monkeypatch.setattr(cs.Store, "_commit", real)
+            store.keep("p", item, {**SAFE, "Violence": 4})
+        return real(me, *writes)
+    monkeypatch.setattr(cs.Store, "_commit", lands_first)
+    why, where = refused(lambda: store.admit("p", "film:2", "d", [item]))
+    assert why == "content_refused" and where[0]["category"] == "violence" and len(rows(world, "admitted")) == 1
+    store.release_item("p", "text", item.sha, who="ADMIN", reason="a storm at sea")
+    store.admit("p", "film:2", "d", [item])
+    assert len({r["sha256"] for r in rows(world, "admitted").values()}) == 2
+
+
+def test_a_video_is_not_approved_when_a_finding_lands_after_its_check(on, monkeypatch):  # noqa: F811
+    import ledger_studio
+    st, s = on, on.s
+    q, posts, money = s.quote(), s.fal.posts, s.money()
+    seen_ = s.preview(q).json()
+    item = next(i for i in cs.quote_items(lv._r184_quote(project_of(st), OWNER_H["Authorization"], q["quote_id"]), None) if i.field == "shot")
+    real = ledger_studio.check_references
+
+    def late(*a):                                                    # after the check, among the last steps before the approval
+        st.store.keep(project_of(st), item, {**SAFE, "Violence": 4})
+        return real(*a)
+    with monkeypatch.context() as m:
+        m.setattr(ledger_studio, "check_references", late)
+        got = s.build(q, seen_)
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "content_refused" and got.json()["detail"]["where"][0]["category"] == "violence"
+    assert s.fal.posts == posts and s.money() == money and not rows(st, "admitted")
+
+
+def test_a_voice_over_is_not_approved_when_a_finding_lands_after_its_check(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en"))
+    shown, real = st.preview(doc).json(), lv.set_aside
+    item = cs.Item("line", 1, TEXT["lines"][0]["text"]["en"], "en")
+
+    def late(*a, **k):
+        st.store.keep(project_of(st), item, {**SAFE, "Violence": 4})
+        return real(*a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(lv, "set_aside", late)
+        got = st.approve(doc, shown)
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "content_refused" and not any("version" in k for k in rows(st, "admitted"))
 
 
 def test_a_result_without_its_list_of_parts_does_not_count_once_something_came_later(world):  # noqa: F811

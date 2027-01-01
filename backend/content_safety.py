@@ -64,7 +64,8 @@ class NoAnswer(Exception):
 MOST_TRIES = 2                                                  # the first and one more; every one counts, whatever Azure answered (ADMIN, January 1, 2027)
 GIVEN_UP = timedelta(minutes=10)                                # no call waits longer than a minute; an attempt without an outcome after this belongs to a run that died
 PATIENCE = timedelta(minutes=30)                                # a part of a finished file gets its second attempt not sooner, so one outage cannot use up both
-MOST_AGAIN = 250                                                # parts of one project that ever got a second answer; one row holds no more
+MOST_AGAIN = 250                                                # parts of one project that ever got a second answer; one row names no more
+FULL = "full"                                                   # stands for every part that the row could not name
 MOST_WORDS = 20_000                                             # of one transcript, in characters: one row holds no more
 
 
@@ -274,7 +275,7 @@ class Store:
         """``found`` with every answer that came later about one of ``marks``: the higher level of each category."""
         again = self.again(project)[0] if again is None else again
         for mark in marks if again else ():
-            if mark in again:
+            if mark in again or FULL in again:
                 more = self.answer(project, tuple(mark.split(":")))[0]
                 found = found if more is None else {c: max(found[c], more[c]) for c in CATEGORIES}
         return found
@@ -287,13 +288,39 @@ class Store:
         return (doc["marks"] if doc is not None else {}), etag
 
     def _named_again(self, project, marks):
-        """The write that names ``marks`` in that list. A full list takes no more: then the answer cannot be recorded, and the check
-        says "not available" instead of forgetting one."""
+        """The write that names ``marks`` in that list. A full list names no more; it counts under ``FULL`` instead, and then it stands for
+        every part of the project: each finished file is open until it was worked out again, and each decision is joined with
+        all its answers. That costs reads, never another paid question."""
         have, etag = self.again(project)
         new = {**have, **{m: have.get(m, 0) + 1 for m in marks}}
         if len(new) > MOST_AGAIN:
-            raise SafetyRefused("safety_unavailable")
+            new = {**have, **{m: have[m] + 1 for m in marks if m in have}, FULL: have.get(FULL, 0) + 1}
         return f"again:{project}:{POLICY}", {"project": project, "marks": new}, etag
+
+    def admit(self, project, work, about, items):
+        """Right before paid work is approved: everything that goes into it has passed or was released, by what is on record now and
+        not when its check began. One row keeps which work it was, ``about`` (its own digest) and the fingerprint of every decision.
+        That row and the unchanged list of ``again`` are one write, and whatever makes a decision stricter changes that list. So
+        nothing stricter was on record at the moment of this write; if something was, it is read again, and refuses."""
+        for _ in range(8):
+            again, etag = self.again(project)
+            refused, unchecked, rows = [], [], []
+            for item in items:
+                have = self.known(project, item, again)
+                free = have is not None and have[1] and overridable(have[0]) and self.item_released(project, item.kind, item.sha, have[0])
+                if have is not None and judged(have[0])[0] == REFUSED and not free:
+                    refused.append(_named(item, judged(have[0])[1]))
+                elif have is None or not have[1]:
+                    unchecked.append(_named(item))
+                else:
+                    rows.append(json.dumps([item.kind, item.sha, have[0], free], sort_keys=True))
+            if refused or unchecked:
+                raise SafetyRefused("content_refused" if refused else "content_unchecked", refused + unchecked, gap=bool(unchecked))
+            key = f"admitted:{project}:{POLICY}:{work}"
+            doc = {"project": project, "about": about, "parts": len(rows), "sha256": sha256("\n".join(sorted(rows)).encode()).hexdigest(), "at": self.clock().isoformat()}
+            if self._commit((key, doc, self._read(key)[1]), (f"again:{project}:{POLICY}", {"project": project, "marks": again}, etag)):
+                return
+        raise SafetyRefused("safety_unavailable")
 
     def _levels(self, project, kind, sha):
         """The levels when every part was checked, else None."""
@@ -542,7 +569,7 @@ class Store:
         made, _ = self._read(f"made-from:{project}:{POLICY}:{sha}")
         if made is None or made["id"] != doc["id"]:
             return False
-        return all(again.get(m, 0) <= doc["had"].get(m, 0) for m in made["marks"].split())
+        return all(again.get(m, 0) <= doc["had"].get(m, 0) for m in (FULL, *made["marks"].split()))
 
     def keep_verdict(self, project, sha, state, findings=(), *, whole=True, worst=None, evidence=None, marks=(), had=None, copies=()):
         """What was refused once stays refused, whoever was first and also after a pass; the highest levels count. Passed is
@@ -748,6 +775,18 @@ def check(items, *, project, store, client, conf, ask=True, passed=(), releases=
             some = [s for s in seen if s is not None]
             if some:
                 found[key] = store.keep(project, item, {c: max(s[c] for s in some) for c in CATEGORIES}, len(some) == len(seen))
+    for _ in range(8):                                           # what was found meanwhile, by whomever, counts here too
+        now = store.again(project)[0]
+        if now == again:
+            break
+        again = now
+        for item in items:
+            have = store.known(project, item, again)
+            key = (item.kind, item.sha)
+            if have is not None and key in found:
+                found[key] = ({c: max(found[key][0][c], have[0][c]) for c in CATEGORIES}, have[1])
+    else:
+        raise SafetyRefused("safety_unavailable")
     if levels_of is not None:
         levels_of.update(found)
     refused, unchecked = [], []
@@ -890,10 +929,12 @@ def _listen(sound, code, seconds, listen, *, project, store, conf, aside):
 
 
 class Known:
-    """Names one checked text or picture without its content."""
+    """Names one checked text or picture without its content; ``of``: the item, for where it stands."""
 
-    def __init__(self, kind, sha):
+    def __init__(self, kind, sha, of=None):
         self.kind, self.sha = kind, sha
+        if of is not None:
+            self.field, self.number, self.language = of.field, of.number, of.language
 
 
 def _within(more, have):
@@ -949,8 +990,8 @@ def look_at(sha, frames, sound, seconds, language, *, script=None, scene=None, a
     except NoAnswer:
         gap = True
     again = store.again(project)[0]                              # read before the answers: what comes after this makes the result open again
-    had = {m: again[m] for m in marks if m in again}
-    if not all(holds() for m, holds in used if m in had):
+    had = {m: again[m] for m in (FULL, *marks) if m in again}
+    if not all(holds() for m, holds in used if m in had or FULL in had):
         gap = True                                               # something came while this was worked out: not finished, and looked at again
     parts = sorted(json.dumps([kind, one, {c: found[c] for c in CATEGORIES}, whole], sort_keys=True) for (kind, one), (found, whole) in seen.items())      # what each part is, its four levels, and whether it was read whole
     return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings, whole=not gap, marks=marks, had=had,

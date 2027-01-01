@@ -151,10 +151,11 @@ def operation_id(quote_id, confirm):
     return "approve:" + quote_id + ":" + confirm[:16]
 
 
-def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None):
+def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None, last=lambda: None):
     """Stage every payload row, then the owner approve. A redo's reused clips (in ``container``) are checked
     again right before it, against the pins the owner approved: nothing is held for a video that could not be joined. Unknown -> read back ``op`` by the same
-    operation ID; never a refusal and never retried with a new token. Returns a status word."""
+    operation ID; never a refusal and never retried with a new token. ``last`` (5.5) comes after everything else, right before the
+    request; it may raise StudioHeld. Returns a status word."""
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
     op = operation_id(quote.quote_id, confirm)
@@ -169,7 +170,7 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
             owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
             quote_digest=wire["quote_digest"], endpoint=wire.get("endpoint"), operation_id=op,
             quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
-            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote)))
+            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote), last()))
     except StudioHeld as held:                       # a reused clip or a reference image: no approve was sent
         return _refused(client, quote.quote_id, str(held))
     except PayloadConflict:                          # another review's cutoff: nothing was approved here

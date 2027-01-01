@@ -812,14 +812,19 @@ def _safety(project_id):
 
 def safe(project_id, items):
     """Every one of these has passed the content check, or it is refused here. ``items``: a function, called only when the
-    check is on. Before a price can be approved and again at the approval: a decision that exists is only read."""
+    check is on. Before a price can be approved and again at the approval: a decision that exists is only read. Returns what
+    has to be called right before the approval itself, with the work's name and digest: ``Store.admit``."""
     import content_safety as cs
     on = _safety(project_id)
     if on is not None:
         store, client, conf = on
         if (began := cs.since(os.environ)) is not None:
             store.cutover(began)                                  # kept with the first paid work that was checked, whatever is set later
-        cs.check(items(), project=project_id, store=store, client=client, conf=conf)
+        some = items()
+        cs.check(some, project=project_id, store=store, client=client, conf=conf)
+        some = [cs.Known(i.kind, i.sha, i) for i in some]             # without the pictures' bytes
+        return lambda work, about: store.admit(project_id, work, about, some)
+    return lambda work, about: None
 
 
 def may_be_seen(project_id, shas, made_at, *, released=True):
@@ -909,7 +914,7 @@ def _safe_quote(project_id, quote):
                     raise cs.SafetyRefused("safety_unavailable")
                 return data
             return cs.quote_items(quote, picture, smaller_picture)
-    safe(project_id, items)
+    return safe(project_id, items)
 
 
 def _r184_call(fn):
@@ -1027,7 +1032,7 @@ async def _r184_approve(project_id, quote_id, request):
             if before is None:
                 raise
             return before
-        _safe_quote(project_id, quote)
+        sure, held = _safe_quote(project_id, quote), []
         set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
         import reference_images
@@ -1035,11 +1040,23 @@ async def _r184_approve(project_id, quote_id, request):
         import film_version_routes
         film_segments.reserve(os.environ, lambda: film_version_routes._versions_table(), quote)      # 5.5 (R220): from here on the bin cannot take a clip of this plan
         pictures = any(s.references for s in quote.shots)
+
+        def last():                                                  # the last thing before the approval is sent (V10, round 6)
+            from content_safety import SafetyRefused
+            try:
+                sure("film:" + quote.quote_id, quote.quote_digest)
+            except SafetyRefused as no:
+                held.append(no)
+                raise ledger_studio.StudioHeld(str(no)) from None
         try:
             with (_saved_videos() if quote.film is not None else nullcontext() as container,
                   _reference_container() if pictures else nullcontext() as images):
                 return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
-                                             owner_token=token, container=container, images=images)
+                                             owner_token=token, container=container, images=images, last=last)
+        except ledger_studio.StudioHeld:
+            if held:                                                 # with what was found; the ledger has closed the plan's request meanwhile
+                raise held[0] from None
+            raise
         except reference_images.ReferenceRefused as refused:                 # not set up: nothing was asked for
             raise _image_problem(refused) from None
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
