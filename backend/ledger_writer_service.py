@@ -626,7 +626,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=F
                 raise BadRequest("arguments")            # v3 §7: every owner command has a receipt
             caller.execution_id = execution_id
             call = getattr(ledger, name)
-            challenge_context = diag.CHALLENGE.set(args.get("challenge_id"))
+            challenge_context, replay_context = diag.CHALLENGE.set(args.get("challenge_id")), diag.REPLAYED.set(False)
             fields = {"command": name, "approval_id": args.get("approval_id"), "attempt_id": args.get("attempt_key"),
                       "item_id": args.get("item_key")}
             try:
@@ -651,18 +651,23 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=F
                 diag.emit("writer_command", outcome="unavailable", reason="storage_unavailable", **fields)
                 raise
             else:
+                outcome = "replayed" if diag.REPLAYED.get() else "committed"        # R249: what was saved, in one word
                 if type(result) is dict:
                     if name == "approve" and type(result.get("maxChargeNano")) is int:
-                        fields["max_charge_nano"] = result["maxChargeNano"]
+                        fields["max_charge_nano"] = fields["hold_nano"] = result["maxChargeNano"]
+                    if name == "publish_evidence" and result.get("faults"):
+                        outcome, fields["reason"] = "rejected", "evidence_conflict"     # none of the batch; both stops are set
                     if name == "mark_sending":
                         fields["authorization_issued"] = "authorization" in result
                         fields["reason"] = result.get("reason")
+                        outcome = "committed" if "authorization" in result else "declined" if result.get("reason") else "replayed"
                     if name == "create_intent":
                         fields["attempt_id"] = result.get("attempt")
-                diag.emit("writer_command", outcome="committed", **fields)
+                diag.emit("writer_command", outcome=outcome, **fields)
                 return reply(200, {"result": result})
             finally:
                 diag.CHALLENGE.reset(challenge_context)
+                diag.REPLAYED.reset(replay_context)
         kind = "stop" if name in STOP_COMMANDS else "control" if name in CONTROL_COMMANDS else "general"
         trace = diag.TRACE.set(diag.request_id(request.scope.get("headers", [])))
         started = time.monotonic()
@@ -732,6 +737,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=F
         try:
             response = await off_loop("general", run)
             diag.emit("writer_command", command=kind, stage="read_response", status=response.status_code,
+                      outcome="read_ok" if response.status_code == 200 else "refused" if response.status_code < 500 else "unavailable",
                       elapsed_ms=int((time.monotonic()-started)*1000))
             return response
         finally:

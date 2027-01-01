@@ -205,6 +205,7 @@ class _Claim:
     def __init__(self, store, owner, clock):
         self.store, self.owner, self.clock = store, owner, clock
         self.etag, self.state, self.writer_claim = None, None, None
+        self.generation = None           # the first generation this run works on (for the log)
 
     def take(self, current, etag):
         now = self.clock()
@@ -335,14 +336,16 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     finally:
         released = claim.release()
     report["claim_release"] = released
+    finished = code == 0
     if released == "unconfirmed" and code == 0:
         code = 2                                       # the next tick would skip on a claim we could not release
         report["halted"] = "claim release unconfirmed"
     if code != 0:
         # Report the abandoned generation if one was acquired; never fabricate a tick receipt.
         state_snapshot = claim.state if isinstance(claim.state, dict) else {}
-        diag.emit("collector_tick", outcome="halted", epoch=state_snapshot.get("epoch"),
-                  generation=state_snapshot.get("nextGen"), claim=claim.writer_claim)
+        # R249: the run's own generation, not the next one, and whether only giving back the claim failed
+        diag.emit("collector_tick", outcome="halted", stage="claim_release" if finished else None, epoch=state_snapshot.get("epoch"),
+                  generation=claim.generation or state_snapshot.get("nextGen"), claim=claim.writer_claim, tick_committed=finished)
     return _halt(out, report, code=code)
 
 
@@ -360,6 +363,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             epoch = start(client, claim.writer_claim)
             claim.write(epoch=epoch, nextGen=1, inFlight=False)
         epoch, next_gen = claim.state["epoch"], claim.state["nextGen"]
+        claim.generation = next_gen
         if hasattr(source, "context") and env.get("LEDGER_PROTOCOL", "3") == "3":
             # v3: the freeze / baseline windows for corr and recon rows; unknown -> none published
             from ledger_client import COMMITTED

@@ -357,6 +357,7 @@ class LedgerClient:
 
     # .......................................................................... raw exchange
     def _exchange(self, path, payload, extra=None):
+        name = path.rsplit("/", 1)[-1]                    # one of our own fixed names, for the log
         body = json.dumps(payload, separators=(",", ":")).encode()
         if len(body) > LIMITS["maxBodyBytes"]:
             raise ContractError("request body over the writer's limit")
@@ -376,7 +377,7 @@ class LedgerClient:
             status, raw = self.transport("POST", self.base + path, headers, body, REQUEST_TIMEOUT_SECONDS)
         except Exception as exc:
             # Only classify the transport failure, not its exception message or URL.
-            diag.emit("ledger_exchange", service="client", category="timeout" if type(exc).__name__ in
+            diag.emit("ledger_exchange", service="client", command=name, category="timeout" if type(exc).__name__ in
                       {"Timeout", "TimeoutError", "ReadTimeout", "ConnectTimeout"} else "transport_failure")
             return None, None
         if raw is TOO_LARGE or not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_RESPONSE_BYTES:
@@ -419,11 +420,25 @@ class LedgerClient:
             allowed = set().union(*REFUSALS.values(), {"concurrent_update", "storage_unavailable", "identity_unavailable",
                               "outcome_unknown", "token_unavailable", "malformed_success", "receipt_mismatch"})
             diag.emit("ledger_exchange", service="client", command=name, category="mutation" if mutation else "read",
-                      outcome=o.kind, status=o.status, reason=o.code if type(o.code) is str and o.code in allowed else None,
+                      outcome=self._log_word(name, o, mutation), status=o.status, reason=o.code if type(o.code) is str and o.code in allowed else None,
                       elapsed_ms=int((time.monotonic()-started)*1000))
             return o
         finally:
             diag.TRACE.reset(token)
+
+    @staticmethod
+    def _log_word(name, o, mutation):
+        """R249: "committed" in a log means that something was saved as asked; a read or a declined request is neither."""
+        if o.kind != COMMITTED:
+            return o.kind
+        if not mutation:
+            return "read_ok"
+        r = o.result if type(o.result) is dict else {}
+        if name == "publish_evidence" and r.get("faults"):
+            return "rejected"
+        if name == "mark_sending" and "authorization" not in r:
+            return "declined" if r.get("reason") else "replayed"
+        return COMMITTED
 
     def _command(self, name, args=None, *, execution_id=None, owner_headers=None):
         args = dict(args or {})

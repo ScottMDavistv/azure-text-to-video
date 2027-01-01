@@ -466,6 +466,18 @@ def _strict_json(raw):
         return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
     except (ValueError, TypeError, RecursionError):
         return None
+
+
+FAL_REFUSED = frozenset({401, 402, 403})       # the ledger's own set (fal_capacity_ledger); a test compares them
+
+
+def fal_said_no(body):
+    """R252: Fal's own refusal is its error document (``{"detail": ...}``) without a request ID. An empty body, a page
+    of something in between, or an answer that names a request is no proof that the request was not taken."""
+    doc = _strict_json(body) if type(body) is bytes and 0 < len(body) <= MAX_FAL_RESPONSE_BYTES else None
+    return type(doc) is dict and bool(doc.get("detail")) and "request_id" not in doc
+
+
 def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=None):
     """Make the single POST. Returns (SENT, request_id) | (NOT_SENT, reason) | (SEND_UNKNOWN, reason).
     v3 §8: when ``locators`` (a dict) is given, Fal's returned status_url and response_url are copied
@@ -495,6 +507,8 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=No
         headers.clear()
     if sent_path != "/" + authorization.endpoint:
         return SEND_UNKNOWN, "path_rewritten"
+    if status in FAL_REFUSED and not fal_said_no(body):
+        return SEND_UNKNOWN, f"unproven_{status}"               # R252: not Fal's own refusal; nothing is known
     if status not in SUCCESS_STATUSES or len(body) > MAX_FAL_RESPONSE_BYTES:
         return SEND_UNKNOWN, f"status_{status}"
     result = _strict_json(body)
@@ -635,5 +649,6 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
     refused = {"fal_status": int(value[len("status_"):])} if value.startswith("status_") else {}
     rec = _report(client, "record_unknown", {"attempt_key": attempt, **refused}, execution_id, attempt,
                   lambda a: a.get("state") == "unknown")
-    diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec)
+    diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec,
+              reason="fal_refused" if refused.get("fal_status") in FAL_REFUSED else "send_unconfirmed")
     return ShotResult(SEND_UNKNOWN, recorded=rec, detail=value)
