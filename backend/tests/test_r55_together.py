@@ -92,6 +92,15 @@ def test_a_file_that_is_not_exactly_what_was_approved_is_refused(tmp_path, chang
     assert refused(lambda: one.checked(made, given, root=tmp_path, deadline=far())) == ("version_unexpected", step)
 
 
+def test_a_sound_that_starts_later_or_ends_early_is_refused(tmp_path):
+    """The same encoded sound at another time: the data's fingerprint alone would not see it."""
+    given = parts(tmp_path, ("en", "fr"))
+    made = one.together(given, root=tmp_path, max_bytes=50_000_000, deadline=far())
+    ffmpeg("-i", "voice-fr.mp4", "-itsoffset", "0.3", "-i", "voice-fr.mp4", "-map", "0:v", "-map", "1:a", "-c", "copy", "late.mp4", cwd=tmp_path)
+    given[1] = ("fr", tmp_path / "late.mp4", given[1][2])
+    assert refused(lambda: one.checked(made, given, root=tmp_path, deadline=far())) == ("version_unexpected", "together_times")
+
+
 def test_a_wrong_list_a_broken_index_and_no_time_are_refused(tmp_path):
     given = parts(tmp_path, ("en", "fr"))
     for wrong in ([], [given[0], given[0]], [("xx", *given[0][1:])]):

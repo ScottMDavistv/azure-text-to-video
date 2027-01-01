@@ -624,6 +624,7 @@ async def redo_quote(project_id: UUID, quote_id: UUID, request: Request):
 def _approve(project_id, authorization, quote_id, digest, *, permit=None):
     gate = dict(permit=permit, action="approve", project=project_id, quote=quote_id) if permit else {}
     _reservation_gate(write=True, scope_action="approve", **gate)
+    closed_while_checked()
     try:
         with _ledger_tables() as (owners, ledger):
             owner_id = _owner(project_id, authorization, table=owners)
@@ -819,15 +820,50 @@ def safe(project_id, items):
         cs.check(items(), project=project_id, store=store, client=client, conf=conf)
 
 
-def may_be_seen(project_id, shas, made_at):
+def may_be_seen(project_id, shas, made_at, *, released=True):
     """5.5 (R199): a finished file is played, downloaded or worked on only when its own check passed or ADMIN released it.
-    Files from before the check began stay as they are. ``shas``: a function. This does not ask whether the check is switched
-    on now: what was held back stays held back."""
+    Files that were finished before the check began stay as they are; ``made_at``: when exactly this file was finished, by its
+    receipt, or None when that is not known: then it is not "from before". ``shas``: a function. This does not ask whether the
+    check is switched on now: what was held back stays held back."""
     import content_safety as cs
     began = cs.since(os.environ)
-    if began is not None and made_at >= began:
-        from film_version_routes import _versions_table
-        cs.Store(_versions_table()).may_be_seen(project_id, shas())
+    if began is None:
+        return
+    from film_version_routes import _versions_table
+    store = cs.Store(_versions_table())
+    if not from_before(store, began, made_at):
+        store.may_be_seen(project_id, shas(), released=released)
+
+
+def from_before(store, began, made_at):
+    return made_at is not None and made_at < store.cutover(began)
+
+
+def finished_at(quote, committed):
+    """When the ledger recorded the finished file. A video from before 5.3 has no such record, only its entry in the fixed
+    list of old videos: then the plan's own date stands for it."""
+    if committed is None:
+        return quote.issued_at
+    try:
+        at = datetime.fromisoformat(committed)
+        return at if at.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def set_aside(key, project_id, seconds, shots, *, films=1, scene=False, write=True):
+    """5.5: before paid work is approved, the most that checking its result can cost is set aside, or the work is refused."""
+    import content_safety as cs
+    on = _safety(project_id)
+    if on is not None:
+        store, _, conf = on
+        store.set_aside(key, project_id, cs.cost_of_result(conf, seconds, shots, films=films, scene=scene), conf, write=write)
+
+
+def closed_while_checked():
+    """5.5 (R194): the paid ways from before the ledger have no content check, so they are closed while it is on."""
+    if os.environ.get("STUDIO_CONTENT_SAFETY", "") not in ("", "0"):
+        raise _problem(503, "safety_unavailable")
 
 
 def _safe_quote(project_id, quote):
@@ -941,6 +977,7 @@ async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
     def run():
         quote = _r184_admitted(str(project_id), authorization, str(quote_id))
         _safe_quote(str(project_id), quote)                     # before a maximum is shown, so a refused plan is never approved
+        set_aside("film:" + quote.quote_id, str(project_id), quote.film_seconds, len(quote.film_slots), write=False)
         client, _ = _r184_deps()
         return ledger_studio.preview(client, quote, datetime.now(timezone.utc))
     result = await run_in_threadpool(_r184_call, run)
@@ -960,8 +997,12 @@ async def _r184_approve(project_id, quote_id, request):
     def run():
         quote = _r184_admitted(project_id, authorization, quote_id, body["quote_digest"])
         _safe_quote(project_id, quote)
+        set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
         import reference_images
+        import film_segments
+        import film_version_routes
+        film_segments.reserve(os.environ, lambda: film_version_routes._versions_table(), quote)      # 5.5 (R220): from here on the bin cannot take a clip of this plan
         pictures = any(s.references for s in quote.shots)
         try:
             with (_saved_videos() if quote.film is not None else nullcontext() as container,
@@ -996,9 +1037,9 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
         quote = _r184_quote(project_id, authorization, quote_id)
         try:
             client, _ = _r184_deps()
-            final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
+            final, committed = ledger_studio.delivery(client, os.environ, project_id, quote_id)
             if not held:
-                may_be_seen(project_id, lambda: [final["sha256"]], quote.issued_at)
+                may_be_seen(project_id, lambda: [final["sha256"]], finished_at(quote, committed))
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None

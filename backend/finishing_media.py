@@ -161,6 +161,11 @@ def samples_of(path, seconds, shots, *, root, deadline):
     got = sorted(folder.glob("*.jpg"))
     if len(got) != len(wanted):                                 # never "nothing found" only because a picture is missing
         raise MediaRefused("media_refused")
+    return [(n // fl.FPS, p.read_bytes()) for n, p in zip(wanted, got, strict=True)], sound_of(path, root=root, deadline=deadline)
+
+
+def sound_of(path, *, root, deadline):
+    """The whole sound of a finished video as FLAC, for the content check."""
     sound = Path(root) / (path.name + ".flac")
     _run([*_MOV_INPUT, "-i", path.name, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-map_metadata", "-1", "-c:a", "flac", sound.name], root=root, deadline=deadline)
-    return [(n // fl.FPS, p.read_bytes()) for n, p in zip(wanted, got, strict=True)], sound.read_bytes()
+    return sound.read_bytes()

@@ -22,7 +22,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - Prompts, look and style, reference pictures, scripts and translations are checked before anything is paid for. Finished videos are checked before they can be played, downloaded or used: a picture from every second, the first and last picture of every shot, and the sound in each language.
 - Refused: sexual content, hate and self-harm from "low", violence from "medium". Studio names the place, the kind and the level, never the words.
 - "Could not be checked" is not a refusal and never a pass. It can be checked again without rendering.
-- ADMIN can release one false alarm at a time, after a new sign-in and with a reason. A finished video is first looked at privately. Never released: anything rated high, sexual content from "medium", and what could not be checked.
+- ADMIN can release one false alarm at a time, after a new sign-in and with a reason. Each text and each picture needs its own sign-in; one sign-in covers looking at and releasing one finished video. The private look ends after twenty minutes. A release counts for exactly that file: not for the one file with all languages, and not for single clips. Never released: anything rated high, sexual content from "medium", and what could not be checked.
 - The check has its own limit of $1.00 a day.
 
 **Limits, said plainly**
@@ -47,14 +47,19 @@ Every new part has a switch on the server and is off until it is switched on. Of
 | Setting | Where | Part |
 |---|---|---|
 | `STUDIO_FILM_ONE_FILE=1` | API | R243 |
+| `STUDIO_KEEP_SENTENCES=1` | API, after the new voice job | R242: a voice-over that is started again never pays again for a finished sentence |
 | `STUDIO_SPEECH_HD_MICRO_PER_MILLION` | API and voice job, the same value | R256 |
 | `STUDIO_VOICE_TONES` | API | Tones that were accepted |
 | `STUDIO_FILM_PRICES=1` | API | Estimate on the logo page |
 | `STUDIO_WAKE_API_AT_START=true` | Gateway | R238 |
 | `STUDIO_FINISHING_ONE_AT_A_TIME=1` | Voice job, before its schedule is changed | R221 |
-| `STUDIO_CONTENT_SAFETY=1`, `STUDIO_SAFETY_HOST`, four prices, the daily limit, the date the prices were read | API and voice job | Content check |
-| `STUDIO_SAFETY_SINCE` | API and voice job. Set once, at the first switch-on, and never removed or changed: it is what keeps held-back videos held back | R199 |
+| `STUDIO_CONTENT_SAFETY=1`, `STUDIO_SAFETY_HOST`, four prices, the daily limit ($3.00 for the whole installation, `STUDIO_SAFETY_DAILY_MICRO=3000000`), the date the prices were read | API and voice job | Content check |
+| `STUDIO_SAFETY_SINCE` | API and voice job. Set once, at the first switch-on, and never removed or changed: it is what keeps held-back videos held back. The first date is also kept in the table and counts from then on; a damaged one releases nothing | R199 |
 | `STUDIO_SAFETY_OVERRIDE=1` | API, only after the fresh sign-in is proven live | R259 |
+
+**One small difference with every switch off (R160, R233):** the early warning that a line is probably too long now counts the silence around sentences, so it can name a line that 5.4.4 did not. No price, digest or approval changes.
+
+While the content check is on, the two paid ways from before the ledger (one-clip jobs and the 5.2.2 approval) are closed. What checking a result can cost is set aside when the work is approved; if the day's limit does not cover it, the work is refused before it is paid for.
 
 ## 7. Known limits of the one file
 Players differ. What each one can do is filled in after the test: VLC, Windows Media Player, QuickTime or iPhone, Edge or Chrome, PowerPoint (open). A player that knows only one sound track plays the script's own language; the single-language downloads stay for that.

@@ -19,7 +19,7 @@ READS = (routes.Route("lv-segment-list", re.compile(rf"/projects/(?P<project>{ID
          routes.Route("lv-segment-uses", re.compile(_CLIP + r"/uses\Z"), True, "json", None), FILE)
 NAMES = frozenset(BODY_LIMITS) | {"lv-segment-list", "lv-segment-video", "lv-segment-uses"}
 REASONS = frozenset({"segment_missing", "segment_gone", "segment_in_use", "segment_in_bin", "segment_not_in_bin", "segment_unproven", "confirm_mismatch"})
-STATES = ("saved", "binned", "gone", "missing", "only_at_fal")
+STATES = ("saved", "binned", "gone", "missing", "not_saved")
 
 
 def payload_ok(name, d):
@@ -33,9 +33,9 @@ def _maybe(check, v):
 def _clip(d):
     _need(type(d) is dict and set(d) == {"position", "duration_s", "state", "size_bytes", "sha256", "saved_at", "until"} and _whole(d["position"], 99) and d["position"] > 0
           and _whole(d["duration_s"], 3600) and d["state"] in STATES and _maybe(_time, d["saved_at"]) and _maybe(_time, d["until"])
-          and ((d["size_bytes"], d["sha256"], d["saved_at"]) == (None, None, None) if d["state"] == "only_at_fal" else
+          and ((d["size_bytes"], d["sha256"], d["saved_at"]) == (None, None, None) if d["state"] == "not_saved" else
                _whole(d["size_bytes"]) and _sha(d["sha256"]) and d["saved_at"] is not None)
-          and (d["until"] is not None or d["state"] != "binned") and (d["until"] is None or d["state"] in ("binned", "only_at_fal")))
+          and (d["until"] is not None or d["state"] != "binned") and (d["until"] is None or d["state"] in ("binned", "not_saved")))
     return d
 
 
@@ -48,8 +48,8 @@ def receipt(name, quote_id, d):
 
 def read(name, d):
     if name == "lv-segment-list":
-        _need(set(d) == {"project_id", "as_of", "bin_days", "bytes", "videos"} and bool(canonical_uuid(d["project_id"])) and _time(d["as_of"]) and _whole(d["bin_days"], 365) and _whole(d["bytes"])
-              and type(d["videos"]) is list and len(d["videos"]) <= 500
+        _need(set(d) == {"project_id", "as_of", "bin_days", "bytes", "videos", "left_out"} and bool(canonical_uuid(d["project_id"])) and _time(d["as_of"]) and _whole(d["bin_days"], 365) and _whole(d["bytes"])
+              and type(d["videos"]) is list and len(d["videos"]) <= 500 and _whole(d["left_out"])
               and all(type(v) is dict and set(v) == {"quote_id", "approved_at", "clips", "binned", "bytes", "newest_at"} and bool(canonical_uuid(v["quote_id"])) and _maybe(_time, v["approved_at"])
                       and _maybe(_time, v["newest_at"]) and _whole(v["clips"], 99) and _whole(v["binned"], 99) and _whole(v["bytes"]) for v in d["videos"])
               and len({v["quote_id"] for v in d["videos"]}) == len(d["videos"]))

@@ -261,7 +261,7 @@ class _Azure:
         hook = self.during.pop(self.paid, None)
         if hook:
             hook()
-        return 200, json.dumps([{"translations": [{"text": "x"}]} for _ in json.loads(body)]).encode()
+        return 200, json.dumps([{"translations": [{"text": "x", "to": "fr"}]} for _ in json.loads(body)]).encode()
 
 
 def test_the_stop_is_looked_at_before_every_request_not_only_every_method(monkeypatch):

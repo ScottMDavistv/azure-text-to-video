@@ -140,7 +140,7 @@ def payload_ok(name, d):
     if name == "lv-viewing":
         return set(d) == {"quote_id", "version_id", "item"} and bool(canonical_uuid(d["quote_id"])) and (d["version_id"] is None or bool(canonical_uuid(d["version_id"]))) and _sha(d["item"])
     if name in ("lv-item-release", "lv-film-release"):
-        return set(d) == {"item", "reason"} | ({"kind"} if name == "lv-item-release" else set()) and _sha(d["item"]) and type(d["reason"]) is str and 3 <= len(d["reason"].strip()) <= 300 and d.get("kind", "text") in ("text", "image")
+        return set(d) == {"item", "reason"} | ({"kind"} if name == "lv-item-release" else {"looked"}) and d.get("looked", True) is True and _sha(d["item"]) and type(d["reason"]) is str and 3 <= len(d["reason"].strip()) <= 300 and d.get("kind", "text") in ("text", "image")
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
     keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro", "approve_before"} if name == "lv-version" else set())

@@ -43,10 +43,14 @@ export function heldItems(cause) {
   return [...out].map(([at, items]) => ({ place: at, items }))
 }
 
+/** Milliseconds until the private look ends. Counted from the moment this page asked for it, so it never lasts longer than the
+ *  server's own twenty minutes, and a wrong clock on this computer changes nothing. */
+export const timeLeft = (askedAt, now) => now >= askedAt ? Math.max(0, askedAt + 20 * 60 * 1000 - now) : 0
+
 /** The message for a refusal of the content check, or null when it is about something else. */
 export function safetyText(cause) {
   const found = fields(cause?.where), named = found.slice(0, 12), more = found.length > named.length ? ` And ${found.length - named.length} more.` : ''
-  const what = () => named.map(([at, r]) => `${at}: ${CATEGORY[r.category] ?? 'not allowed'}${LEVEL[r.level] ? `, ${LEVEL[r.level]}` : ''}.`).join(' ')
+  const what = () => named.map(([at, r]) => `${at}: ${CATEGORY[r.category] ?? 'could not be checked'}${LEVEL[r.level] ? `, ${LEVEL[r.level]}` : ''}.`).join(' ')
   switch (cause?.code) {
     case 'content_held': return `Held back by the content check.${named.length ? ' ' + what() : ''}${more} It cannot be played, downloaded or used. Nothing was deleted.`
     case 'content_not_checked': return 'This video has not passed the content check yet, so it cannot be played, downloaded or used. Open it on the Watch page to see where the check is.'
@@ -97,7 +101,7 @@ export function createFilmChecks({ check, publish, setTimer = (f, ms) => setTime
     for (const x of items.filter(open)) {
       const again = ask.delete(x.key)
       let got
-      try { got = await check(x.quote, x.version, again, task.signal) } catch { got = { state: 'waiting', findings: [] }; if (again) ask.add(x.key) }
+      try { got = await check(x.quote, x.version, again, task.signal) } catch { got = { state: 'waiting', findings: [] } }          // one press asks once: a lost answer is only asked about
       if (closed) return
       if (JSON.stringify(known.get(x.key)) !== JSON.stringify(got)) { known.set(x.key, got); publish(new Map(known)) }
     }
