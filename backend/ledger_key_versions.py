@@ -279,11 +279,16 @@ class KeyVersions:
         return {"done": True}
 
     # ------------------------------------------------------------------ the billing key has ended: nothing can look a key up
-    def record_refused(self, caller, *, version):
-        """The balance reader: Fal itself refused the billing key in use (401 or 403). A slow or broken Fal is not told here."""
+    def record_refused(self, caller, *, version, use_id):
+        """The balance reader: Fal itself refused the billing key in use (401 or 403). A slow or broken Fal is not told here. Only the run
+        that loaded it can say so, and only until it is over: a late word changes nothing."""
         self.l._role(caller, ROLE_COLLECT)
         acct, slot = self.l._begin(), self._slot("billing")
         _need(slot is not None and self._part(slot, "active")["version"] == _match(VERSION_RE, version), "key_version_changed")
+        use = self.l._get("keyrun:" + _match(ID_RE, use_id))
+        _need(use is not None and (use["purpose"], use["version"], use["byOid"]) == ("billing", version, caller.oid), "key_version_changed")
+        if use["state"] != "open":
+            return {"noted": False}
         self.l._finish(acct, [self._put(slot, refusedVersion=version, refusedAt=_iso(self._now())), self.l._audit("keyRefusedByFal", caller, purpose="billing", version=version)])
         return {"noted": True}
 

@@ -34,7 +34,7 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
                          {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
     "key_check_first": ((_COLLECT,), False, {}, {}, {"checkId": "str?"}),
     "key_switch_off_begin": ((ROLE_KEYS,), False, {"purpose": "str", "version": "str"}, {}, {"go": "true"}),
-    "record_key_refused": ((_COLLECT,), False, {"version": "str"}, {}, {"noted": "true"}),
+    "record_key_refused": ((_COLLECT,), False, {"version": "str", "use_id": "str"}, {}, {"noted": "bool"}),
     "record_key_self": ((_COLLECT,), False, {"use_id": "str", "found": "bool", "key_list_digest": "sha256"},
                         {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
     "use_key_permit": ((ROLE_KEYS,), False, {"permit": "sha256", "key_id_fp": "sha256"}, {},

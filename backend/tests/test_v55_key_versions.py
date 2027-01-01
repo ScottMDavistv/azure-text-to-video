@@ -642,8 +642,12 @@ def test_a_billing_key_whose_date_is_over_makes_the_new_one_check_itself(w, days
 
 
 def test_fals_no_counts_for_an_hour_and_only_for_the_key_in_use(w):
-    refused("key_version_changed", w.k.record_refused, w.collector, version=NEW)
-    w.k.record_refused(w.collector, version=V["billing"])
+    mine, other = (w.use(p, version=V[p], fp=FP[p], proof=False) for p in ("billing", "requests"))
+    refused("key_version_changed", w.k.record_refused, w.collector, version=NEW, use_id=mine)
+    for wrong in (other, "0" * 32):                                              # another key's use, or none at all
+        refused("key_version_changed", w.k.record_refused, w.collector, version=V["billing"], use_id=wrong)
+    assert w.k._billing_gone() is False
+    assert w.k.record_refused(w.collector, version=V["billing"], use_id=mine) == {"noted": True}
     assert w.k._billing_gone() is True
     w.clock.step(minutes=61)
     assert w.k._billing_gone() is False

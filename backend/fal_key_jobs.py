@@ -96,12 +96,13 @@ WORK_THREAD, WAIT_FOR_WORK = "ledger-preflight", 5.0                 # the name 
 def still_at_work(seconds=None):
     """A read that ran out of time goes on in the background, with the key. It gets a few seconds to come to its end."""
     until = time.monotonic() + (WAIT_FOR_WORK if seconds is None else seconds)
-    for t in threading.enumerate():
-        if t.name == WORK_THREAD and t is not threading.current_thread():
-            t.join(max(0.0, until - time.monotonic()))
-            if t.is_alive():
-                return True
-    return False
+    while True:                                                      # looked at again after each end: that work may have begun another
+        left = [t for t in threading.enumerate() if t.name == WORK_THREAD and t is not threading.current_thread()]
+        if not left:
+            return False
+        left[0].join(max(0.0, until - time.monotonic()))
+        if left[0].is_alive():
+            return True
 
 
 def end_uses(client, uses):
@@ -384,7 +385,8 @@ def _reader_run(client, env, prod, seen, proof, *, run, out, post, listing):
         fields["key"] = seen["wrong"]
     source = prod["source"]
     if proof != "billing" and "billing" in seen.get("refused", ()):   # from now on only a new billing key can help (ADMIN, Jan 1)
-        client.command("record_key_refused", {"version": env[_SETTINGS["billing"][1]]})
+        if seen["uses"]:                                             # the billing key is the first that a run writes down
+            client.command("record_key_refused", {"version": env[_SETTINGS["billing"][1]], "use_id": seen["uses"][0]})
     if complete:
         fields["check"] = answer_check(client, source.reader, source.account)
         if fields["check"] is None and client.command("key_check_first", {}).result not in (None, {"checkId": None}):
