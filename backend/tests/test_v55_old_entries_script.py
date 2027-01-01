@@ -84,6 +84,7 @@ if a[0] == "rest" and arg("--method") == "post" and arg("--url").endswith("/star
         if n == len(st["asked"]): say.update(over)
     if say.pop("other_image", None): c["image"] = "another"
     st["arm"][job + "/executions/" + run] = {"name": run, "properties": {"status": "Succeeded", "template": body}}
+    if not st.get("hides"): st["arm"][job + "/executions"]["value"].append({"name": run, "properties": {"status": "Succeeded"}})
     st["logs"][run] = ["starting", "R55CHECK " + json.dumps(say)] * 2
     done({"name": run})
 if a[0] == "rest" and "api.loganalytics.io" in arg("--url"):
@@ -419,6 +420,12 @@ def test_a_run_of_an_old_job_or_a_changed_role_stops_the_next_change(run):
         change(st)
         code, same, said = run.apply(st, "rights", run.file("rights", "plan"))
         assert code != 0 and same["writes"] == [] and "from the reviewed plan" in said
+
+
+def test_a_list_of_runs_that_hides_our_own_run_proves_nothing_and_stops(run):
+    assert run(state(), "rights")[0] == 0
+    code, same, said = run.apply({**state(), "hides": True}, "rights", run.file("rights", "plan"))
+    assert code != 0 and same["writes"] == [] and "does not show the run that was just started" in said
 
 
 def test_a_receipt_about_other_entries_or_another_first_step_does_not_count(run):

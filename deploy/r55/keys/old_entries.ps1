@@ -40,6 +40,9 @@ Limits, said plainly:
     lists every version with its state, and stops if it is not reachable or if any older version is still on. ADMIN switches such a
     version off himself first, with its own approval; this program names it and does not do it.
   - Everything the ledger says needs the keys' part of 5.5 to be switched on and set up. Without it this program changes nothing.
+  - Azure's list of job runs has hidden new runs before (a fault that Microsoft confirmed in June 2026). Right before each change the
+    list of the balance reader's job must show the run that this program started a moment ago, else it stops. For the three old jobs
+    that proof is not possible, because nobody may start them: there the list, their start by hand only, and -NobodyElse have to do.
   - The older vault kv-v43-7adb5497afca is not part of this.
 #>
 param([Parameter(Mandatory)][ValidateSet('rights', 'off', 'delete')][string]$Step, [switch]$Apply, [switch]$Undo, [string]$Plan, [string]$Sha256, [string]$LogWorkspace, [switch]$NobodyElse,
@@ -68,7 +71,7 @@ $Reader = '4633458b-17de-408a-b874-0445c86b69e6'                # Azure's built-
 $Needs = [ordered]@{ 'STUDIO_FAL_RENDER_SECRET_VERSION' = 'STUDIO_FAL_RENDER_SECRET_NAME'; 'STUDIO_FAL_BILLING_SECRET_VERSION' = 'STUDIO_FAL_BILLING_SECRET_NAME'; 'STUDIO_FAL_REQUESTS_SECRET_VERSION' = 'STUDIO_FAL_REQUESTS_SECRET_NAME'
                      'STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION' = 'STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME'; 'STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION' = 'STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME' }
 $OldJobs = @('job-v501-prod-render', 'job-v501-prod-settlement', 'job-r51-api-probe')
-$CheckSha = '8d9fc558f28d77e8665467f4b2560be282753b75ad2cc1c79f2f7f5f8ef97e36'                                            # check.py, next to this file
+$CheckSha = '8c940618f1a0d09d6be26438607697a7932e2bbf27b6edbcc04c989394f81a17'                                            # check.py, next to this file
 $Asked = [ordered]@{ 'job-r184-collector' = @('billing', 'requests'); 'job-r184-adopter' = @('clip'); 'job-r184-lane-long' = @('render') }
 $Stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
 $Guid = '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
@@ -135,6 +138,7 @@ function Read-Eligible {
     if ($d -isnot [System.Collections.IDictionary] -or $d['value'] -isnot [array] -or (Has $d 'nextLink')) { throw 'the rights that can still be turned on are not complete' }
     return , @($d['value'])
 }
+$script:Started = @{}                                                # job -> the last run that this program itself started there
 function Read-Facts {
     $script:Roles = @{}; $script:JobIds = @{}                        # nothing is remembered from an earlier look
     $sub = Ask-Az @('account', 'show', '--subscription', $SubId)
@@ -218,6 +222,7 @@ function Read-Facts {
             if ($type -ceq 'Microsoft.App/jobs') {                  # a run that is under way keeps the settings it was started with
                 $runs = Get-Arm "$($r['id'])/executions" '2024-03-01'
                 if ($runs['value'] -isnot [array] -or (Has $runs 'nextLink')) { throw "$name : its list of runs is not complete" }
+                if ($script:Started.ContainsKey($name) -and @($runs['value'] | ForEach-Object { $_['name'] }) -cnotcontains $script:Started[$name]) { throw "Azure's list of the runs of $name hides the run that this program started; so it proves nothing. Stop and report" }
                 foreach ($x in $runs['value']) {
                     if (-not (Has $x 'properties') -or -not (Has $x['properties'] 'status')) { throw "$name : a run could not be read" }
                     if ($x['properties']['status'] -cin @('Succeeded', 'Failed', 'Stopped')) { continue }
@@ -298,6 +303,10 @@ function Ask-Job([string]$Job, [string[]]$Words, [string]$Check) {
         if ($run -cnotmatch '^[a-z0-9-]{2,80}$') { throw 'the check was started, but Azure gave no name for it' }
         foreach ($i in 1..40) { $x = (Get-Arm "$id/executions/$run" '2024-03-01')['properties']; if ($x['status'] -cin @('Succeeded', 'Failed', 'Stopped')) { break }; Nap }
         if ($x['status'] -cne 'Succeeded') { throw "the check in $Job ended as $($x['status'])" }
+        # Azure's list of runs has hidden new runs before (Microsoft, June 2026). It counts only while it shows this one
+        foreach ($i in 1..12) { $shown = @((Get-Arm "$id/executions" '2024-03-01')['value'] | ForEach-Object { $_['name'] }) -ccontains $run; if ($shown) { break }; Nap }
+        if (-not $shown) { throw "Azure's list of the runs of $Job does not show the run that was just started; so it cannot prove that nothing is at work. Stop and report" }
+        $script:Started[$Job] = $run
         $ran = $x['template']['containers'][0]
         if ([string]$ran['image'] -cne $image -or (Text @($ran['command'])) -cne (Text @($c['command'])) -or (Has $ran 'args')) { throw "the check in $Job did not run what was asked for" }
         $ask = "ContainerAppConsoleLogs_CL | where ContainerGroupName_s startswith '$run-' | project t=TimeGenerated, l=Log_s | order by t asc"
