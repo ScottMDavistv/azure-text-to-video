@@ -38,10 +38,10 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - **The price is proven twice (R248).** With price cards on, a shot is approved and sent only with Fal's own estimate and our price card for exactly this model and resolution. A bill above the maximum stops that kind of shot until a newer card covers it. Studio says what the maximum rests on.
 - **Logs say what really happened (R249), and "Fal refused" is said only when Fal said so (R252).** Everything else stays "not confirmed" and is never sent again.
 - **Held, booked and billed amounts are shown apart (R188, R168.08),** and every approved job keeps one lasting ID (R242). A voice-over that is started again never pays twice for a finished sentence.
-- **Saved clips (R220).** Every rendered shot can be listed and downloaded, and put into a bin for 30 days and taken back. **5.5 deletes nothing for good** (ADMIN, Jan 1, 2027); the real deletion gets its own small step later.
+- **Saved clips (R220).** Every rendered shot can be listed, downloaded, put into a bin and taken back at any time. **Nothing is deleted in 5.5** (ADMIN, Jan 1, 2027); clips in the bin go on using storage.
 - **A list of leftover shot texts (R251).** It only reads; nothing is deleted.
 - **The project list comes on the first visit (R161).**
-- **The voice job (R221)** works through its queue one start at a time. It looks for work every minute (ADMIN, Jan 1, 2027); before, every five minutes.
+- **The voice job (R221)** works through its queue one start at a time. It looks for work every minute instead of every five (ADMIN, Jan 1, 2027). In a fault it is expected to cost at most about $10 a day; ADMIN's limit is $11. Azure has no technical limit for this, and the worst case is $77.76 a day.
 - *Open: the lasting record of Fal's requests and bills (R246), needed by about March 20, 2027.*
 
 ## 4. Fal keys
