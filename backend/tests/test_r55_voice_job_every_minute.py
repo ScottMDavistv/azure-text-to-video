@@ -318,8 +318,8 @@ def r(name, start, minutes=1.0):
     return {"name": name, "status": "Succeeded" if minutes is not None else "Running", "start": start.isoformat(), "end": (start + timedelta(minutes=minutes)).isoformat() if minutes is not None else None}
 
 
-def look(at, runs, logged=None):
-    return {"at": at.isoformat(), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
+def look(at, runs, logged=None, **over):
+    return {"job": "/the/job", "every": 60, "rest": "r" * 64, "size": dict(vs.SIZE), "back": {"sha256": "b" * 64, "approved": True, "open": False}, **over, "at": at.isoformat(), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
 
 
 DAY = datetime(2027, 1, 13, tzinfo=timezone.utc)
@@ -359,7 +359,8 @@ def test_a_list_that_azure_cut_off_never_counts_as_a_whole_day():
     assert whole["verdict"] == "OK" and whole["days"]["2027-01-13"] > 0
     assert cut["days"]["2027-01-13"] is None                                                             # one is missing, and so is the day
     early = look(DAY + timedelta(hours=12), [x for x in runs if x["start"] < (DAY + timedelta(hours=12)).isoformat()])
-    assert vs.verdict([early, look(END, runs[-100:])], END) == whole                                      # two looks that hold on to each other show it whole
+    both = vs.verdict([early, look(END, runs[-100:])], END)
+    assert {**both, "missed": []} == whole and len(both["missed"]) == 1                                      # two looks that hold on to each other show it whole
     gap = vs.verdict([look(DAY, runs[:1]), look(END, runs[-50:])], END)
     assert gap["verdict"] == "HOLD" and gap["days"].get("2027-01-13") is None                             # a gap stays a gap
     with pytest.raises(ValueError, match="changed between"):
@@ -428,3 +429,53 @@ def test_a_time_that_does_not_say_that_it_is_utc_is_hold(text):
 
 def test_azures_and_our_own_ways_to_write_utc_are_read():
     assert vs._at("2027-01-13T05:00:00+00:00") == vs._at("2027-01-13T05:00:00Z") == vs._at("2027-01-13T05:00:00.000Z") == datetime(2027, 1, 13, 5, tzinfo=timezone.utc)
+
+
+# ------------------------------------------------------------------ review V12, round 3, HIGH 1: what a look stands on
+@pytest.mark.parametrize("over,why", [
+    ({"size": {**vs.SIZE, "cpu": 4}}, "the size that is counted with"), ({"size": {**vs.SIZE, "at_once": 2}}, "the size that is counted with"), ({"size": {**vs.SIZE, "limit": 1800}}, "the size that is counted with"),
+    ({"every": 30}, "way back"), ({"back": {"sha256": "b", "approved": False, "open": False}}, "way back is not approved"), ({"back": {"sha256": "b", "approved": True, "open": True}}, "attempt is open")])
+def test_a_look_at_another_job_or_without_a_way_back_is_hold(over, why):
+    got = vs.verdict([look(END, [EARLY], **over)], END)
+    assert got["verdict"] == "HOLD" and got["last24h"] is None and why in " ".join(got["why"]), got
+
+
+def test_two_looks_are_about_the_same_unchanged_job():
+    first, runs = END - timedelta(minutes=30), [EARLY]
+    assert vs.verdict([look(first, runs, every=300, back={"approved": False}), look(END, runs)], END)["verdict"] == "OK"        # only its schedule changed
+    for over, why in (({"rest": "x" * 64}, "the job was changed"), ({"job": "/another"}, "not about one job")):
+        got = vs.verdict([look(first, runs, **over), look(END, runs)], END)
+        assert got["verdict"] == "HOLD" and why in " ".join(got["why"])
+
+
+def test_each_look_holds_on_to_the_one_right_before_it():
+    """Not to any earlier one, and no run leaves the list while older ones are still in it."""
+    a, b, c, d = (r(x, DAY + timedelta(hours=h)) for x, h in (("a", 1), ("b", 2), ("c", 3), ("d", 4)))
+    at = [END - timedelta(minutes=m) for m in (50, 25, 0)]
+    assert vs.verdict([look(at[0], [EARLY, a, b]), look(at[1], [b, c]), look(at[2], [c, d])], END)["verdict"] == "OK"
+    loose = vs.verdict([look(at[0], [EARLY, a]), look(at[1], [c]), look(at[2], [a, d])], END)
+    assert loose["verdict"] == "HOLD" and loose["last24h"] is None
+    gone = vs.verdict([look(at[1], [EARLY, a, b, c]), look(at[2], [a, c, d])], END)
+    assert gone["verdict"] == "HOLD" and "gone from the list" in " ".join(gone["why"])
+
+
+def test_a_missed_look_is_named_and_a_whole_day_is_needed_before_every_minute(tmp_path):
+    every = [look(END - timedelta(minutes=30 * n), [EARLY]) for n in range(48)]
+    assert vs.verdict(every, END)["missed"] == [] and vs.ready(every, END) == []
+    hole = [x for n, x in enumerate(every) if n not in (10, 11)]
+    got = vs.verdict(hole, END)
+    assert got["verdict"] == "OK" and len(got["missed"]) == 1 and vs.ready(hole, END) == got["missed"]
+    assert "only 5 looks" in vs.ready(every[:5], END)[0] and vs.ready([], END)
+    assert vs.main(["late", str(tmp_path)], END) == 2
+    (tmp_path / "look-1.json").write_text(json.dumps(every[1]))
+    assert vs.main(["late", str(tmp_path)], END) == 0 and vs.main(["late", str(tmp_path)], END + timedelta(minutes=31)) == 2
+
+
+def test_every_minute_cannot_be_sealed_without_the_watching(tmp_path, capsys):
+    import seal_plan as sp
+    root = Path(vs.__file__).resolve().parents[2]
+    for name in ("v.json", "s.json"):
+        (tmp_path / name).write_text("{}")
+    args = [str(root / "deploy/r55/plans/4-voice-every-minute.json"), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "s.json"), "--receipts", "r"]
+    assert sp.main(args) == 2 and "only after a day of watching" in capsys.readouterr().out
+    assert sp.main([*args, "--looks", str(tmp_path)]) == 2 and "not good enough yet" in capsys.readouterr().out

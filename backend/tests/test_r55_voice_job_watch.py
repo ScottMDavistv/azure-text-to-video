@@ -23,6 +23,7 @@ def v(tmp_path):
     doc = job(NAME)
     doc["properties"]["configuration"] = json.loads(json.dumps(JOB["properties"]["configuration"]))
     doc["properties"]["configuration"]["eventTriggerConfig"]["scale"]["pollingInterval"] = 60
+    doc["properties"]["template"]["containers"][0]["resources"] = {"cpu": 2.0, "memory": "4Gi"}
     doc["runs"] = [a_run(NAME, 1, start=iso(hours=30), end=iso(hours=29, minutes=59)), a_run(NAME, 2, start=iso(hours=2), end=iso(hours=1, minutes=59))]
     w.edit(lambda x: x.update(parts={NAME: doc}, logs={f"{NAME}-00000002": ["said something"]}))
 
@@ -32,7 +33,8 @@ def v(tmp_path):
         w.said = done.stdout + done.stderr
         return done.returncode
     w.go, w.every = go, lambda: w.load()["parts"][NAME]["properties"]["configuration"]["eventTriggerConfig"]["scale"]["pollingInterval"]
-    w.look = lambda: go("-Look", "-Folder", str(tmp_path / "looks"), "-LogWorkspace", "w")
+    w.looks = tmp_path / "looks"
+    w.look = lambda *more: go("-Look", "-Folder", str(w.looks), "-LogWorkspace", "w", *(more or ("-Approved", sha(w))))
     return w
 
 
@@ -40,13 +42,14 @@ def test_a_look_is_kept_and_judged_and_changes_nothing(v):
     assert v.look() == 0 and '"verdict": "OK"' in v.said, v.said
     kept, = (v.tmp / "looks").glob("look-*.json")
     doc = json.loads(kept.read_text())
+    assert doc["job"].endswith("/jobs/" + NAME) and doc["size"]["limit"] == 900 and doc["back"]["approved"] is True and len(doc["rest"]) == 64
     assert doc["every"] == 60 and len(doc["runs"]) == 2 and doc["logged"] == [f"{NAME}-00000002-x1"] and v.changes == []
     assert v.look() == 0 and len(list((v.tmp / "looks").glob("look-*.json"))) == 2
 
 
-def test_a_run_that_azures_list_hides_is_hold(v):
+def test_a_run_that_azures_list_hides_is_found_and_counted(v):
     v.edit(lambda x: x.update(list_stands_still=f"{NAME}-00000001"))
-    assert v.look() == 2 and '"verdict": "HOLD"' in v.said and "in no list" in v.said, v.said
+    assert v.look() == 0 and '"verdict": "OK"' in v.said and "is missing in Azure's list" in v.said, v.said
 
 
 def test_two_runs_at_once_are_back(v):
@@ -63,6 +66,10 @@ def test_a_look_without_an_answer_is_hold(v, fault):
 def sha(v):
     assert v.go("-Back") == 0 and v.changes == [], v.said
     return re.search(r"SHA-256 ([0-9a-f]{64})", v.said)[1]
+
+
+def patches(v):
+    return sum("--method patch" in c[1] for c in v.load()["calls"])
 
 
 @pytest.mark.parametrize("lost", [False, True])
@@ -85,4 +92,91 @@ def test_the_approval_of_another_change_changes_nothing(v):
 def test_a_way_back_that_never_arrives_is_said_and_not_repeated(v):
     key = sha(v)
     v.fault("--method patch", "refuse", error="ERROR: (Conflict)")
-    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 2 and "did not arrive" in v.said and v.every() == 60 and sum("--method patch" in c[1] for c in v.load()["calls"]) == 1
+    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 2 and "it did not happen" in v.said and v.every() == 60 and sum("--method patch" in c[1] for c in v.load()["calls"]) == 1 and "another attempt needs a new approval" in v.said.lower()
+
+
+# ------------------------------------------------------------------ review V12, round 3, HIGH 2: one approval, one attempt
+def again(v, *more):
+    return v.go("-Back", *more, "-NobodyElse")
+
+
+def test_an_unclear_attempt_is_never_repeated_whatever_is_approved(v):
+    key = sha(v)
+    v.fault("--method patch", "refuse", error="ERROR: connection was reset")
+    assert again(v, "-Approved", key) == 2 and "did not arrive in time" in v.said and v.every() == 60
+    for args in (("-Approved", key), ("-Approved", "0" * 64), ()):
+        assert again(v, *args) == 2 and "nobody knows what became of it" in v.said and patches(v) == 1, v.said
+    assert v.look("-Approved", key) == 2 and "earlier attempt is open" in v.said                 # the watching says it too
+
+
+def test_cut_off_right_after_the_note_nothing_is_sent_afterwards(v):
+    """The PC dies between writing the attempt down and sending it."""
+    key = sha(v)
+    v.edit(lambda x: x["faults"].append({"match": "--method patch", "how": "refuse", "times": 1, "skip": 0, "error": "ERROR: connection was reset"}))
+    assert again(v, "-Approved", key) == 2
+    v.edit(lambda x: x["calls"].clear())
+    assert again(v, "-Approved", key) == 2 and patches(v) == 0 and v.every() == 60
+
+
+def test_an_attempt_that_arrived_after_all_is_closed_by_what_azure_shows(v):
+    key = sha(v)
+    v.fault("--method patch", "lose")
+    v.edit(lambda x: x.update(took=10**6))
+    assert again(v, "-Approved", key) == 2 and "did not arrive in time" in v.said
+    v.edit(lambda x: x["parts"][NAME]["pending"].update(at=0))
+    v.go("-Back")
+    assert v.go("-Back") == 0 and v.every() == 300 and patches(v) == 1 and not [n for n in (v.tmp / ".r55-rollout/notes").glob("ask-*") if not (n.parent / n.name.replace("ask-", "run-")).exists()], v.said
+
+
+def test_after_a_refusal_the_next_attempt_has_an_approval_of_its_own(v):
+    key = sha(v)
+    v.fault("--method patch", "refuse", error="ERROR: connection was reset", logged="Conflict")          # the answer is lost, Azure's log has it
+    assert again(v, "-Approved", key) == 2
+    assert again(v, "-Approved", key) == 2 and "was refused (Conflict)" in v.said and "its one attempt was used" in v.said and patches(v) == 1, v.said
+    new = sha(v)
+    assert new != key and again(v, "-Approved", new) == 0 and v.every() == 300
+
+
+def test_admins_evidence_closes_an_attempt_and_a_new_approval_is_still_needed(v):
+    key = sha(v)
+    v.fault("--method patch", "refuse", error="ERROR: connection was reset")
+    assert again(v, "-Approved", key) == 2
+    ask, = (v.tmp / ".r55-rollout/notes").glob("ask-*.json")
+    found = ask.with_name(ask.name.replace("ask-", "evidence-"))
+    found.write_text(json.dumps({**base.EVIDENCE, "note": base.sha(ask.read_text()), "number": json.loads(ask.read_text())["number"], "seen_at": iso(minutes=-1)}))
+    assert again(v, "-Approved", key) == 2 and "needs ADMIN's approval" in v.said
+    assert again(v, "-Approved", key, "-Evidence", base.sha(found.read_text())) == 2 and "its one attempt was used" in v.said and patches(v) == 1, v.said
+    assert again(v, "-Approved", sha(v)) == 0 and v.every() == 300
+
+
+def test_the_way_back_can_be_approved_before_the_job_looks_every_minute(v):
+    v.edit(lambda x: x["parts"][NAME]["properties"]["configuration"]["eventTriggerConfig"]["scale"].update(pollingInterval=300))
+    before = sha(v)
+    v.edit(lambda x: x["parts"][NAME]["properties"]["configuration"]["eventTriggerConfig"]["scale"].update(pollingInterval=60))
+    assert sha(v) == before
+
+
+def test_a_look_without_the_approved_way_back_is_hold_and_leaves_a_word_to_read(v):
+    assert v.look("-Approved", "0" * 64) == 2 and "way back is not approved" in v.said
+    alert, = v.looks.glob("ALERT-*.txt")
+    assert "HOLD" in alert.read_text()
+
+
+def test_looks_that_stopped_are_noticed_without_asking_azure(v):
+    assert v.look() == 0, v.said
+    calls = len(v.load()["calls"])
+    assert v.go("-Late", "-Folder", str(v.looks)) == 0 and not list(v.looks.glob("ALERT-*"))
+    for f in v.looks.glob("look-*.json"):
+        f.write_text(json.dumps({**json.loads(f.read_text()), "at": iso(hours=2)}))
+    assert v.go("-Late", "-Folder", str(v.looks)) == 2 and "have stopped" in next(iter(v.looks.glob("ALERT-*.txt"))).read_text() and len(v.load()["calls"]) == calls
+
+
+def test_nothing_goes_back_without_admins_word_or_beside_another_script(v):
+    key = sha(v)
+    assert v.go("-Back", "-Approved", key) != 0 and "-NobodyElse" in v.said and patches(v) == 0
+    other = subprocess.Popen(["pwsh", "-NoProfile", "-NoLogo", "-Command", base.THEIRS + "; Write-Host 'HELD'; Start-Sleep 60"], stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"], "HOME": str(v.tmp)})
+    try:
+        assert "HELD" in other.stdout.readline() and again(v, "-Approved", key) == 2 and "another script of this release" in v.said and patches(v) == 0
+    finally:
+        other.kill()
+        other.wait()

@@ -35,9 +35,9 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 
 ## Every minute (plan 4)
 Azure has no limit for what the job's starts cost in a day. ADMIN's limit is $11 a day, knowing that the worst case is $77.76. So it stays at five minutes until the watching works:
-1. `voice_job.ps1 -Look -Folder <dir> …` runs every 30 minutes, by Windows' Task Scheduler on ADMIN's main PC, which must not sleep. One look reads only. Start it at least a day before plan 4, until it says `OK`.
-2. Plan 4 is sealed and run. Right after it `voice_job.ps1 -Back` shows the way back with its SHA-256; ADMIN approves it then, so that it is ready.
-3. **`BACK`** (two runs at once, or more than $11 in a UTC day or in the last 24 hours): go back at once, `voice_job.ps1 -Back -Approved <sha256>`. **`HOLD`** (something is not known) twice in a row: the same. Nothing goes back by itself.
+1. **Watch first, for at least a whole day.** Two tasks in Windows' Task Scheduler on ADMIN's main PC, which must not sleep, each every 30 minutes: `voice_job.ps1 -Look -Folder <dir> -Approved <way back>` and `voice_job.ps1 -Late -Folder <dir>`. The first reads; the second only notices that the first has stopped. Both open a window and leave a file `ALERT-…txt` when something is wrong. **A PC that is switched off tells nobody.**
+2. **The way back is approved before the schedule changes:** `voice_job.ps1 -Back` shows its SHA-256 while the job still looks every 300 seconds. Every look then checks that it still fits the job; if not, it says `HOLD`.
+3. Plan 4 is sealed with `--looks <dir>`. Sealing refuses without 24 hours that are `OK`, with at least 40 looks and never more than an hour between two. **`BACK`** (two runs at once, or more than $11 in a UTC day or in the last 24 hours): go back at once, `voice_job.ps1 -Back -Approved <sha256> -NobodyElse`. **`HOLD`** twice in a row: the same. Nothing goes back by itself. One approval is good for one attempt; if its answer is lost, nothing is sent again until it is known what became of it (see "An open question"). Meanwhile ADMIN can press Stop in Studio: then no paid service is used, whatever Azure starts.
 4. The watching ends when R222 replaces the schedule. The amounts are our own count at the list price, not Azure's bill; the cost report of Azure is compared once a week.
 
 ## What it guarantees

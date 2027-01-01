@@ -19,7 +19,7 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
@@ -248,12 +248,17 @@ def main(argv=None):
     p.add_argument("out", type=Path)
     p.add_argument("--start", type=Path, required=True)
     p.add_argument("--receipts", nargs="+", required=True)
+    p.add_argument("--looks", type=Path, help="plan 4 only: the folder of the looks at the voice job; a whole day must be OK")
     p.add_argument("--leave-out", nargs="*", default=[])
     a = p.parse_args(argv)
     try:
         _need(not a.out.exists(), f"{a.out} is there already")
         held = json.loads(a.plan.read_text(encoding="utf-8")).get("held_for")
         _need(not held, f"this plan is not for this release; it waits for {held}")
+        if "@@VOICE_EVENT@@" in a.plan.read_text(encoding="utf-8"):
+            _need(a.looks, "the voice job may look every minute only after a day of watching (--looks)")
+            bad = schedule.ready(schedule.read_looks(a.looks), datetime.now(timezone.utc))
+            _need(not bad, "the watching is not good enough yet: " + "; ".join(bad))
         text = seal(json.loads(a.plan.read_text(encoding="utf-8")), {**json.loads(a.values.read_text(encoding="utf-8-sig")), "START": json.loads(a.start.read_text(encoding="utf-8-sig")), "BUILT_ON": chain(a.receipts)},
                     root=a.plan.resolve().parents[1], leave_out=a.leave_out)
     except (NotWhole, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
