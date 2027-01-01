@@ -50,7 +50,7 @@ import uuid
 
 from azure.core import MatchConditions
 
-from ledger_collector import CollectorHalt, batches, cover, publish, start, take_claim
+from ledger_collector import CollectorHalt, batches, cover, coverage_receipt, publish, start, take_claim
 import r184_observability as diag
 from ledger_settlement import SettlementHalt, settlement_tick
 
@@ -396,7 +396,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         parts = batches(rows, epoch=epoch) if not reads else batches(rows[:-1], epoch=epoch) + [None] + batches(rows[-1:], epoch=epoch)
         for index, batch in enumerate(parts):
             if batch is None:
-                covered = cover(client, reads, epoch=epoch, claim=claim.writer_claim, gen=claim.state["nextGen"] - 1,
+                covered = cover(client, reads, now=source._tick_now, scope=source.coverage_scope(), epoch=epoch, claim=claim.writer_claim, gen=claim.state["nextGen"] - 1,
                                 before_call=lambda: claim.before_writer_call())
                 continue
             claim.before_writer_call(inFlight=True)
@@ -414,7 +414,11 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         return 2, {"halted": str(exc), "code": exc.code, "epoch_rolled": rolled}
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}
-    report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled, **({"coverage": covered} if covered is not None else {})}
+    report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    if env.get("LEDGER_COVERAGE") in ("both", "only"):        # R246: said apart from the run's own success
+        report["coverage"] = {"reads": covered or [], **coverage_receipt(client, covered or [])}
+        diag.emit("collector_tick", stage="coverage", epoch=epoch, generation=claim.state["nextGen"] - 1, claim=claim.writer_claim,
+                  receipt_valid=report["coverage"]["complete"])
     attested = attest_open_check(client, source, claim.state["nextGen"] - 1)
     if attested is not None:
         report["attest"] = attested

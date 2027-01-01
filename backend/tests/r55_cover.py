@@ -23,6 +23,7 @@ class Platform:
         self.clock, self.balance, self.shapes = clock, balance, shapes
         self.requests, self.bills = {}, {}            # id -> doc; (id, n) -> event
         self.calls, self.broken, self.hidden = [], set(), set()
+        self.a_minute, self.times, self.refused, self.latency = None, [], 0, 0.0        # Fal's own limit and speed, off unless asked for
 
     def request(self, at, *, endpoint=None, rid=None, minutes=2, status=200):
         rid = rid or str(uuid.uuid4())
@@ -39,6 +40,13 @@ class Platform:
         path, pairs = u.path.removeprefix("/v1/"), parse_qsl(u.query)
         q, now = dict(pairs), self.clock()
         self.calls.append((path, q))
+        if self.latency:
+            self.clock.step(seconds=self.latency)
+        if self.a_minute is not None:                 # every call counts, also a refused one
+            self.times = [t for t in self.times if t > now - timedelta(seconds=60)] + [now]
+            if len(self.times) > self.a_minute:
+                self.refused += 1
+                return 429, b"{}"
         if path == "account/billing":
             return self.ok({"username": "synthetic", "credits": {"current_balance": Decimal(self.balance()) / 10**9, "currency": "USD"}})
         if path == "models/pricing":
@@ -78,9 +86,10 @@ class Platform:
 class Collector:
     """One scheduled run after another of the real job. ``mode``: LEDGER_COVERAGE."""
 
-    def __init__(self, platform, client, clock, patch, *, mode="only"):
+    def __init__(self, platform, client, clock, patch, *, mode="only", real_time=False):
         patch.setattr(les, "account_fingerprint", lambda username: base.ACCOUNT)
-        self.reader = FalReader(platform, lambda: ("kid:billing-secret", "kid:requests-secret"), budget_seconds=600, sleep=lambda s: None)
+        self.reader = FalReader(platform, lambda: ("kid:billing-secret", "kid:requests-secret"), budget_seconds=60 if real_time else 600,
+                                **(dict(clock=lambda: clock().timestamp(), sleep=lambda s: clock.step(seconds=s)) if real_time else dict(sleep=lambda s: None)))
         self.source = FalEvidenceSource(self.reader, account=base.ACCOUNT, environment=base.ENV, shapes=platform.shapes, clock=clock)
         self.client, self.clock, self.mode, self.state = client, clock, mode, MemState()
 

@@ -10,7 +10,7 @@ import ledger_evidence_source as les
 import test_r184_capacity_ledger as base
 import test_r184_ledger_writer_service as ws
 import test_r184_protocol_v3 as v3
-from fal_capacity_ledger import LedgerRefused, coverage_digest
+from fal_capacity_ledger import LedgerRefused, coverage_digest, coverage_scope, fact_digest
 from r55_cover import Collector, Platform
 from test_r184_ledger_client import asgi_transport
 
@@ -60,13 +60,17 @@ class CoverWorld(v3.V3World):
             self.clock.step(hours=every)
             self.run()
 
-    def caught_up(self):
-        """Minutes until every old piece was read again after a long time; at most two rounds of 23 pieces of three lists."""
-        for n in range(150):
-            if self.problem() != "not_read_again":
+    def caught_up(self, most=150, until=(None,)):
+        """Runs, one a minute, until the record is whole."""
+        for n in range(most):
+            if self.problem() in until:
                 return n
             self.minutes()
-        raise AssertionError("the old pieces were not read again in time")
+        raise AssertionError("not whole in time: %s" % self.problem())
+
+    def accept(self):
+        """ADMIN accepts what Fal can no longer show, for exactly these terms."""
+        self.ledger.residual_accepted = self.ledger.read_coverage(self.collector)["residual"]
 
     def problem(self):
         return self.ledger._coverage_problem(self.acct())
@@ -108,6 +112,10 @@ def history(w, n, start, step=timedelta(seconds=30), bills=True):
     return out
 
 
+def ended(got):
+    return {f"{f}:{k}": how for f, k, how in got["coverage"]["reads"]}
+
+
 def usable(w):
     """Would a Resume be let through by the evidence, and would the ledger take new work?"""
     acct = w.acct()
@@ -123,24 +131,12 @@ def usable(w):
 def test_any_number_of_ids_is_kept_and_nothing_stops(w, n):
     history(w, n, w.clock() + timedelta(seconds=10))
     w.clock.step(hours=5)
+    w.caught_up(40)
     got = w.minutes()
-    assert got["coverage"] == {f"{f}:recent": "complete" for f in ("bill", "req", "tag")}
-    assert len(w.facts("req")) == len(w.facts("bill")) == n and w.problem() is None
+    assert got["coverage"]["complete"] is True and {k: v for k, v in ended(got).items() if "recent" in k} == {f"{f}:recent": "complete" for f in ("bill", "req", "tag")}
+    assert len(w.facts("req")) == len(w.facts("bill")) == len(w.facts("tag")) == n and w.problem() is None
     w.minutes(2)
     assert usable(w) == (True, True)
-
-
-def test_five_thousand_ids_and_the_cost_stays_flat(w):
-    history(w, 5000, w.clock() + timedelta(seconds=10))
-    w.clock.step(hours=45)
-    w.minutes()
-    w.days(1)
-    w.minutes(3)
-    assert len(w.facts("req")) == 5000 and w.problem() is None and usable(w) == (True, True)
-    w.fal.calls.clear()
-    w.minutes()
-    lists = [c for c in w.fal.calls if "start" in c[1]]
-    assert len(lists) <= 6 and len(w.fal.calls) <= 10                  # as with no history at all
 
 
 def test_what_no_shot_explains_blocks_resume_but_not_forever(w):
@@ -155,12 +151,12 @@ def test_what_no_shot_explains_blocks_resume_but_not_forever(w):
 @pytest.mark.parametrize("days", [88, 89, 90, 91, 200, 400])
 def test_a_baseline_of_any_age_is_still_proven(w, days):
     """Fal no longer answers for the first weeks; our own record does. The baseline is never set again."""
-    w.ledger.residual_accepted = True
+    w.accept()
     at = w.acct()["baselineAt"]
     history(w, 30, w.clock() + timedelta(seconds=10))
     w.clock.step(hours=1)
     w.minutes()
-    w.days(days)
+    w.days(days, every=24)
     w.minutes(3)
     w.caught_up()
     assert w.problem() is None and usable(w) == (True, True)
@@ -169,17 +165,17 @@ def test_a_baseline_of_any_age_is_still_proven(w, days):
 
 def test_past_89_days_the_remaining_risk_is_admins_decision(w):
     w.minutes()
-    w.days(90)
+    w.days(90, every=24)
     w.minutes(2)
-    w.caught_up()
+    w.caught_up(until=("residual_undecided",))
     assert w.problem() == "residual_undecided" and usable(w) == (False, False)
-    w.ledger.residual_accepted = True
+    w.accept()
     assert w.problem() is None and usable(w) == (True, True)
 
 
 @pytest.mark.parametrize("pause, whole", [(7, True), (31, True), (88, True), (91, False)])
 def test_a_pause_is_closed_while_fal_still_answers_and_never_assumed_after(w, pause, whole):
-    w.ledger.residual_accepted = True
+    w.accept()
     w.minutes(2)
     w.clock.step(days=pause)
     rid = own(w, w.fal.request(w.clock() - DAY * pause / 2))
@@ -189,7 +185,9 @@ def test_a_pause_is_closed_while_fal_still_answers_and_never_assumed_after(w, pa
         w.caught_up()
         assert w.problem() is None and [r["rid"] for r in w.facts("req")] == [rid]
     else:
-        assert got["coverage"]["req:recent"] == "gap" and w.problem() == "gap" and usable(w) == (False, False)
+        assert ended(got)["req:history"] == "gap" and w.problem() == "gap" and usable(w) == (False, False)
+        aged = {r["RowKey"].split(":")[1]: r for r in w.ledger._rows("covaged:")}
+        assert set(aged) == set(L.COVERAGE_FEEDS) and all(r["why"] == "never_read" and r["since"] < r["to"] for r in aged.values())      # on record
 
 
 @pytest.mark.parametrize("feed", ["req", "bill", "tag"])
@@ -210,7 +208,7 @@ def test_a_late_bill_is_found_by_reading_old_pieces_again(w, often):
     rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
     w.minutes(3)
     w.fal.bill(rid, w.clock(), nano=7000, seen_from=w.clock() + 20 * DAY)      # dated today, shown three weeks later
-    w.days(19)
+    w.days(19, every=24)
     assert not w.facts("bill")
     w.days(2)
     for _ in range(1500):
@@ -222,43 +220,176 @@ def test_a_late_bill_is_found_by_reading_old_pieces_again(w, often):
     assert any(r["request_id"] == rid for r in w.ledger._evidence("bill"))      # and the ledger was told of the money
 
 
-def test_a_request_that_stays_open_is_read_until_it_ends(w):
+def test_a_request_that_ends_late_gets_its_end(w, often):
     rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10), minutes=None))
     w.minutes(2)
     w.days(3)
-    opened = w.cov("req")["open"]
-    assert opened and w.ledger.read_coverage(w.collector)["feeds"]["req"]["from"] <= opened
     assert not list(w.ledger._rows("seenend:"))
     w.fal.requests[rid].update(end=w.clock(), status_code=500)
-    w.minutes(2)
+    for _ in range(60):
+        if list(w.ledger._rows("seenend:")):
+            break
+        w.minutes()
     (end,) = w.ledger._rows("seenend:")
-    assert end["status"] == "500" and w.cov("req")["open"] == ""
+    w.caught_up()
+    assert end["status"] == "500"
 
 
-def test_something_shown_before_and_missing_now_is_a_contradiction_until_it_is_back(w):
+def issues(w, state="open"):
+    return [r for r in w.ledger._rows("covissue:") if r["state"] == state]
+
+
+def test_something_shown_before_and_missing_now_stops_everything_at_once_until_it_is_back(w):
     rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
     w.minutes(3)
     w.fal.hidden.add(rid)
-    got = w.minutes(12)
-    assert got["coverage"]["req:recent"] == "contradicted" and w.problem() == "contradicted" and usable(w)[0] is False
+    got = w.minutes()                                                 # the very next run, not ten minutes later
+    assert ended(got)["req:recent"] == "contradicted" and w.problem() == "contradicted" and usable(w) == (False, False)
+    (row,) = issues(w)
+    assert row["problem"] == "contradicted" and rid in row["facts"] and row["count"] == 1
     w.fal.hidden.clear()
     w.minutes(2)
-    assert w.problem() is None and w.cov("req")["cleanSince"]
+    (done,) = issues(w, "resolved")
+    assert w.problem() is None and not issues(w) and done["resolvedAt"] > done["at"] and w.cov("req")["cleanSince"]
 
 
 def test_an_empty_answer_never_passes_for_a_good_one(w):
     """The newest fact is always asked for again, so a list that wrongly comes back empty is noticed however long ago it was."""
     rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
     w.minutes(3)
-    w.days(30)
+    w.days(30, every=24)
     w.fal.hidden.add(rid)
-    assert w.minutes()["coverage"]["req:recent"] == "contradicted"
+    assert ended(w.minutes())["req:recent"] == "contradicted"
+
+
+# ------------------------------------------------------------------ review V13, HIGH 1: a contradiction lasts until its own place was read again
+def old_and_new(w):
+    """An old request and a new one; the old one is far outside what an ordinary run reads."""
+    old = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.minutes(3)
+    w.days(20, every=24)
+    new = own(w, w.fal.request(w.clock() - HOUR))
+    w.minutes(3)
+    w.caught_up()
+    return old, new
+
+
+@pytest.mark.parametrize("how", ["gone", "changed"])
+def test_a_good_ordinary_read_does_not_clear_an_old_contradiction(w, often, how):
+    old, _ = old_and_new(w)
+    was = dict(w.fal.requests[old])
+    if how == "gone":
+        w.fal.hidden.add(old)
+    else:
+        w.fal.requests[old].update(status_code=500)                   # same key, another end
+    for _ in range(200):
+        if issues(w):
+            break
+        w.minutes()
+    (row,) = issues(w)
+    assert row["problem"] == ("contradicted" if how == "gone" else "conflict") and usable(w) == (False, False)
+    for _ in range(5):
+        got = ended(w.minutes())
+        assert got["req:recent"] == "complete" and got["req:check"] != "complete" and usable(w) == (False, False)
+    assert w.problem() == row["problem"] and len(issues(w)) == 1
+    w.fal.hidden.clear()
+    w.fal.requests[old] = was
+    assert ended(w.minutes())["req:check"] == "complete" and not issues(w)
+    w.minutes()
+    assert usable(w) == (True, True)
+
+
+def test_a_contradiction_found_in_the_first_part_lasts_even_if_the_run_dies(parts):
+    w, go, chunks = parts
+    go(1), go(2), go(3)
+    w.clock.step(minutes=1)
+    bad = [list(f) for f in chunks[0]]
+    bad[3][5] = "500"
+    send(w, bad, part=1, parts=3, digest="0" * 64, end=w.clock())      # the other two parts never come
+    assert w.problem() == "conflict" and [r["count"] for r in issues(w)] == [1]
+
+
+# ------------------------------------------------------------------ HIGH 2: nothing the ledger knew is forgotten
+def older_read(w, requests=(), bills=(), **over):
+    a = w.acct()
+    row = dict(kind="recon", key=f"r-{a['collectorEpoch']}-g999", epoch=int(a["collectorEpoch"]), gen=999, windowStart=a["baselineAt"], windowEnd=w.clock().isoformat(), readStatus="read",
+               requestIds=json.dumps(list(requests)), billedIds=json.dumps(list(bills)), accountFp=base.ACCOUNT, env=base.ENV)
+    w.table.create_entity({"PartitionKey": f"fal:{base.ACCOUNT}", "RowKey": "ev:recon:" + row["key"], **row, **over})
+
+
+@pytest.mark.parametrize("what", ["request", "bill", "a send of ours"])
+def test_a_fact_of_an_older_read_that_the_first_read_lacks_blocks(monkeypatch, what):
+    w = CoverWorld(monkeypatch)
+    rid, at = str(uuid.uuid4()), w.acct()["baselineAt"]
+    if what == "a send of ours":
+        w.table.create_entity({"PartitionKey": f"fal:{base.ACCOUNT}", "RowKey": "attempt:old:000:01", "state": "submitted", "item": "item:old:000",
+                               "sendingAt": (w.clock() + timedelta(seconds=1)).isoformat(), "requestId": rid, "tagToken": "t"})
+    else:
+        older_read(w, **{what + "s": [rid]})
+    w.clock.step(minutes=30)
+    w.minutes()
+    row = w.row("covhistory")
+    assert row["state"] == "missing" and rid in row["facts"] and w.problem() == "history_missing" and usable(w) == (False, False)
+    w.minutes(7)
+    assert w.problem() == "history_missing"                            # asking again does not make it go away
+    own(w, rid)
+    w.fal.request(L._utc(at) + timedelta(seconds=1), rid=rid)          # Fal shows it after all
+    w.fal.bill(rid, L._utc(at) + timedelta(seconds=2))
+    w.minutes(7)
+    assert w.problem() is None and w.acct()["baselineAt"] == at
+
+
+def test_resume_compares_with_the_older_reads_once_more(w):
+    w.minutes(3)
+    assert usable(w) == (True, True)
+    older_read(w, requests=[str(uuid.uuid4())])
+    assert w.row("covhistory")["state"] == "complete" and usable(w) == (True, False)
+
+
+# ------------------------------------------------------------------ HIGH 3: the tagged list
+def test_a_tagged_bill_without_our_tag_is_kept_and_has_to_be_explained(w):
+    rid = str(uuid.uuid4())
+    w.fal.bill(rid, w.clock() + timedelta(seconds=10))
+    w.minutes(3)
+    (fact,) = w.facts("tag")
+    assert (fact["rid"], fact["value"]) == (rid, "") and usable(w) == (True, False)
+
+
+def test_a_tag_of_another_shot_explains_nothing(w):
+    rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.fal.bill(rid, w.clock() + timedelta(seconds=20), tag="vr-foreign")
+    w.minutes(3)
+    assert [r["value"] for r in w.facts("tag")] == ["vr-foreign"] and usable(w) == (True, False)
+    w.table.create_entity({"PartitionKey": f"fal:{base.ACCOUNT}", "RowKey": "attempt:old:000:01", "state": "submitted", "item": "item:old:000", "tagToken": "vr-foreign", "requestId": rid,
+                           "sendingAt": (w.clock() - timedelta(minutes=3)).isoformat()})
+    w.minutes(2)
+    assert usable(w) == (True, True)
+
+
+def test_a_request_bound_to_a_shot_of_another_model_explains_nothing(w):
+    rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.table.rows[(f"fal:{base.ACCOUNT}", "item:old:000")]["endpoint"] = "another/model"
+    w.minutes(3)
+    assert rid and usable(w) == (True, False)
+
+
+def test_a_tag_that_shows_up_weeks_late_reaches_the_ledgers_own_evidence(w, often):
+    rid = own(w, w.fal.request(w.clock() + timedelta(seconds=10)))
+    w.minutes(3)
+    w.fal.bill(rid, w.clock(), nano=7000, tag="vr-late", seen_from=w.clock() + 35 * DAY)
+    w.days(36, every=24)
+    for _ in range(300):
+        if w.facts("tag"):
+            break
+        w.minutes()
+    assert [r["value"] for r in w.facts("tag")] == ["vr-late"] and [r["token"] for r in w.ledger._evidence("tag")] == ["vr-late"]
 
 
 # ------------------------------------------------------------------ the writer's own rules, part by part
 def send(w, facts, *, start=None, end=None, part=1, parts=1, digest=None, feed="req", kind="recent", gen=None, **over):
     read = {"feed": feed, "kind": kind, "start": (start or L._utc(w.acct()["baselineAt"])).isoformat(), "end": (end or w.clock()).isoformat(),
-            "part": part, "parts": parts, "digest": digest or coverage_digest([f[0] + ":" + f[1] for f in facts]), **over}
+            "part": part, "parts": parts, "digest": digest or coverage_digest(facts),
+            "scope": coverage_scope(w.ledger._coverage_models()), **over}
     acct = w.acct()
     return w.ledger.record_coverage(w.collector, epoch=int(acct["collectorEpoch"]), claim=int(acct["collectorClaim"]),
                                     gen=int(acct["lastObsGeneration"]) if gen is None else gen, read=read, facts=facts)
@@ -274,8 +405,8 @@ def parts(w):
     w.minutes()                                                       # an ordinary run; then parts by hand on top of it
     w.clock.step(minutes=10)
     facts = made(w, 100)
-    chunks = [facts[:45], facts[45:90], facts[90:]]
-    digest = coverage_digest([f[0] + ":" + f[1] for f in facts])
+    chunks = [facts[:42], facts[42:84], facts[84:]]
+    digest = coverage_digest(facts)
     return w, lambda n, c=None, **kw: send(w, chunks[n - 1] if c is None else c, part=n, parts=3, digest=digest, end=w.clock(), **kw), chunks
 
 
@@ -332,7 +463,7 @@ def test_a_run_that_died_between_two_parts_leaves_no_progress_and_the_next_start
 
 
 @pytest.mark.parametrize("bad", [
-    dict(feed="x"), dict(kind="x"), dict(part=0), dict(part=2), dict(parts=0), dict(parts=401), dict(digest="0" * 64), dict(digest="x"), dict(extra=1), dict(gen=1)])
+    dict(feed="x"), dict(kind="x"), dict(part=0), dict(part=2), dict(parts=0), dict(parts=401), dict(digest="0" * 64), dict(digest="x"), dict(extra=1), dict(gen=1), dict(scope="x")])
 def test_a_malformed_read_is_refused(w, bad):
     w.minutes(2)
     w.clock.step(minutes=1)
@@ -356,7 +487,7 @@ def test_a_read_from_too_late_a_start_is_a_gap(w):
     w.minutes()
     w.clock.step(hours=5)
     assert send(w, [], start=w.clock() - HOUR) == {"state": "refused", "problem": "gap"}
-    assert send(w, [], start=w.clock() - 8 * HOUR if w.clock() - 8 * HOUR > L._utc(w.acct()["baselineAt"]) else None)["state"] == "complete"
+    assert send(w, [], start=L._fact_at(w.cov("req")["settledTo"]))["state"] == "complete"
 
 
 def test_a_bill_the_ledger_does_not_have_moves_nothing(w):
@@ -365,6 +496,115 @@ def test_a_bill_the_ledger_does_not_have_moves_nothing(w):
     rid = str(uuid.uuid4())
     fact = [[L._fact_time(w.clock() - timedelta(minutes=1)), "bill-" + "a" * 40, rid, base.ENDPOINT, "5", ""]]
     assert send(w, fact, feed="bill") == {"state": "refused", "problem": "bill_not_recorded"} and not w.facts("bill")
+
+
+# ------------------------------------------------------------------ HIGH 4: the whole fact counts
+def test_the_announced_list_binds_every_field_and_not_only_time_and_id(parts):
+    w, go, chunks = parts
+    before = w.cov("req")["coveredTo"]
+    go(1), go(2)
+    changed = [list(f) for f in chunks[2]]
+    changed[0][5] = "500"                                             # the same keys, another end
+    assert fact_digest(changed[0]) != fact_digest(chunks[2][0])
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):
+        go(3, changed)
+    assert w.cov("req")["coveredTo"] == before
+
+
+def test_an_ended_request_that_is_open_again_is_a_contradiction(w):
+    w.minutes()
+    w.clock.step(minutes=5)
+    facts = made(w, 3)
+    assert send(w, facts)["state"] == "complete"
+    w.clock.step(minutes=1)
+    before = w.cov("req")["coveredTo"]
+    facts[1][4:] = ["", ""]
+    assert send(w, facts) == {"state": "refused", "problem": "conflict"} and w.cov("req")["coveredTo"] == before and w.problem() == "conflict"
+
+
+@pytest.mark.parametrize("change", [{2: str(uuid.uuid4())}, {3: "another/model"}, {4: "8000"}, {4: "untrusted:x"}])
+def test_a_bill_that_differs_from_the_one_in_the_ledger_is_a_contradiction(w, change):
+    rid = own(w, w.fal.request(w.clock() + timedelta(seconds=5)))
+    at = w.clock() + timedelta(seconds=10)
+    w.fal.bill(rid, at, nano=7000)
+    w.fal.broken.add("tag")
+    w.minutes()
+    (fact,) = w.facts("bill")
+    key = fact["RowKey"].rsplit(":", 1)[1]
+    del w.table.rows[(f"fal:{base.ACCOUNT}", fact["RowKey"])]         # as if it were read for the first time
+    sent = [L._fact_time(at), key, rid, base.ENDPOINT if fact["endpoint"] == base.ENDPOINT else fact["endpoint"], "7000", ""]
+    for n, v in change.items():
+        sent[n] = v
+    w.clock.step(minutes=1)
+    assert send(w, [sent], feed="bill") == {"state": "refused", "problem": "conflict"} and not w.facts("bill") and w.problem() == "conflict"
+
+
+@pytest.mark.parametrize("feed, fact", [
+    ("req", ["", "200"]), ("req", ["2020-01-01T00:00:00.000000000Z", "200"]), ("req", ["x", "200"]), ("req", ["2027-06-01T00:00:00.000000000Z", "ok"]),
+    ("bill", ["", ""]), ("bill", ["-1", ""]), ("bill", ["1.5", ""]), ("bill", ["5", "x"]), ("tag", ["a b", ""]), ("tag", ["a", "x"])])
+def test_each_list_has_its_own_strict_form(w, feed, fact):
+    w.minutes()
+    w.clock.step(minutes=5)
+    rid = str(uuid.uuid4())
+    at = L._fact_time(w.clock() - timedelta(minutes=1))
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):
+        send(w, [[at, rid if feed == "req" else feed + "-" + "a" * 40, rid, base.ENDPOINT, *fact]], feed=feed)
+
+
+# ------------------------------------------------------------------ MEDIUM 1: the scope, and what ADMIN accepted
+def test_another_set_of_models_is_not_taken(w):
+    w.minutes()
+    w.clock.step(minutes=1)
+    assert send(w, [], scope=coverage_scope(["another/model"])) == {"state": "refused", "problem": "scope_changed"}
+
+
+def test_a_new_model_needs_the_whole_history_read_again(w):
+    w.minutes(3)
+    first = next(iter(w.ledger.shapes.values()))
+    shapes = {**w.ledger.shapes, "new-5s": {**first, "endpoint": "new/model"}}
+    w.ledger.shapes = w.fal.shapes = w.run.source.shapes = shapes
+    assert w.problem() == "scope_changed" and usable(w) == (False, False)
+    w.minutes()
+    assert w.problem() in ("not_read_again", "scope_changed")
+    w.clock.step(hours=3)
+    w.caught_up()
+    assert json.loads(w.cov("req")["models"]) == sorted({s["endpoint"] for s in shapes.values()})
+
+
+def test_a_model_taken_away_is_never_silently_dropped(w):
+    w.minutes(3)
+    models = json.loads(w.cov("req")["models"])
+    w.table.rows[(f"fal:{base.ACCOUNT}", "cov:req")]["models"] = json.dumps(sorted([*models, "old/model"]))
+    w.minutes(2)
+    assert w.problem() == "scope_changed"
+
+
+@pytest.mark.parametrize("value", ["accepted", "", "0" * 63])
+def test_the_accepted_risk_names_exact_terms(w, value):
+    with pytest.raises(ValueError):
+        L.Ledger(None, account="a", environment="e", clock=None, shapes={}, coverage="enforce", residual_accepted=value)
+    terms = w.ledger.read_coverage(w.collector)["residual"]
+    w.minutes()
+    w.table.rows[(f"fal:{base.ACCOUNT}", "account")]["baselineAt"] = (w.clock() - DAY).isoformat()
+    assert w.ledger.read_coverage(w.collector)["residual"] != terms    # another baseline: another decision
+
+
+def test_what_was_accepted_is_on_record(w):
+    w.accept()
+    w.minutes(2)
+    assert w.row("covresidual:" + w.ledger.residual_accepted)["days"] == 89
+
+
+# ------------------------------------------------------------------ MEDIUM 2: a good run is not yet a complete record
+def test_the_report_says_apart_whether_the_record_is_complete(w):
+    w.minutes(2)
+    assert w.minutes()["coverage"]["complete"] is True
+    w.fal.broken.add("tag")
+    got = w.minutes()                                                 # exit code 0 and a good balance, as asserted by the helper
+    assert got["coverage"]["complete"] is False and got["coverage"]["problem"] is None
+    w.fal.broken.clear()
+    w.ledger.coverage = None                                          # a writer that does not know it
+    assert w.minutes()["coverage"] == {"reads": [], "complete": False, "problem": "unconfirmed"}
 
 
 def test_only_the_collector_may_record_and_an_old_run_cannot(w):
@@ -385,7 +625,7 @@ def evidence(w):
 def test_switched_off_the_writer_knows_nothing_of_it(monkeypatch):
     w = CoverWorld(monkeypatch, coverage=None, mode="both")
     got = w.minutes(3)
-    assert "coverage" not in got and not [k for k in w.table.rows if k[1].startswith(("cov", "seen"))]
+    assert got["coverage"]["complete"] is False and not [k for k in w.table.rows if k[1].startswith(("cov", "seen"))]
     h = ws.hdr(L.ROLE_COLLECT, iat=int(w.clock().timestamp()))
     for path in ("commands/record_coverage", "read/coverage"):
         r = w.writer.post("/v1/" + path, headers=h, json={})

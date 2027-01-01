@@ -1106,8 +1106,11 @@
   "coverage": [
    "baselineAt",
    "feeds",
+   "next",
+   "oldList",
    "problem",
-   "sweep"
+   "residual",
+   "terms"
   ],
   "fence": [
    "approvalId",
@@ -1261,8 +1264,11 @@
   "coverage": {
    "baselineAt": "iso",
    "feeds": "object",
+   "next": "list[object]",
+   "oldList": "bool",
    "problem": "str?",
-   "sweep": "object?"
+   "residual": "sha256",
+   "terms": "list[str]"
   },
   "fence": {
    "approvalId": "str",
@@ -1515,8 +1521,11 @@
    "fields": [
     "baselineAt",
     "feeds",
+    "next",
+    "oldList",
     "problem",
-    "sweep"
+    "residual",
+    "terms"
    ],
    "roles": [
     "Ledger.Api",
@@ -1877,7 +1886,7 @@
   },
   "record_coverage": {
    "problem": "str?",
-   "state": "enum:partial|complete|refused"
+   "state": "enum:partial|complete|refused|narrowed"
   },
   "record_final": {
    "recorded": "true"

@@ -122,6 +122,33 @@ def test_any_doubt_keeps_the_hold(make, monkeypatch, doubt):
     assert seen(s, q)["held_nano"] != "0" and seen(s, q)["phase"] == "rendering" and s.fal.posts == 2
 
 
+@pytest.mark.parametrize("how", ["gone for one run", "changed for one run"])
+def test_a_contradiction_between_two_good_reads_needs_two_new_ones(make, monkeypatch, how):
+    """Review V13, HIGH 5: what was proven before a contradiction counts no more, also when it is cleared at once."""
+    s, q = lost(make, monkeypatch)
+    s.quiet(23)
+    assert seen(s, q)["held_nano"] != "0"
+    first = next(iter(s.fal.requests))
+    if how == "gone for one run":
+        s.platform.hidden.add(first)
+        s.collector()
+    else:
+        ok = s.fal.ok
+        s.fal.ok = lambda rid: rid != first and ok(rid)
+        s.platform.sync()
+        s.run()
+        s.fal.ok = ok
+    s.platform.hidden.clear()
+    assert problem(s) in ("contradicted", "conflict")
+    s.collector()
+    s.collector()
+    assert problem(s) is None
+    s.minutes(50)                                                     # a whole day since the send, and good reads on both sides of it
+    assert seen(s, q)["held_nano"] != "0" and s.fal.posts == 2
+    s.quiet(2)
+    assert until(s, q, ("failed",), 30)["phase"] == "failed" and s.fal.posts == 2
+
+
 def test_a_lost_answer_is_found_in_the_lists_and_the_shot_is_used(make, monkeypatch):
     s = covered(make, monkeypatch)
     s.fal.lose_reply = {1}
