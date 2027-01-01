@@ -140,7 +140,7 @@ def test_the_worker_and_the_ledger_mean_the_same_statuses():
 
 
 @pytest.mark.parametrize("status, body, said", [
-    (403, LOCKED, True), (401, NO_KEY, True), (403, NO_KEY, False), (401, LOCKED, False), (402, LOCKED, False), (200, LOCKED, False),
+    (403, LOCKED, True), (401, NO_KEY, True), (403, NO_KEY, False), (401, LOCKED, False), (402, LOCKED, True), (402, NO_KEY, False), (200, LOCKED, False),
     (403, b'{"detail": "Forbidden"}', False), (403, b'{"detail": [{"msg": "User is locked."}]}', False), (403, b"", False),
     (403, b"<html>403 Forbidden</html>", False), (403, b"[]", False), (403, b"{}", False), (403, b'{"detail": ""}', False),
     (403, b'{"detail": "User is locked.", "request_id": "r"}', False), (403, b'{"detail": "User is locked.", "detail": "User is locked."}', False),
@@ -160,7 +160,7 @@ def http(status, body, *head, length=None):
     (http(403, LOCKED, length=len(LOCKED) + 9), "unproven_403"), (http(403, b""), "unproven_403"),
     (http(403, LOCKED, b"X-Fal-Request-Id: 0123"), "unproven_403"),                                  # a request exists
     (http(403, LOCKED, b"Content-Type: application/json"), "status_403"), (http(403, b'{"detail": "Forbidden"}'), "unproven_403"),
-    (http(402, LOCKED), "unproven_402"), (http(403, LOCKED + b" " * 5000), "unproven_403"), (http(500, LOCKED), "status_500"),
+    (http(402, LOCKED), "status_402"), (http(402, b'{"detail": "Payment required"}'), "unproven_402"), (http(403, LOCKED + b" " * 5000), "unproven_403"), (http(500, LOCKED), "status_500"),
     (http(429, LOCKED), "status_429")])
 def test_the_real_sender_reads_a_refusal_from_a_real_socket(answer, got):
     import hashlib
@@ -190,7 +190,7 @@ def test_the_real_sender_reads_a_refusal_from_a_real_socket(answer, got):
 
 @pytest.mark.parametrize("status, body, reason, log", [
     (403, LOCKED, "fal_refused", "fal_refused"), (401, NO_KEY, "fal_refused", "fal_refused"),
-    (402, LOCKED, "send_unconfirmed", "send_unconfirmed"), (403, b'{"detail": "Forbidden"}', "send_unconfirmed", "send_unconfirmed"),
+    (402, LOCKED, "fal_refused", "fal_refused"), (403, b'{"detail": "Forbidden"}', "send_unconfirmed", "send_unconfirmed"),
     (403, b"<html>proxy</html>", "send_unconfirmed", "send_unconfirmed"), (402, b"", "send_unconfirmed", "send_unconfirmed"),
     (403, b'{"detail": "User is locked.", "request_id": "r"}', "send_unconfirmed", "send_unconfirmed"),
     (429, LOCKED, "send_unconfirmed", "send_unconfirmed"), (500, LOCKED, "send_unconfirmed", "send_unconfirmed")])
