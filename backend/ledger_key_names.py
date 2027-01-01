@@ -1,8 +1,10 @@
 """R205, R206: the four Fal keys by purpose, and the only four vault entries the Fal keys page may touch.
 
 Names and text forms only, without any import of ours, so that the key service does not carry the ledger's code."""
+import json
 import re
 
+RESUME_HELD = "key_change_unfinished"
 ROLE_KEYS = "Ledger.Keys"                         # the key service's own identity; nothing else has it
 PURPOSES = ("render", "billing", "requests", "clip")
 ENTRIES = {"render": "teams-fal-happy-render", "billing": "team-fal-billing-read",
@@ -13,12 +15,16 @@ PERMIT_RE = re.compile(r"[0-9a-f]{64}")
 # What goes over the wire, in the words of ledger_wire_schema. The protocol file of 5.4.4 stays as it is: the client adds
 # these to its own copy, and the writer answers them only while its switch is on.
 _API, _COLLECT, _ADOPT, _LONG = "Ledger.Api", "Ledger.Collect", "Ledger.AdoptLong", "Ledger.DispatchLong"
-_ASKED = {"purpose": "str", "entry": "str", "mark": "str"}
+_ASKED = {"purpose": "str", "entry": "str", "mark": "str", "vaultExpiresAt": "iso"}
 KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the answer)
     "key_start": ((_API,), True, {"operation_id": "str", "versions": "object"}, {}, {"started": "true"}),
     "key_check_open": ((_API,), False, {"purpose": "str"}, {"key_id_fp": "sha256"}, {"checkId": "str"}),
     "key_permit_issue": ((_API,), True, {"check_id": "str"}, {}, {"permit": "sha256", "expiresAt": "iso"}),
-    "key_discard": ((_API,), False, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
+    "key_discard": ((_API,), True, {"purpose": "str", "version": "str"}, {}, {"state": "enum:discarded"}),
+    "key_close": ((_API,), True, {}, {}, {"state": "enum:closed"}),
+    "key_use_begin": ((_COLLECT, _ADOPT, _LONG), False, {"purpose": "str", "version": "str", "key_id_fp": "sha256", "proof": "bool"}, {},
+                      {"state": "enum:right_key|wrong_key", "useId": "str?"}),
+    "record_key_notice": ((ROLE_KEYS, _COLLECT), False, {"notice": "str"}, {}, {"said": "true"}),
     "record_key_check": ((_COLLECT,), False, {"check_id": "str", "found": "bool", "key_list_digest": "sha256"},
                          {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
     "use_key_permit": ((ROLE_KEYS,), False, {"permit": "sha256", "key_id_fp": "sha256"}, {},
@@ -26,29 +32,38 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "record_key_saved": ((ROLE_KEYS,), False, {"permit": "sha256", "version": "str"}, {}, {"saved": "true"}),
     "record_key_unclear": ((ROLE_KEYS,), False, {"permit": "sha256"}, {"refused": "bool"}, {"state": "enum:unclear|refused"}),
     "record_key_switched": ((ROLE_KEYS,), False, {"purpose": "str", "version": "str"}, {}, {"off": "true"}),
-    "settle_key_save": ((_COLLECT, _ADOPT, _LONG), False, {"mark": "str", "versions": "fresh_render"}, {}, {"state": "enum:saved|not_saved"}),
-    "record_key_proof": ((_COLLECT, _ADOPT), False, {"purpose": "str", "version": "str", "worked": "bool"}, {},
-                         {"state": "enum:active|proven|candidate|discarded"}),
+    "settle_key_save": ((_COLLECT, _ADOPT, _LONG), False, {"mark": "str", "versions": "fresh_render"}, {}, {"state": "enum:saved|unclear"}),
+    "record_key_proof": ((_COLLECT, _ADOPT), False, {"use_id": "str", "worked": "bool"}, {"item": "str"},
+                         {"state": "enum:active|candidate|discarded"}),
     "prove_render_key": ((_ADOPT,), False, {}, {}, {"state": "enum:active|waiting"}),
 }
 KEY_READS = {      # name: (roles, arguments, the answer, whether null means "none")
     "key_start_values": ((_API,), {"versions": "object"}, {"values": "object", "confirm": "sha256"}, False),
-    "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?"}, False),
+    "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?", "unclear": "any"}, False),
     "key_check": ((_API,), {"check_id": "str"}, {"purpose": "str", "state": "enum:open|unanswered|superseded|passed|refused|used", "reason": "str?",
                   "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool"}, False),
     "key_permit_values": ((_API,), {"check_id": "str"}, {"values": "object", "confirm": "sha256"}, False),
+    "key_discard_values": ((_API,), {"purpose": "str", "version": "str"}, {"values": "object", "confirm": "sha256"}, False),
+    "key_close_values": ((_API,), {}, {"values": "object", "confirm": "sha256"}, False),
+    "key_notices": ((ROLE_KEYS, _COLLECT), {}, {"notices": "any"}, False),
     "key_open_check": ((_COLLECT,), {}, {"checkId": "str", "keyIdFp": "sha256"}, True),
     "key_permit": ((ROLE_KEYS,), {"permit": "sha256"}, {"purpose": "str", "expiresAt": "iso"}, False),
     "key_switch_off": ((ROLE_KEYS, _COLLECT), {}, {"versions": "any"}, False),
     "key_unclear": ((_COLLECT, _ADOPT, _LONG), {}, _ASKED, True),
     "key_version": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str", "use": "str"},
-                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "proven": "bool"}, False),
+                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool"}, False),
 }
+NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close")      # the writer passes the claims of ADMIN's own token
 KEY_REFUSALS = (
     "keys_started", "keys_not_started", "key_check_stale", "key_permit_stale", "key_change_unfinished",
-    "key_version_changed", "key_version_missing", "key_save_held", "key_in_use", "sign_in_used", "sign_in_wrong_account",
+    "key_version_changed", "key_version_missing", "key_save_held", "key_save_open", "key_in_use", "sign_in_used", "sign_in_wrong_account",
     "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
     "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing")
+
+
+def notice_line(notice):
+    """The one line in the log that the email alert looks for. The number makes each saved version an alert of its own."""
+    return json.dumps({"event": notice["event"], "purpose": notice["purpose"], "notice": notice["notice"]})
 
 
 def with_keys(contract):

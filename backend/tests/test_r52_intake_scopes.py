@@ -47,7 +47,7 @@ IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/tr
                f"/projects/{P}/film-segments/{Q}/2/bin", f"/projects/{P}/film-segments/{Q}/2/back"}                   # 5.5
 SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
 IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview",
-            *(f"/projects/{P}/fal-keys/{x}" for x in ("checks", f"checks/{CHECK}/preview", f"checks/{CHECK}/permit", "save", "discard", "start", "start/preview"))}       # 5.5 (R205)
+            *(f"/projects/{P}/fal-keys/{x}" for x in ("checks", f"checks/{CHECK}/preview", f"checks/{CHECK}/permit", "save", "discard", "discard/preview", "unclear/preview", "unclear/close", "start", "start/preview"))}       # 5.5 (R205)
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev
 # enrollment writes, with concrete IDs.
 ALL_WRITES = {

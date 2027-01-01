@@ -1305,6 +1305,7 @@ class Ledger:
         if (r := self._op_replay(operation_id, "resume", args)) is not None:
             return r["result"]
         uti = self._owner(caller, token, *self._owner_terms(acct, "resume", args))
+        self._key_fence(acct)
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
         if [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
@@ -1315,6 +1316,20 @@ class Ledger:
             ops += self._resume_reverify(acct, challenge_id)       # §10.3 (contract v3)
         self._finish(acct, ops + self._op_new(operation_id, "resume", args, None),
                      admissionStopped=False, dispatchStopped=False)
+
+    bind_sends = False                                   # 5.5 (R211): ledger_key_writer.attach
+
+    def _key_fence(self, acct):
+        """5.5 (R211): a change of a Fal key that is not finished holds every Resume. ``ledger_key_versions`` writes the field in
+        the same commits as the change itself; without such a change there is none, and nothing differs."""
+        fence = acct.get("keyFence") or ""
+        if fence.startswith("activate:"):                # the new render key must be the activated one, and no other
+            act = self._activation(acct)
+            if act is not None and act.get("state") == "active" and act["vaultVersion"] == fence[9:]:
+                return
+        if fence:
+            from ledger_key_names import RESUME_HELD             # this refusal belongs to the keys' own part of the protocol
+            raise LedgerRefused(RESUME_HELD)
 
     def resolve_bill_anomaly(self, caller, token, *, row_key, amount_nano, operation_id=None):
         """Step-1j H2: the owner accounts for an untrusted billing row that matches no known shot by
@@ -1837,7 +1852,8 @@ class Ledger:
         nonce = secrets.token_hex(16)
         stored = {"state": SENDING, "authorizationIssued": True}
         self._finish(acct, [
-            self._upd(att, state=SENDING, sendingAt=_iso(self.clock())),
+            self._upd(att, state=SENDING, sendingAt=_iso(self.clock()),
+                      **({"activationId": acct["activationId"], "vaultVersion": vault_version, "keyIdFp": key_id_fp} if pilot and self.bind_sends else {})),
             self._upd(item, sent=True),
             self._upd(lane, inflight=attempt_key),
             self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),

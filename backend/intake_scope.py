@@ -84,7 +84,7 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/ledger/setup/{_SETUP_STEP}",
         rf"/projects/{_SCOPE_ID}/fal-keys/checks",                               # 5.5 (R205): only with the page's own switch
         rf"/projects/{_SCOPE_ID}/fal-keys/checks/[0-9a-f]{{32}}/(?:preview|permit)",
-        rf"/projects/{_SCOPE_ID}/fal-keys/(?:save|discard|start|start/preview)",
+        rf"/projects/{_SCOPE_ID}/fal-keys/(?:save|discard|discard/preview|unclear/preview|unclear/close|start|start/preview)",
     )),
 }
 # Route-level actions each scope may open (pre-review L2): a route gate must

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PICTURES = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/fal-keys")
 PICTURES.mkdir(parents=True, exist_ok=True)
 patch = pytest.MonkeyPatch()
-for k, v in {"STUDIO_FAL_KEYS": "1", "FAL_KEY_SERVICE_URL": "https://keys.internal.example", "ENABLE_PROJECT_ROUTES": "false"}.items():
+for k, v in {"STUDIO_FAL_KEYS": "1", "FAL_KEY_SERVICE_URL": "https://keys.internal.example", "STUDIO_FAL_KEYS_ADMIN": "00000000-0000-4000-8000-0000000000dd", "ENABLE_PROJECT_ROUTES": "false"}.items():
     patch.setenv(k, v)
 
 import fal_key_jobs as jobs                                                      # noqa: E402
@@ -75,12 +76,17 @@ patch.setattr(lv, "_setup_client", lambda: p.client(ROLE_API))
 def owner(project, authorization, seen=None):
     if authorization != "Bearer owner":
         raise lv._problem(403, "project_owner_required")
+    if seen is not None:
+        seen.append(SimpleNamespace(entra_object_id=OWNER))
 
 
 patch.setattr(lv, "_setup_owner", owner)
 
 
-def post(url, *, json, timeout, allow_redirects):
+patch.setattr("fal_key_callers.bearer", lambda env: "Bearer the-api")
+
+
+def post(url, *, json, headers, timeout, allow_redirects):
     class A:
         pass
     a = A()
@@ -108,6 +114,7 @@ class Handler(BaseHTTPRequestHandler):
     def _go(self):
         body = self.rfile.read(int(self.headers.get("content-length") or 0))
         if self.path == "/projects/test-sign-in":
+            time.sleep(1.1)                                                        # two sign-ins of a person are never in the same second
             claims = {} if factor["on"] else {"amr": ["pwd"]}
             text = p.owner("x", [], {}, **claims)["X-Ledger-Owner-Token"]
             return self._say(200, {"token": text})
@@ -251,7 +258,12 @@ try:
         shot("4-billing-saved")
         new = next(v for (n, v) in p.secrets.held if n == ENTRIES["billing"])
         with lock:
-            p.client(ROLE_COLLECT).command("record_key_proof", {"purpose": "billing", "version": new, "worked": True})
+            reader, fp = p.client(ROLE_COLLECT), sha256(billing.partition(":")[0].encode()).hexdigest()
+            use = reader.command("key_use_begin", {"purpose": "billing", "version": new, "key_id_fp": fp, "proof": True}).result["useId"]
+            w.clock.held = w.clock.t
+            w.full_run()
+            w.clock.held = None
+            assert reader.command("record_key_proof", {"use_id": use, "worked": True}).result == {"state": "active"}
             p.service.tidy({})
         page.get_by_text("End it in Fal too,").wait_for(timeout=40_000)
 
@@ -275,8 +287,44 @@ try:
         page.get_by_role("button", name="Check the clip key now").click()
         until("The clip key")
 
+        # a saved key that is not wanted after all: two clicks, and "discarded" is not yet "switched off"
+        p.service.tidy, tidy = lambda body=None: {"off": 0}, p.service.tidy
+        enter("clip", make("clip"))
+        until("This key is right")
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.get_by_text("The new clip key is saved").wait_for()
+        page.get_by_role("button", name="Discard the new clip key").click()
+        page.get_by_role("button", name="Sign in and discard").wait_for()
+        shot("6-discard")
+        page.get_by_role("button", name="Sign in and discard").click()
+        try:
+            page.get_by_text("It is not switched off yet").wait_for()
+        except Exception:
+            shot("stuck")
+            raise AssertionError(page.inner_text("main"))
+        page.get_by_text("not switched off yet.", exact=True).wait_for(timeout=40_000)
+        shot("7-discarded")
+        with lock:
+            assert tidy({}) == {"off": 1}
+        page.get_by_text("The old or discarded clip key is off here").wait_for(timeout=40_000)
+
+        # a save whose answer was lost, and that nobody finds
+        p.secrets.fail = OSError()
+        enter("clip", make("clip"))
+        until("This key is right")
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.get_by_role("heading", name="One save is unclear").wait_for(timeout=40_000)
+        assert page.get_by_label("New key from Fal").is_disabled()
+        shot("8-unclear")
+        row = w.row("keypermit:" + w.acct()["keyPermitId"])
+        row["usedAt"], row["looks"] = (w.clock() - timedelta(hours=2)).isoformat(), 3
+        page.get_by_role("button", name="I have looked in Azure. End it").click(timeout=40_000)
+        page.get_by_role("button", name="Sign in and end it").click()
+        page.get_by_text("The unclear save is ended").wait_for()
+        page.get_by_role("heading", name="One save is unclear").wait_for(state="hidden")
+
         page.set_viewport_size({"width": 400, "height": 900})
-        shot("6-phone")
+        shot("9-phone")
         wide = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
         everything = "\n".join(seen) + page.content() + page.evaluate("JSON.stringify([{...localStorage}, {...sessionStorage}])") + json.dumps(p.lines)
         for key in (billing, render):

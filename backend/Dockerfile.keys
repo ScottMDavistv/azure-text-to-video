@@ -30,7 +30,7 @@ RUN --mount=type=bind,source=.,target=/mnt/v501-build \
     rm -rf /tmp/v501-wheels
 
 # Exactly its own file and the ledger client's closure, with the contract file the client reads at import.
-COPY ledger_client.py ledger_identity.py ledger_inventory.py ledger_key_names.py ledger_wire_schema.py r184_observability.py ./
+COPY fal_key_callers.py ledger_client.py ledger_identity.py ledger_inventory.py ledger_key_names.py ledger_wire_schema.py r184_observability.py ./
 COPY ledger_writer_protocol.json ./
 COPY fal_key_service/service.py ./fal_key_service.py
 

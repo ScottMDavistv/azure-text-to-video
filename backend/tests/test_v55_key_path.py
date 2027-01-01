@@ -41,7 +41,9 @@ def signed(claims):
 
 class Path:
     def __init__(self, monkeypatch, on=True):
+        self.monkeypatch = monkeypatch
         self.w = w = World()
+        w.ledger.bind_sends = False                                          # only the writer's own switch turns it on
         w.clock.t = datetime.now(timezone.utc).replace(microsecond=0)        # tokens are checked against the real clock
         w.new_epoch()
         jwks = MagicMock()
@@ -82,6 +84,10 @@ class Path:
         api = self.client(ROLE_API)
         values = api.read("key_permit_values", {"check_id": cid}).result["values"]
         return api.command("key_permit_issue", {"check_id": cid}, owner_headers=self.owner("keyPermit", ["keycheck:" + cid], values, **claims))
+
+    def discard(self, purpose, version, **claims):
+        return self.client(ROLE_API).command("key_discard", {"purpose": purpose, "version": version}, owner_headers=self.owner(
+            "keyDiscard", ["keyslot:" + purpose], {"purpose": purpose, "version": version}, **{"auth_time": int(time.time()) + 1, **claims}))
 
     def save(self, purpose):
         permit = self.permit(self.checked(purpose)).result["permit"]
@@ -157,22 +163,39 @@ def test_the_sign_in_comes_from_the_token_and_from_nowhere_else(p):
 
 
 # ---------------------------------------------------------------- the balance reader
+def _as_recorded(real, client, purpose, version, fp, proof):
+    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof})
+    assert o.kind == COMMITTED and o.result["state"] == "right_key", o.code
+    return o.result["useId"]
+
+
 class Source:
     """The balance reader's evidence source: its two reads, good or bad."""
     account = base.ACCOUNT
 
     def __init__(self, ok=True, read="read", fail=False):
-        self.ok, self.read, self.fail, self.reader = ok, read, fail, SimpleNamespace(begin=lambda: None, end=lambda: None)
+        self.ok, self.read, self.fail, self.reader = ok, read, fail, SimpleNamespace(begin=lambda: None, end=lambda: None, read_keys=lambda: self.keys)
+        self.keys, self.publish = ("made-up-billing:x", "made-up-requests:x"), None
 
     def rows(self):
+        self.reader.read_keys()
         if self.fail:
             raise RuntimeError
+        if self.publish:
+            self.publish()                                                # the run's own rows, in the real ledger
         yield {"kind": "obs", "ok": self.ok}
         yield {"kind": "recon", "readStatus": self.read}
 
 
-def reader_run(p, source, *, said=None, code=0, post=None, listing=None):
+def reader_run(p, source, *, said=None, code=0, post=None, listing=None, keys=None):
     used = {}
+    source.keys = keys or ("billing:x", "requests:x")
+    if keys is None:                                                          # the vault's keys are the recorded ones
+        held = {p.w.slot(x)[part]["version"]: p.w.slot(x)[part]["keyIdFp"] for x in ("billing", "requests") for part in ("active", "candidate") if p.w.slot(x)[part]}
+        real = jobs.begin_use
+        p.monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof: _as_recorded(real, client, purpose, version, held[version], proof))
+    if source.ok and source.read == "read" and not said:
+        source.publish = p.w.full_run
 
     def run(*, env, connect, out, source, state):
         used.update(env)
@@ -198,6 +221,7 @@ def test_the_balance_reader_proves_a_new_key_and_the_old_one_is_switched_off(p):
     assert (code, used) == (0, new) and keys["proof"] == "active" and keys["tidy"] == "asked"
     assert p.secrets.held[(ENTRIES["billing"], V["billing"])]["enabled"] is False
     assert reader_run(p, Source())[1:] == (new, {})                                          # from now on simply in use
+    assert p.w.ledger.bind_sends is True
     shown = {k["purpose"]: k for k in p.client(ROLE_API).read("key_status").result["keys"]}
     assert shown["billing"]["state"] == "in_use" and shown["billing"]["oldStillOn"] is False
 
@@ -218,9 +242,29 @@ def test_a_run_that_stops_for_another_reason_says_nothing_about_the_key(p):
     assert p.w.slot("billing")["candidate"]["version"] == new
 
 
+def test_a_key_that_is_not_the_recorded_one_is_never_used(p):
+    called = []
+    source = Source()
+    source.publish = lambda: called.append("read from Fal")
+    out = reader_run(p, source, keys=("somebody:x", "else:x"))[2]
+    assert out == {"job": "fal-keys", "key": "not_the_recorded_one"} and called == []                                         # the run ended before its first read
+    assert p.w.slot("billing")["active"]["version"] == V["billing"]
+    shown = {k["purpose"]: k["state"] for k in p.client(ROLE_API).read("key_status").result["keys"]}
+    assert shown["billing"] == "wrong_key"
+
+
+def test_the_balance_reader_says_a_notice_that_the_key_service_could_not_say(p, capsys):
+    p.service._tell = lambda: None                                            # it died right after the save
+    p.save("billing")
+    client, out = p.client(ROLE_COLLECT), io.StringIO()
+    jobs.say_notices(client, out)
+    jobs.say_notices(client, out)
+    assert [json.loads(x) for x in out.getvalue().splitlines()] == [{"event": "fal-key-saved", "purpose": "billing", "notice": "billing-000001"}]
+
+
 def test_without_the_ledgers_word_the_balance_reader_does_not_run(p):
     p.w.table.rows.pop((f"fal:{base.ACCOUNT}", "keyslot:requests"))
-    code, used, _ = reader_run(p, Source())
+    code, used, _ = reader_run(p, Source(), keys=("a:x", "b:x"))
     assert (code, used) == (5, None)
 
 
@@ -252,21 +296,26 @@ def test_the_rendering_job_attests_the_new_key_and_cannot_send_before_it_is_acti
 def test_without_any_key_the_rendering_job_is_idle(p, monkeypatch):
     monkeypatch.setattr(jobs, "after_work", lambda client, env, listing=None: "looked")
     new = p.save("render")
-    p.client(ROLE_API).command("key_discard", {"purpose": "render", "version": new})
+    p.discard("render", new)
     assert lane(p) == (0, {"lane": "long-video", "idle": "no key in use", "unclear": "looked"}, False)
 
 
 # ---------------------------------------------------------------- the clip-saving job
-def clips(p, shots, monkeypatch):
+def clips(p, shots, monkeypatch, key=None, work=lambda: None):
     monkeypatch.setattr(ledger_adopter_main, "validate_settings", lambda env: None)
-    monkeypatch.setattr(ledger_adopter_main, "tick", lambda *a, **k: (0, {"shots": shots} if shots else {"idle": True}))
+    monkeypatch.setattr(ledger_adopter_main, "tick", lambda *a, **k: work() or (0, {"approval": "a1", "shots": shots} if shots else {"idle": True}))
     monkeypatch.setattr(jobs, "after_work", lambda client, env, listing=None: None)
     seen, out = {}, io.StringIO()
 
     def deps(env):
         seen.update(env)
-        return {"fal": None, "container": None, "load": None, "validate": None}
+        slot = p.w.slot("clip")
+        kid = key or next(part["keyIdFp"] for part in slot.values() if part and part["version"] == env["STUDIO_FAL_ADOPTER_SECRET_VERSION"])
+        return {"fal": SimpleNamespace(client=SimpleNamespace(api_key=kid)), "container": None, "load": None, "validate": None}
     monkeypatch.setattr(ledger_adopter_main, "_production", deps)
+    if key is None:                                                           # the vault's key is the recorded one
+        real = jobs.begin_use
+        monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, fp, *, proof: _as_recorded(real, client, purpose, version, fp, proof))
     code = ledger_adopter_main.main([], env={"LEDGER_KEY_VERSIONS": "1"}, connect=lambda e: p.client(ROLE_ADOPT_LONG), out=out)
     return code, seen.get("STUDIO_FAL_ADOPTER_SECRET_VERSION"), json.loads(out.getvalue()).get("falKeys")
 
@@ -276,10 +325,11 @@ def test_the_first_saved_clip_proves_the_clip_key(p, monkeypatch):
     for quiet in ([], [{"state": "running", "detail": "provider_running"}], [{"state": "held", "detail": "provider_failed"}]):
         assert clips(p, quiet, monkeypatch) == (0, new, {})
     p.w.resume(vault=V["render"])                                            # clips are saved while a video is being built
-    assert clips(p, [{"state": "archived", "detail": "recorded"}], monkeypatch) == (0, new, {"proof": "proven"})
-    assert clips(p, [], monkeypatch)[1] == V["clip"]                         # kept; the old one stays in use until nothing is built
-    p.w.stop()
-    assert clips(p, [], monkeypatch)[1] == new and p.w.slot("clip")["active"]["version"] == new
+    saved = [{"position": 1, "state": "archived", "detail": "recorded"}]
+    assert clips(p, saved, monkeypatch) == (0, new, {"proof": "candidate"})  # said, but the ledger has no such clip
+    assert clips(p, saved, monkeypatch, work=lambda: p.w.archived("item:a1:000") and None) == (0, new, {"proof": "active"})
+    assert clips(p, [], monkeypatch)[1] == new                               # in use at once, also while a video is being built
+    assert p.w.slot("clip")["active"]["version"] == new and p.w.k.read_switch_off(p.w.keys) == {"versions": []}
 
 
 def test_two_clips_that_cannot_be_read_bring_the_old_clip_key_back(p, monkeypatch):
@@ -287,6 +337,12 @@ def test_two_clips_that_cannot_be_read_bring_the_old_clip_key_back(p, monkeypatc
     bad = [{"state": "held", "detail": "adopter_unverified"}]
     assert clips(p, bad, monkeypatch)[2] == {"proof": "candidate"} and clips(p, bad, monkeypatch)[2] == {"proof": "discarded"}
     assert clips(p, [], monkeypatch)[1] == V["clip"]
+
+
+def test_a_clip_key_that_is_not_the_recorded_one_is_never_used(p, monkeypatch):
+    monkeypatch.setattr(ledger_adopter_main, "validate_settings", lambda env: None)
+    code, _, keys = clips(p, [{"position": 1, "state": "archived", "detail": "recorded"}], monkeypatch, key="somebody:x")
+    assert (code, keys) == (5, None)
 
 
 @pytest.mark.parametrize("value", ["true", "2", ""])
@@ -314,8 +370,8 @@ def test_the_writer_logs_every_key_command_without_what_was_sent(p, monkeypatch,
     p.save("billing")
     mine = [f for e, f in told if e == "writer_command" and f.get("outcome")]
     assert [(f["command"], f["outcome"]) for f in mine] == [(c, "committed") for c in (
-        "key_check_open", "record_key_check", "key_permit_issue", "use_key_permit", "record_key_saved")]
+        "key_check_open", "record_key_check", "key_permit_issue", "use_key_permit", "record_key_saved", "record_key_notice")]
     told.clear()
-    assert p.client(ROLE_API).command("key_discard", {"purpose": "billing", "version": "0" * 32}).code == "key_version_changed"
+    assert p.discard("billing", "0" * 32).code == "key_version_changed"
     assert ("no_write", "key_version_changed") in [(f.get("outcome"), f.get("reason")) for e, f in told if e == "writer_command"]
     assert FP not in str(told) and KEY not in str(told)
