@@ -18,6 +18,7 @@ import StudioStart from './StudioStart'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
 import FalKeys from './FalKeys'
+import { MoneyReading } from './moneyReading'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
 import { afterFirstRead } from './firstVisit.mjs'
 import { readProjects, rememberProjects } from './studioProjectCache.mjs'
@@ -36,6 +37,7 @@ const r184Ledger = import.meta.env.VITE_ENABLE_R184_LEDGER === 'true'
 // R184 P11: the owner's ledger setup page (needs the ledger flag too).
 const r184Setup = r184Ledger && import.meta.env.VITE_ENABLE_R184_SETUP === 'true'
 const falKeysPage = r184Setup && import.meta.env.VITE_ENABLE_FAL_KEYS === 'true'      // 5.5 (R205)
+const moneyApart = r184Ledger && import.meta.env.VITE_ENABLE_MONEY_APART === 'true'      // 5.5 (R188)
 // Release 5.4: Studio as pages, and versions of finished videos. Each has its own switch.
 const studioPages = r184Ledger && import.meta.env.VITE_ENABLE_STUDIO_PAGES === 'true'
 const filmVersions = studioPages && import.meta.env.VITE_ENABLE_FILM_VERSIONS === 'true'
@@ -871,6 +873,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }, [api, projectId, validHistoryProject, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
+  const readMoneyOf = useMemo(() => moneyApart && projectId ? (quoteId: string, signal: AbortSignal) => api.longVideoMoney(projectId, quoteId, signal) : null, [api, projectId])      // 5.5 (R188)
   const falKeys = useMemo(() => falKeysPage && projectId && validHistoryProject ? api.falKeys(projectId) : null, [api, projectId, validHistoryProject])
   if (falKeys && canOpenLongVideo && keysProject === projectId) return (
     <FalKeys key={accountIdentity + ':keys:' + projectId} api={falKeys} onClose={() => setKeysProject(null)}
@@ -894,6 +897,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       }} />
   )
   if (canOpenLongVideo && (draftProject === projectId || (studioPages && otherTools !== projectId))) return (
+    <MoneyReading value={readMoneyOf}>
     <LongVideoStudio key={accountIdentity + ":" + projectId} projectName={selectedProject?.name ?? projectId}
       estimate={(plan, signal) => api.longVideoPreview(projectId, plan, signal)}
       readBilling={billingReadsEnabled ? readBilling : undefined}
@@ -927,6 +931,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         services: api.services(projectId), stopLedger: signal => api.ledgerSetupStop(projectId, signal), readLedger: signal => api.ledgerSetupStatus(projectId, signal),
         openSetup: falKeys ? () => setKeysProject(projectId) : r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
       onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />
+    </MoneyReading>
   )
 
   if (adminView && accountIdentity) return <div>

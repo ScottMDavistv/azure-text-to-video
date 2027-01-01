@@ -1,4 +1,5 @@
 import { segmentsApi } from './filmSegments.mjs'
+import { readMoneyApart } from './moneyApart.mjs'
 import { readFilmCheck } from './contentSafety.mjs'
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
@@ -594,6 +595,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const quote = validateProjectId(quoteId)
       const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/build', { signal, interactive: false })
       return readBuildStatus(data, id, quote)
+    },
+    /** 5.5 (R188): held, booked and billed of each shot. null: the server has it switched off, or there is no approval. */
+    async longVideoMoney(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId), quote = validateProjectId(quoteId)
+      try { return readMoneyApart(await request('/projects/' + id + '/long-video/quotes/' + quote + '/money', { signal, interactive: false }), id, quote) }
+      catch (cause) { if (cause?.status === 404 || cause?.status === 405) return null; throw cause }
     },
     // Release 5.4: the prompts a finished video was made from. Asked for only by "Start from the old prompt".
     async longVideoPrompts(projectId, quoteId, signal) {

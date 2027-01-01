@@ -19,7 +19,7 @@ import re
 import secrets
 
 from studio_owner_gateway import pins, routes
-from . import billing, fal_keys, segments, timeline, versions
+from . import billing, fal_keys, money, segments, timeline, versions
 from studio_owner_gateway.app import SECURITY_HEADERS, OwnerGateway
 from studio_owner_gateway.config import OwnerBinding, canonical_uuid
 from studio_owner_gateway.tokens import (
@@ -1030,6 +1030,7 @@ class DurableOwnerGateway(OwnerGateway):
         self.film_versions = self.r184_ledger and environ.get("STUDIO_ENABLE_FILM_VERSIONS") == "true"      # 5.4 part 2
         self.segments = self.film_versions and environ.get("STUDIO_ENABLE_SEGMENT_LIBRARY") == "true"               # 5.5 (R220)
         self.fal_keys = self.r184_setup and environ.get("STUDIO_ENABLE_FAL_KEYS") == "true"                # 5.5 (R205)
+        self.money_apart = self.r184_ledger and environ.get("STUDIO_ENABLE_MONEY_APART") == "true"          # 5.5 (R188)
         self.wake_at_start = environ.get("STUDIO_WAKE_API_AT_START") == "true"                                   # 5.5 (R238)
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
         self.billing_config = billing.settings(environ)
@@ -1050,6 +1051,8 @@ class DurableOwnerGateway(OwnerGateway):
             read_routes += segments.READS
         if self.fal_keys:
             read_routes += fal_keys.READS
+        if self.money_apart:
+            read_routes += (money.ROUTE,)
         return routes.match(method, path, query, read_routes=read_routes)
 
     def _video_limit(self, route):
@@ -1079,6 +1082,14 @@ class DurableOwnerGateway(OwnerGateway):
                 answer = (versions if route.name in versions.NAMES else segments).read(route.name, await asyncio.to_thread(_response_object, response))
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Video versions unavailable.")
+                return route.name, 502, "upstream-unexpected"
+            await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+            return route.name, 200, "forwarded"
+        if route.name == money.ROUTE.name:                                                                     # 5.5 (R188)
+            try:
+                answer = money.read(await asyncio.to_thread(_response_object, response), self.binding.project_id)
+            except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+                await self._deny(send, 502, "Amounts unavailable.")
                 return route.name, 502, "upstream-unexpected"
             await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
             return route.name, 200, "forwarded"

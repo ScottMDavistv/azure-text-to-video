@@ -31,7 +31,8 @@ function Az-Json([string[]]$A) {
     return ($t | ConvertFrom-Json -AsHashtable)
 }
 function Read-App([string]$AppId) {
-    $a = Az-Json @('rest', '--method', 'get', '--url', "https://graph.microsoft.com/v1.0/applications(appId='$AppId')?`$select=id,appId,displayName,api,optionalClaims")
+    # on Windows az is a batch file: no brackets, quotes or "&" may be in an argument
+    $a = Az-Json @('ad', 'app', 'show', '--id', $AppId)
     if ($null -eq $a -or $a['appId'] -cne $AppId) { throw "app $AppId not found" }
     if ($a['api']['requestedAccessTokenVersion'] -ne 2) { throw "app $AppId does not use version 2 access tokens; stop and report" }
     return $a

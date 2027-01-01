@@ -89,6 +89,7 @@ export function createVideoApi(options: {
   longVideoRedo(projectId: string, baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal?: AbortSignal): Promise<BoundQuote>
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
+  longVideoMoney(projectId: string, quoteId: string, signal?: AbortSignal): Promise<import('./moneyApart.mjs').MoneyApart | null>
   longVideoPrompts(projectId: string, quoteId: string, signal?: AbortSignal): Promise<OldPrompt[]>
   segments(projectId: string): import('./filmSegments.mjs').SegmentsApi
   films(projectId: string): FilmsApi
