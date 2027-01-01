@@ -1,4 +1,5 @@
 {
+ "name": "1-mp4",
  "release": "5.5.0, first part: for the MP4",
  "subscription": "@@SUBSCRIPTION@@",
  "api_version": "2024-03-01",
@@ -235,6 +236,7 @@
    "STUDIO_SPEECH_HD_MICRO_PER_MILLION",
    "STUDIO_VOICE_TONES",
    "STUDIO_FILM_PRICES",
+   "STUDIO_VERSIONS_TABLE_ID",
    "STUDIO_SEGMENT_LIBRARY",
    "STUDIO_FAL_KEYS",
    "STUDIO_FAL_EXPIRY_DAYS",
@@ -294,7 +296,10 @@
      "probes": [
       "api-programs"
      ],
-     "image": "@@API_IMAGE@@"
+     "image": "@@API_IMAGE@@",
+     "env": {
+      "STUDIO_VERSIONS_TABLE_ID": "@@VERSIONS_TABLE_ID@@"
+     }
     },
     {
      "id": "api-visitors",
@@ -319,7 +324,7 @@
      "needs": [
       "api-old-off"
      ],
-     "quiet_seconds": 0,
+     "quiet_seconds": 300,
      "image": "@@STUDIO_IMAGE@@",
      "revision": "r55-550",
      "web": [
@@ -408,7 +413,7 @@
      "needs": [
       "studio"
      ],
-     "quiet_seconds": 0,
+     "quiet_seconds": 300,
      "env": {
       "STUDIO_WAKE_API_AT_START": "true"
      },

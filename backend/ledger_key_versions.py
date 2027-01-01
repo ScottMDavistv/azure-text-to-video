@@ -22,7 +22,7 @@ Rows, all in the ledger's one partition, so that every step is one conditional w
     keyslot:<purpose>   active, candidate, retiring: {version, keyIdFp, expiresAt, at}, a counter, what was last seen at work
     keyrun:<use>        one row for each loading of a key, kept for good: purpose, version, fingerprint, job, execution, identity, when, and how it ended
     keyopen:<purpose>:<n>   which of them are not known to be over. Nothing leaves this list by its age or its length
-    keyrunend:<execution>   Azure's own record of a run that ADMIN ended here, kept for good
+    keyrunend:<execution>:<n>   Azure's own record of a run that ADMIN ended here, kept for good
     keyhandover         ADMIN's word that the install's receipt shows the end of every older run
     keycheck:<id>, keypermit:<id>, keyuse:<id>, keyhist:<purpose>:<n>, keynotice:<id>, signin:<sign-in id>
     account.keyFence    "" | "write" | "retire" | "proof" | "activate:<version>:<fingerprint>": while it stands, nobody can press Resume
@@ -279,11 +279,16 @@ class KeyVersions:
         return {"done": True}
 
     # ------------------------------------------------------------------ the billing key has ended: nothing can look a key up
-    def record_refused(self, caller, *, version):
-        """The balance reader: Fal itself refused the billing key in use (401 or 403). A slow or broken Fal is not told here."""
+    def record_refused(self, caller, *, version, use_id):
+        """The balance reader: Fal itself refused the billing key in use (401 or 403). A slow or broken Fal is not told here. Only the run
+        that loaded it can say so, and only until it is over: a late word changes nothing."""
         self.l._role(caller, ROLE_COLLECT)
         acct, slot = self.l._begin(), self._slot("billing")
         _need(slot is not None and self._part(slot, "active")["version"] == _match(VERSION_RE, version), "key_version_changed")
+        use = self.l._get("keyrun:" + _match(ID_RE, use_id))
+        _need(use is not None and (use["purpose"], use["version"], use["byOid"]) == ("billing", version, caller.oid), "key_version_changed")
+        if use["state"] != "open":
+            return {"noted": False}
         self.l._finish(acct, [self._put(slot, refusedVersion=version, refusedAt=_iso(self._now())), self.l._audit("keyRefusedByFal", caller, purpose="billing", version=version)])
         return {"noted": True}
 
@@ -321,7 +326,7 @@ class KeyVersions:
         acct, slot = self.l._begin(), self._slot("billing")
         use = self.l._get("keyuse:" + _match(ID_RE, use_id))
         cand = self._part(slot, "candidate")
-        _need(use is not None and use["state"] == "open" and use["byOid"] == caller.oid and cand is not None and cand.get("itself") is True
+        _need(use is not None and use["state"] == "open" and self.l._get("keyrun:" + use_id)["state"] == "open" and use["byOid"] == caller.oid and cand is not None and cand.get("itself") is True
               and slot.get("proofId") == use_id and use["version"] == cand["version"], "key_version_changed")
         _need(not found or key_id_fp == cand["keyIdFp"])
         reason = self._judge("billing", cand["keyIdFp"], found, team_fp, effective, True)
@@ -702,12 +707,13 @@ class KeyVersions:
         at = slot.get("seenAt") if slot.get("seenVersion") == version else None
         return at if at and self._now() - _utc(at) <= SEEN_LIFE else None
 
-    def begin_use(self, caller, *, purpose, version, key_id_fp, proof, execution, vault_end=None):
+    def begin_use(self, caller, *, purpose, version, key_id_fp, proof, execution, claim=None, vault_end=None):
         """A job has read this version from the vault and worked out which key it holds. Another key than the ledger's own record
         stops the job, and Studio shows it. For a new key this opens the one named proof run; a run that was opened before and
         never reported says nothing. Each run is written down before it uses the key, in every case, also a render key that is only
         loaded to be attested; ``end_use`` says that it is over. ``execution``: Azure's name of this run, which has to be one of the
-        approved job. ``vault_end``: the end date that the vault itself gave together with the key."""
+        approved job. ``claim``: only the balance reader: the claim that the writer issued to this very run. Without it the loading is only a
+        look at a key before the run has a claim: it holds the version like any other, and no evidence can ever name it. ``vault_end``: the end date that the vault itself gave together with the key."""
         _purpose(purpose)
         self.l._role(caller, _USER[purpose])
         _match(VERSION_RE, version), _fp(key_id_fp)
@@ -719,6 +725,9 @@ class KeyVersions:
             except (TypeError, ValueError):
                 _refuse("invalid_request")
         acct = self.l._begin()
+        if claim is not None:                            # a run that came late, after another has taken over, gets no key under the other's claim
+            _need(purpose in _ONE_RUN)
+            self.l._claim_fence(acct, claim)
         slot = self._slot(purpose)
         _need(slot is not None, "keys_not_started")
         attest = proof and purpose == "render"
@@ -729,8 +738,8 @@ class KeyVersions:
             self.l._finish(acct, [self._put(slot, wrongVersion=version), self.l._audit("keyWrong", caller, purpose=purpose, version=version)])
             return {"state": "wrong_key", "useId": None}
         uid, now = secrets.token_hex(16), _iso(self._now())
-        mine = purpose in _ONE_RUN
-        claim, epoch = (str(acct.get("collectorClaim", "0")), int(acct.get("collectorEpoch", 0))) if mine else ("", 0)
+        epoch = int(acct.get("collectorEpoch", 0)) if claim is not None else 0
+        claim = str(claim) if claim is not None else ""
         run = [self.l._new("keyrun:" + uid, purpose=purpose, version=version, keyIdFp=key_id_fp, job=self._job(purpose), execution=execution,
                            byOid=caller.oid, at=now, claim=claim, epoch=epoch, lane="", state="open", endedAt=""),
                *self._open_ops(purpose, {uid: [version, claim]})]
@@ -813,8 +822,15 @@ class KeyVersions:
         return {"ended": True}
 
     def _close(self, rows, state):
-        gone = {r["RowKey"][7:] for r in rows}
-        return [*(self.l._upd(r, state=state, endedAt=_iso(self._now())) for r in rows),
+        """The uses, and with them their open proofs: what a run says about its proof after its end changes nothing."""
+        gone, ops = {r["RowKey"][7:] for r in rows}, []
+        for r in rows:
+            proof, slot = self.l._get("keyuse:" + r["RowKey"][7:]), self._slot(r["purpose"])
+            if proof is not None and proof["state"] == "open":
+                ops.append(self.l._upd(proof, state="ended", endedAt=_iso(self._now())))
+                if slot is not None and slot.get("proofId") == r["RowKey"][7:]:
+                    ops.append(self._put(slot, proofId=""))
+        return [*ops, *(self.l._upd(r, state=state, endedAt=_iso(self._now())) for r in rows),
                 *(op for p in sorted({r["purpose"] for r in rows}) for op in self._open_ops(p, over=gone))]
 
     def bind_lane(self, caller, *, use_id):
@@ -854,7 +870,10 @@ class KeyVersions:
         rows = [r for p in PURPOSES if self._job(p) == job for u in self._open(p) if (r := self.l._get("keyrun:" + u))["execution"] == record["name"]]
         _need(rows, "key_run_other")
         _need(all(start - SKEW <= _utc(r["at"]) <= end + SKEW for r in rows) and start <= end <= self._now() + SKEW, "key_run_record")
-        return {**record, "id": f"{job}/executions/{record['name']}", "startTime": _iso(start), "endTime": _iso(end)}, rows
+        clean = {**record, "id": f"{job}/executions/{record['name']}", "startTime": _iso(start), "endTime": _iso(end)}
+        # a run ends once: what Azure says about it now must be what it said before. Each ending has a row of its own, which never changes
+        _need(all(r["record"] == _canon_json(clean) for r in self.l._rows(f"keyrunend:{record['name']}:")), "key_run_record")
+        return clean, rows
 
     def read_run_end_preview(self, caller, *, record):
         self.l._role(caller, ROLE_API)
@@ -869,23 +888,24 @@ class KeyVersions:
         clean, rows = self._ended_runs(record)
         uti = self._owner_once(caller, token, "keyRunEnd", ["keyrunend:" + clean["name"]], values)
         once = self._fresh_once(token, sign_in, started_at=None, used="keyRunEnd")
-        text, name = _canon_json(clean), "keyrunend:" + clean["name"]
-        prior = self.l._get(name)                        # the same run had loaded another key as well: both words are kept
-        row = (self.l._new(name, record=text, digest=sha256(text.encode()).hexdigest(), uses=json.dumps(values["uses"]), ownerOid=token.oid, at=_iso(self._now())) if prior is None
-               else self.l._upd(prior, uses=json.dumps(sorted({*json.loads(prior["uses"]), *values["uses"]}))))
+        text, earlier = _canon_json(clean), self.l._rows(f"keyrunend:{clean['name']}:")
+        row = self.l._new(f"keyrunend:{clean['name']}:{len(earlier):06d}", record=text, digest=sha256(text.encode()).hexdigest(), uses=json.dumps(values["uses"]), ownerOid=token.oid, at=_iso(self._now()))
         self.l._finish(acct, uti + once + [row, *self._close(rows, "ended_by_admin"), self.l._audit("keyRunEnd", caller, execution=clean["name"], status=clean["status"], uti=token.uti)])
         return {"state": "over"}
 
     def stamp(self, caller, claim):
         """R211: for a row of the balance reader: which loaded keys its run uses, each with the six facts of its use. Worked out here from
-        the run's own claim, never taken from the run. One use for each key, or none is named."""
+        the claim that the writer issued to this run and that each use was written down with. If more than one use could be meant for a
+        key, or the uses are of different runs of Azure, none is named."""
         uses = {}
         for p in _ONE_RUN:
             mine = [u for u, v in self._open(p).items() if v[1] == str(int(claim))]
-            facts = self._facts_of(p, mine[-1]) if mine else None        # a key that checked itself has loaded twice: the later use is the run's
-            if facts is not None and facts["byOid"] == caller.oid:
+            facts = self._facts_of(p, mine[0]) if len(mine) == 1 else None
+            if len(mine) > 1:
+                return {}
+            if facts is not None and facts["byOid"] == caller.oid and self.l._get("keyrun:" + mine[0])["claim"] == str(int(claim)):
                 uses[p] = facts
-        return {"keyUses": _canon_json(uses)} if uses else {}
+        return {"keyUses": _canon_json(uses)} if uses and len({u["execution"] for u in uses.values()}) == 1 else {}
 
     def record_archive(self, caller, *, use_id, bind_id, blob_key, blob_etag, size_bytes, sha256):
         """The ledger's own record of a saved clip, together with the six facts of the key use that fetched it."""
@@ -905,7 +925,7 @@ class KeyVersions:
             row = self.l._get("archive:" + item) if type(item) is str and 0 < len(item) <= 200 else None
             return row["RowKey"] if row is not None and _utc(row["committedAt"]) >= after and self._named("clip", row, part) == mine else ""
         epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
-        if (str(acct.get("collectorClaim", "0")), epoch) != (use["claim"], int(use["epoch"])):
+        if not use["claim"] or (str(acct.get("collectorClaim", "0")), epoch) != (use["claim"], int(use["epoch"])):
             return ""                                    # another run has taken over since this one loaded the key
         tick, facts = self._whole_run(epoch, gen, use["purpose"], part)
         whole = tick is not None and facts == mine and tick.get("claim") == use["claim"] and bool(tick.get("committedAt")) and _utc(tick["committedAt"]) >= after
@@ -941,6 +961,8 @@ class KeyVersions:
         _need(use["byOid"] == caller.oid, "role_denied")
         if use["state"] != "open":
             return {"state": use["state"]}
+        if self.l._get("keyrun:" + use_id)["state"] != "open":
+            return {"state": "ended"}                    # the run is over, by its own word or by ADMIN's: a late report changes nothing
         purpose, version = use["purpose"], use["version"]
         slot = self._slot(purpose)
         cand = self._part(slot, "candidate")

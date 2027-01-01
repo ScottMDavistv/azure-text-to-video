@@ -1,5 +1,11 @@
 {
+ "name": "4-voice-every-minute",
  "release": "5.5.0, the voice job looks every minute",
+ "after": {
+  "1-mp4": [
+   "voice-switches"
+  ]
+ },
  "subscription": "@@SUBSCRIPTION@@",
  "api_version": "2024-03-01",
  "log_workspace": "@@LOG_WORKSPACE@@",

@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 now = lambda: datetime.now(timezone.utc)  # noqa: E731
+MADE = "2026-12-31T00:00:00+00:00"
 iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S+00:00")  # noqa: E731
 
 
@@ -28,6 +29,8 @@ def main(argv):
             fault["times"] -= 1
         if fault and fault["how"] == "refuse":
             code, err = 1, fault["error"]
+            if fault.get("logged"):                                  # Azure read the question, said no, and wrote that down
+                write_down(world, argv, state="Failed", under=fault["logged"])
         else:
             try:
                 out = answer(world, argv, line, fault)
@@ -51,6 +54,21 @@ def option(argv, name):
     return argv[argv.index(name) + 1]
 
 
+def resource(argv, kind, tail=""):
+    return f"/subscriptions/{option(argv, '--subscription')}/resourceGroups/{option(argv, '-g')}/providers/Microsoft.App/{kind}/{option(argv, '-n')}{tail}"
+
+
+def write_down(world, argv, state="Succeeded", under="OK"):
+    """Azure's activity log: two entries for a change or a start, seen by others ``activity_late`` calls later."""
+    path, number = option(argv, "--url").split("?")[0].split("management.azure.com")[1], option(argv, "--headers").split("=")[1]
+    kind, rest = path.split("/providers/Microsoft.App/")[1].split("/")[0], path.split("/")[-1]
+    does = f"Microsoft.App/{kind}/start/action" if rest == "start" else f"Microsoft.App/{kind}/revisions/deactivate/action" if rest == "deactivate" else f"Microsoft.App/{kind}/write"
+    world["n_ops"] = world.get("n_ops", 0) + 1
+    for s in ("Started", state):
+        world.setdefault("activity", []).append({"from": len(world["calls"]) + world.get("activity_late", 2), "category": {"value": "Administrative"}, "operationName": {"value": does}, "resourceId": path[:-len(rest) - 1] if rest in ("start", "deactivate") else path,
+                                                 "correlationId": number, "operationId": f"op-{world['n_ops']}", "eventTimestamp": iso(now()), "status": {"value": s}, "subStatus": {"value": "" if s == "Started" else under}})
+
+
 def part_of(world, name):
     return world["parts"][name]
 
@@ -60,17 +78,20 @@ def answer(world, argv, line, fault):
         url, method = option(argv, "--url").split("?")[0], option(argv, "--method")
         if url.startswith("https://api.loganalytics.io/v1/workspaces/"):
             query = json.load(open(option(argv, "--body")[1:]))["query"]
-            if "summarize by g=" in query:
+            if " by g=" in query:
+                if world.get("lasting_cut"):
+                    return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "g", "type": "string"}], "rows": None}], "error": {"code": "PartialError"}}
                 mine = query.split("startswith '")[1].split("'")[0]
                 return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "g", "type": "string"}], "rows": [[k + "-x1"] for k in world["logs"] if k.startswith(mine)]}]}
             run = json.load(open(option(argv, "--body")[1:]))["query"].split("startswith '")[1].split("'")[0]
-            return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "t", "type": "datetime"}, {"name": "l", "type": "string"}], "rows": [[iso(now()), x] for x in world["logs"].get(run[:-1], [])]}]}
+            return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "t", "type": "datetime"}, {"name": "l", "type": "string"}], "rows": [[iso(now()), x] for x in world.get("lasting", {}).get(run[:-1], world["logs"].get(run[:-1], []))]}]}
         if "/providers/Microsoft.App/" not in url:
             return world["others"][url.split("/")[-1]]
         bits = url.split("/providers/Microsoft.App/")[1].split("/")
         part = part_of(world, bits[1])
         if method == "get":
-            return {k: part[k] for k in ("id", "name", "location", "properties", "identity") if k in part}
+            return {"id": world.get("odd_resource", {}).get(bits[1]) or url.split("management.azure.com")[1], "type": "Microsoft.App/" + bits[0], **{k: part[k] for k in ("name", "location", "properties", "identity") if k in part}}
+        write_down(world, argv)
         body = json.load(open(option(argv, "--body")[1:]))
         if method == "post" and bits[2:] == ["start"]:
             return {"name": start(world, bits[1], body, by="hand")}
@@ -81,8 +102,10 @@ def answer(world, argv, line, fault):
         part["pending"] = {"at": world["took"], "body": body}
         part["properties"]["provisioningState"] = "InProgress"
         return {}
+    if argv[:3] == ["monitor", "activity-log", "list"]:
+        return [{k: v for k, v in e.items() if k != "from"} for e in world.get("activity", []) if e["from"] <= len(world["calls"]) and f"/resourceGroups/{option(argv, '--resource-group')}/" in e["resourceId"]]
     if argv[:4] == ["containerapp", "job", "execution", "list"]:
-        runs = [show(r) for r in part_of(world, option(argv, "-n"))["runs"] if not (world.get("list_stands_still") and r["name"] > world["list_stands_still"])]
+        runs = [show(r) for r in part_of(world, option(argv, "-n"))["runs"] if r["name"] not in world.get("hide", []) and not (world.get("list_stands_still") and r["name"] > world["list_stands_still"])]
         return runs + runs[-1:] if fault and fault["how"] == "twice" else runs[:-1] if fault and fault["how"] == "drop" else runs
     if argv[:4] == ["containerapp", "job", "execution", "show"]:
         want = option(argv, "--job-execution-name")
@@ -100,12 +123,14 @@ def answer(world, argv, line, fault):
         weight = sum(t["weight"] for t in part["properties"]["configuration"]["ingress"].get("traffic", []) if t.get("revisionName", rev) == rev)
         if part["properties"]["configuration"].get("activeRevisionsMode") != "Multiple":
             weight = 100 if mine is list(part["revisions"].values())[-1] else 0
-        return {"properties": {"healthState": world.get("health", "Healthy"), "runningState": "Running", "active": mine["active"], "trafficWeight": weight, "template": mine["template"]}}
+        return {"id": resource(argv, "containerApps", f"/revisions/{rev}"), "name": rev, "properties": {"createdTime": mine.get("created", MADE), "healthState": world.get("health", "Healthy"), "runningState": "Running", "active": mine["active"], "trafficWeight": weight, "template": mine["template"], **world.get("revision_says", {}).get(rev, {})}}
     if argv[:3] == ["containerapp", "revision", "list"]:
         name = option(argv, "-n")
-        return [{"name": f"{name}--{k}", "properties": {"active": v["active"]}} for k, v in part_of(world, name)["revisions"].items()]
+        return [{"id": resource(argv, "containerApps", f"/revisions/{name}--{k}"), "name": f"{name}--{k}", "properties": {"active": v["active"], "createdTime": v.get("created", MADE), "template": v["template"]}} for k, v in part_of(world, name)["revisions"].items()]
     if argv[:3] == ["containerapp", "replica", "list"]:
         mine = part_of(world, option(argv, "-n"))["revisions"][option(argv, "--revision").split("--")[1]]
+        if world.get("no_copies_list"):
+            return None
         return [{"name": "r"}] if mine["active"] or mine.get("lingers") else []
     if argv[:4] == ["containerapp", "job", "logs", "show"]:
         run = option(argv, "--execution")
@@ -151,7 +176,7 @@ def tick(world):
                         if part["properties"]["configuration"].get("activeRevisionsMode") != "Multiple":
                             for r in part["revisions"].values():
                                 r["active"] = False
-                        part["revisions"][body["template"]["revisionSuffix"]] = {"active": True, "template": {**body["template"], **world.get("revision_differs", {})}}
+                        part["revisions"][body["template"]["revisionSuffix"]] = {"active": True, "created": iso(now()), "template": {**body["template"], **world.get("revision_differs", {})}}
                 merge(part["properties"]["configuration"], body.get("configuration", {}))
                 part["properties"]["provisioningState"] = "Succeeded"
         for r in part.get("runs", []):

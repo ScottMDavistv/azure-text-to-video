@@ -116,11 +116,14 @@ class World(V3World):
         self.k.record_saved(self.keys, permit=permit, version=version)
         return permit
 
-    def use(self, purpose, who=None, *, version=NEW, fp=H("new"), proof=True):
+    def use(self, purpose, who=None, *, version=NEW, fp=H("new"), proof=True, claim="own", execution=None):
+        """``claim``: for the balance reader the claim that the writer gave this run; None: only a look at the key before it has one."""
         who = who or {"clip": self.adopter, "render": self.lane}.get(purpose, self.collector)
         end = json.loads(self.row("keyslot:" + purpose)["candidate" if proof else "active"] or "{}").get("expiresAt") or self.clock().isoformat()
         vault_end = (datetime.fromisoformat(end) - timedelta(days=1)).isoformat()
-        return self.k.begin_use(who, purpose=purpose, version=version, key_id_fp=fp, proof=proof, vault_end=vault_end, execution=RUN[purpose])["useId"]
+        if claim == "own":
+            claim = self.claim if purpose in ("billing", "requests") and self.claim > 0 else None
+        return self.k.begin_use(who, purpose=purpose, version=version, key_id_fp=fp, proof=proof, vault_end=vault_end, execution=execution or RUN[purpose], claim=claim)["useId"]
 
     def over(self, *uses, who=None):
         return self.k.end_use(who or self.collector, use_ids=list(uses))
@@ -639,8 +642,12 @@ def test_a_billing_key_whose_date_is_over_makes_the_new_one_check_itself(w, days
 
 
 def test_fals_no_counts_for_an_hour_and_only_for_the_key_in_use(w):
-    refused("key_version_changed", w.k.record_refused, w.collector, version=NEW)
-    w.k.record_refused(w.collector, version=V["billing"])
+    mine, other = (w.use(p, version=V[p], fp=FP[p], proof=False) for p in ("billing", "requests"))
+    refused("key_version_changed", w.k.record_refused, w.collector, version=NEW, use_id=mine)
+    for wrong in (other, "0" * 32):                                              # another key's use, or none at all
+        refused("key_version_changed", w.k.record_refused, w.collector, version=V["billing"], use_id=wrong)
+    assert w.k._billing_gone() is False
+    assert w.k.record_refused(w.collector, version=V["billing"], use_id=mine) == {"noted": True}
     assert w.k._billing_gone() is True
     w.clock.step(minutes=61)
     assert w.k._billing_gone() is False

@@ -140,6 +140,88 @@ def test_before_the_rendering_job_works_with_the_ledgers_versions_a_send_is_as_i
     assert "keyUse" not in next(r for r in w.ledger._rows("attempt:"))
 
 
+# ---------------------------------------------------------------- round 5, row 1: a use belongs to the claim of its own run, and to no other
+A, B = "job-reader-aaa1111", "job-reader-bbb2222"
+
+
+def load(w, claim, execution, proof=None):  # noqa: F811
+    """One run of the balance reader loads both of its keys."""
+    return {p: w.use(p, claim=claim, execution=execution, **({} if p == proof else {"version": V[p], "fp": FP[p], "proof": False})) for p in ("billing", "requests")}
+
+
+def last_tick(w):  # noqa: F811
+    a = w.acct()
+    return w.row(f"ev:tick:d-{a['collectorEpoch']}-g{a['lastObsGeneration']}")
+
+
+def test_a_run_that_comes_late_gets_no_key_under_the_claim_of_the_run_that_took_over(w):  # noqa: F811
+    w.saved("billing")
+    w.take_over()
+    first = w.claim
+    w.take_over()                                                                # the other run has taken over before this one loads
+    before = w.row("keyslot:billing")
+    refused("claim_superseded", w.use, "billing", claim=first, execution=A)
+    assert w.row("keyslot:billing") == before and not w.k._open("billing")
+    for bad in (0, -1, w.claim + 1, str(w.claim), True):
+        with pytest.raises(Exception, match="claim_superseded|invalid_request"):
+            w.use("billing", claim=bad, execution=A)
+    refused("invalid_request", w.use, "clip", claim=w.claim, version=V["clip"], fp=FP["clip"], proof=False)      # only the balance reader has claims
+    assert not w.k._open("billing") and not w.k._open("clip")
+
+
+@pytest.mark.parametrize("late", ["loaded before", "looks only"])
+def test_overlapping_runs_the_evidence_of_one_never_names_the_key_use_of_the_other(w, late):  # noqa: F811
+    w.saved("billing")
+    w.take_over()
+    if late == "loaded before":
+        a = load(w, w.claim, A, "billing")                                       # A has loaded, and then stands still
+        w.take_over()
+        b = load(w, w.claim, B, "billing")
+    else:
+        b = load(w, w.claim, B, "billing")
+        a = load(w, None, A)                                                     # A is later, without a claim, while B's is the one in force
+        b["billing"] = w.use("billing", claim=None, execution=A) and b["billing"]
+    w.full_run(claimed=True)                                                     # B's own evidence
+    named = json.loads(last_tick(w)["keyUses"])
+    assert {p: (u["use"], u["execution"]) for p, u in named.items()} == {p: (u, B) for p, u in b.items()}
+    assert w.k._evidence(w.acct(), {**w.row("keyuse:" + b["billing"]), "RowKey": "keyuse:" + a["billing"]}, None) == ""
+    if late == "loaded before":
+        refused("key_version_changed", w.k.record_proof, w.collector, use_id=a["billing"], worked=True)
+        assert w.slot("billing")["active"]["version"] == V["billing"]
+        assert w.k.record_proof(w.collector, use_id=b["billing"], worked=True) == {"state": "active"}
+
+
+def test_if_more_than_one_use_could_be_meant_none_is_named(w):  # noqa: F811
+    w.saved("billing")
+    w.take_over()
+    load(w, w.claim, A, "billing")
+    again = w.use("billing", claim=w.claim, execution=A)
+    w.full_run(claimed=True)
+    assert "keyUses" not in last_tick(w) and w.k.record_proof(w.collector, use_id=again, worked=True) == {"state": "candidate"}
+
+
+def test_two_keys_of_one_claim_but_of_two_runs_are_not_named(w):  # noqa: F811
+    w.take_over()
+    for p, execution in (("billing", A), ("requests", B)):
+        w.use(p, claim=w.claim, execution=execution, version=V[p], fp=FP[p], proof=False)
+    w.full_run(claimed=True)
+    assert "keyUses" not in last_tick(w) and w.k.read_worked(w.collector, purpose="billing")["workedAt"] is None
+
+
+def test_a_look_at_a_key_before_the_claim_holds_the_version_and_proves_nothing(w):  # noqa: F811
+    w.saved("billing")
+    w.take_over()
+    look = w.use("billing", claim=None, execution=A)
+    assert (w.row("keyrun:" + look)["claim"], w.row("keyuse:" + look)["claim"]) == ("", "") and look in w.k._open("billing")
+    w.full_run(claimed=True)
+    assert "keyUses" not in last_tick(w) and w.k.record_proof(w.collector, use_id=look, worked=True) == {"state": "candidate"}
+    w.take_over()
+    mine = load(w, w.claim, A, "billing")                                        # the same run of Azure, now with its claim
+    w.full_run(claimed=True)
+    assert json.loads(last_tick(w)["keyUses"])["billing"]["use"] == mine["billing"]
+    assert w.k.record_proof(w.collector, use_id=mine["billing"], worked=True) == {"state": "active"}
+
+
 # ---------------------------------------------------------------- HIGH 2: when is a run over?
 @pytest.mark.parametrize("hours", [1, 25, 24 * 400])
 @pytest.mark.parametrize("purpose", ["billing", "requests", "clip"])
@@ -175,7 +257,7 @@ def test_admin_ends_a_dead_run_with_azures_own_record_and_a_new_sign_in(w):  # n
     refused("second_factor_missing", end, w, rec, amr=["pwd"])
     assert w.k.read_switch_off(w.keys) == {"versions": []}
     assert end(w, rec) == {"state": "over"}
-    kept, run = w.row("keyrunend:" + RUN["clip"]), w.row("keyrun:" + dead)
+    kept, run = w.row("keyrunend:" + RUN["clip"] + ":000000"), w.row("keyrun:" + dead)
     assert json.loads(kept["record"])["status"] == "Failed" and json.loads(kept["uses"]) == [dead] and kept["ownerOid"] == OWNER and run["state"] == "ended_by_admin"
     assert w.k.read_switch_off(w.keys)["versions"][0]["version"] == V["clip"]
     was = w.row("keyrun:" + dead)
@@ -183,6 +265,59 @@ def test_admin_ends_a_dead_run_with_azures_own_record_and_a_new_sign_in(w):  # n
     assert w.row("keyrun:" + dead) == was
     refused("key_version_changed", w.k.record_archive, w.adopter, use_id=dead, bind_id=H("b"), blob_key="x", blob_etag="e", size_bytes=1, sha256=H("a"))
     refused("key_run_other", w.k.read_run_end_preview, w.api, record=rec)        # nothing of it is open any more
+
+
+# ---------------------------------------------------------------- round 5, rows 2b and 2c
+def test_a_run_ends_once_and_another_record_cannot_extend_the_first(w):  # noqa: F811
+    first = w.use("clip", version=V["clip"], fp=FP["clip"], proof=False)
+    w.clock.step(hours=2)
+    rec = record(**times(w, 130, 60))
+    end(w, rec)
+    kept = w.row("keyrunend:" + RUN["clip"] + ":000000")
+    w.clock.t -= timedelta(minutes=115)                                          # a second loading of the same run turns up
+    second = w.use("clip", version=V["clip"], fp=FP["clip"], proof=False)
+    w.clock.step(minutes=115)
+    for change in ({"status": "Succeeded"}, times(w, 131, 60), times(w, 130, 59)):
+        refused("key_run_record", w.k.read_run_end_preview, w.api, record={**rec, **change})
+        refused("key_run_record", w.k.end_run, w.api, w.token("keyRunEnd", ["keyrunend:" + rec["name"]], {}, oid=OWNER), record={**rec, **change}, sign_in=w.sign_in())
+    assert list(w.k._open("clip")) == [second] and len(w.ledger._rows("keyrunend:")) == 1
+    assert end(w, rec) == {"state": "over"} and not w.k._open("clip")
+    other = w.row("keyrunend:" + RUN["clip"] + ":000001")
+    assert w.row("keyrunend:" + RUN["clip"] + ":000000") == kept and json.loads(kept["uses"]) == [first]      # the first record is as it was
+    assert json.loads(other["uses"]) == [second] and other["digest"] == kept["digest"]
+
+
+@pytest.mark.parametrize("worked", [True, False])
+@pytest.mark.parametrize("purpose", ["billing", "requests", "clip"])
+def test_a_late_word_of_a_run_that_admin_has_ended_changes_nothing(w, purpose, worked):  # noqa: F811
+    w.saved(purpose)
+    who = w.adopter if purpose == "clip" else w.collector
+    for _ in range(key_versions.MAX_FAILED - 1):                                 # one more "failed" would discard the new key
+        w.prove(purpose, worked=False)
+    if purpose == "clip":
+        uid = w.use("clip")
+        item = {"item": w.archived("item:p:000", uid)}
+    else:
+        item = {}
+        w.take_over()
+        uid = w.use(purpose)
+        w.full_run(claimed=True)                                                 # its evidence is whole: without the ending it would count
+        assert w.k._evidence(w.acct(), w.row("keyuse:" + uid), None)
+    w.clock.step(hours=1)
+    end(w, record(purpose, **times(w, 70, 30)))
+    assert w.row("keyuse:" + uid)["state"] == "ended" and w.row("keyslot:" + purpose)["proofId"] == ""
+    before = {k: dict(v) for k, v in w.table.rows.items()}
+    assert w.k.record_proof(who, use_id=uid, worked=worked, **item) == {"state": "ended"}
+    assert {k: dict(v) for k, v in w.table.rows.items()} == before and w.slot(purpose)["candidate"]["version"] == NEW
+    assert w.prove(purpose) == {"state": "active"}                               # a new whole run still proves it
+
+
+def test_a_run_that_said_itself_that_it_is_over_says_nothing_more_about_its_proof(w):  # noqa: F811
+    w.saved("clip")
+    uid = w.use("clip")
+    item = w.archived("item:p:000", uid)
+    w.over(uid, who=w.adopter)
+    assert w.k.record_proof(w.adopter, use_id=uid, worked=True, item=item) == {"state": "ended"} and w.slot("clip")["candidate"]["version"] == NEW
 
 
 @pytest.mark.parametrize("code, change", [

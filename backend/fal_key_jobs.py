@@ -8,6 +8,8 @@ job, and no old name in the code, ever takes its place.
 Before a loaded key is used, the job tells the ledger which key it really holds (``begin_use``). Another one than the
 ledger's record stops the job. For a new key that opens its one proof run."""
 import functools
+import threading
+import time
 from datetime import datetime
 from hashlib import sha256
 
@@ -72,13 +74,15 @@ def _loaded_with(purpose, version):
     return {"execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""), **({"vault_end": end} if end else {})}
 
 
-def begin_use(client, purpose, version, key, *, proof):
+def begin_use(client, purpose, version, key, *, proof, claim=None):
     """This version was read from the vault, and this is the key in it: its ID's fingerprint goes to the ledger, never the key.
-    The number of this use; ``end_uses`` says that it is over. Anything but a clear "right key" stops the job."""
+    The number of this use; ``end_uses`` says that it is over. Anything but a clear "right key" stops the job. ``claim``: the
+    balance reader's own, as the writer issued it to this run; without it the use holds the version and can never be evidence."""
     fp, more = sha256(key.partition(":")[0].encode()).hexdigest(), _loaded_with(purpose, version)
     if not more["execution"]:                                        # Azure always names a run; without the name nothing it does could count
         raise KeyNotTold(purpose)
-    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof, **more})
+    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof,
+                                        **({} if claim is None else {"claim": claim}), **more})
     if o.kind != COMMITTED:                                          # two writers at once, or the ledger is away
         raise KeyNotTold(purpose)
     if o.result["state"] != "right_key" or not o.result["useId"]:
@@ -86,9 +90,27 @@ def begin_use(client, purpose, version, key, *, proof):
     return o.result["useId"]
 
 
+WORK_THREAD, WAIT_FOR_WORK = "ledger-preflight", 5.0                 # the name is ledger_worker_main's; a test holds them equal
+
+
+def still_at_work(seconds=None):
+    """A read that ran out of time goes on in the background, with the key. It gets a few seconds to come to its end."""
+    until = time.monotonic() + (WAIT_FOR_WORK if seconds is None else seconds)
+    while True:                                                      # looked at again after each end: that work may have begun another
+        left = [t for t in threading.enumerate() if t.name == WORK_THREAD and t is not threading.current_thread()]
+        if not left:
+            return False
+        left[0].join(max(0.0, until - time.monotonic()))
+        if left[0].is_alive():
+            return True
+
+
 def end_uses(client, uses):
-    """The run holds no key any more. Without a clear answer it counts as open, and the old version stays on longer; no harm."""
-    ids = [u for u in uses if u]
+    """The run holds no key any more: said only when all of its work has really ended. Otherwise, and without a clear answer, the
+    uses stay open, and with them an old version stays on, until ADMIN gives Azure's record of this run."""
+    if still_at_work():
+        return
+    ids = [u for u in uses if u]                                     # looked at only now: a late read may have added one
     for _ in range(3):
         if not ids or client.command("key_use_end", {"use_ids": ids}).kind == COMMITTED:
             return
@@ -265,6 +287,7 @@ def _watch(source, client, env, proof):
     """Notes what the run's own rows say about its reads: the balance (billing key) and the request list (requests key), and
     tells the ledger which keys were loaded, before the first of them is used."""
     seen = {"billing": False, "requests": False, "use": None, "uses": [], "wrong": None, "refused": set()}
+    source.run_claim = None                                          # the run itself sets it when the writer has issued it
     plain, load, ask = source.rows, source.reader.read_keys, getattr(source.reader, "_request_once", None)
 
     def asked(method, url, body=None, key="billing"):
@@ -284,7 +307,8 @@ def _watch(source, client, env, proof):
         if not seen.get("told"):
             for purpose, key in zip(("billing", "requests"), keys, strict=True):
                 try:
-                    seen["uses"].append(begin_use(client, purpose, env[_SETTINGS[purpose][1]], key, proof=purpose == proof))
+                    seen["uses"].append(begin_use(client, purpose, env[_SETTINGS[purpose][1]], key, proof=purpose == proof,
+                                                  claim=source.run_claim))
                     if purpose == proof:
                         seen["use"] = seen["uses"][-1]
                 except KeyVersionUnknown as no:
@@ -361,7 +385,8 @@ def _reader_run(client, env, prod, seen, proof, *, run, out, post, listing):
         fields["key"] = seen["wrong"]
     source = prod["source"]
     if proof != "billing" and "billing" in seen.get("refused", ()):   # from now on only a new billing key can help (ADMIN, Jan 1)
-        client.command("record_key_refused", {"version": env[_SETTINGS["billing"][1]]})
+        if seen["uses"]:                                             # the billing key is the first that a run writes down
+            client.command("record_key_refused", {"version": env[_SETTINGS["billing"][1]], "use_id": seen["uses"][0]})
     if complete:
         fields["check"] = answer_check(client, source.reader, source.account)
         if fields["check"] is None and client.command("key_check_first", {}).result not in (None, {"checkId": None}):
