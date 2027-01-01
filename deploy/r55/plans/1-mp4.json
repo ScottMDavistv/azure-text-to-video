@@ -1,0 +1,357 @@
+{
+ "release": "5.5.0, first part: for the MP4",
+ "subscription": "@@SUBSCRIPTION@@",
+ "api_version": "2024-03-01",
+ "log_workspace": "@@LOG_WORKSPACE@@",
+ "ledger_probe": "ledger",
+ "ledger_fresh_seconds": 300,
+ "gates": [
+  "services"
+ ],
+ "guards": {
+  "the registry": {
+   "path": "/subscriptions/@@SUBSCRIPTION@@/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca?api-version=2023-07-01",
+   "equals": {
+    "properties.publicNetworkAccess": "Disabled",
+    "properties.networkRuleBypassOptions": "None",
+    "properties.adminUserEnabled": false,
+    "properties.anonymousPullEnabled": false
+   }
+  }
+ },
+ "parts": {
+  "voice": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-vr-prod-finishing",
+   "image_now": "@@VOICE_IS@@"
+  },
+  "api": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-api-v44-pilot",
+   "image_now": "@@API_IS@@"
+  },
+  "studio": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-studio-v44-pilot",
+   "image_now": "@@STUDIO_IS@@"
+  },
+  "writer": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-vr-prod-ledger-writer",
+   "image_now": "@@WRITER_IS@@"
+  },
+  "reader": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-collector",
+   "image_now": "@@READER_IS@@"
+  },
+  "settlement": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-settlement",
+   "image_now": "@@SETTLEMENT_IS@@"
+  },
+  "clip": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-adopter",
+   "image_now": "@@CLIP_IS@@"
+  },
+  "render": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-lane-long",
+   "image_now": "@@RENDER_IS@@"
+  }
+ },
+ "probes": {
+  "ledger": {
+   "part": "settlement",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/ledger.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "client": "@@SETTLEMENT_CLIENT@@",
+    "account": "@@ACCOUNT@@",
+    "plan": "none",
+    "admissionStopped": true,
+    "dispatchStopped": true,
+    "baselineSet": true,
+    "exposureNano": "0",
+    "unmatchedNano": "0",
+    "openBillAnomalies": 0,
+    "openConflicts": 0
+   },
+   "keep": [
+    "activation",
+    "activationSha256",
+    "collectorEpoch",
+    "stopVersion",
+    "postedNano"
+   ]
+  },
+  "services": {
+   "part": "voice",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/services.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "stopped": true,
+    "reserved": 0,
+    "running": 0,
+    "waiting": 0,
+    "uncertain": 0,
+    "messages": 0
+   },
+   "keep": [
+    "stops"
+   ]
+  },
+  "api-programs": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/api.py",
+    "https://ca-textvideo-api-v44-pilot--r55-550.@@DOMAIN@@",
+    "@@WRITER_URL@@",
+    "@@PROJECT@@"
+   ],
+   "seconds": 300,
+   "settings": false,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "target": "https://ca-textvideo-api-v44-pilot--r55-550.@@DOMAIN@@",
+    "setup": "401 identity_required",
+    "setupStop": "401 identity_required",
+    "preview": "401 identity_required",
+    "builds": "401 identity_required",
+    "build": "401 identity_required",
+    "redo": "401 identity_required",
+    "prompts": "401 identity_required",
+    "export": "401 identity_required",
+    "jobCreate": "503 studio_intake_paused",
+    "versionsOther": "404 versions_off",
+    "versionsMine": "401 identity_required",
+    "start": "401 identity_required",
+    "segments": "404 segments_off",
+    "keys": "404 not_found",
+    "writer.ok": true,
+    "writer.protocol": 3,
+    "writer.inventory": "@@INVENTORY_DIGEST@@"
+   },
+   "keep": []
+  },
+  "api-switches": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/api.py",
+    "https://ca-textvideo-api-v44-pilot--r55-550-mp4.@@DOMAIN@@",
+    "@@WRITER_URL@@",
+    "@@PROJECT@@"
+   ],
+   "seconds": 300,
+   "settings": false,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "target": "https://ca-textvideo-api-v44-pilot--r55-550-mp4.@@DOMAIN@@",
+    "setup": "401 identity_required",
+    "setupStop": "401 identity_required",
+    "preview": "401 identity_required",
+    "builds": "401 identity_required",
+    "build": "401 identity_required",
+    "redo": "401 identity_required",
+    "prompts": "401 identity_required",
+    "export": "401 identity_required",
+    "jobCreate": "503 studio_intake_paused",
+    "versionsOther": "404 versions_off",
+    "versionsMine": "401 identity_required",
+    "start": "401 identity_required",
+    "segments": "404 segments_off",
+    "keys": "404 not_found",
+    "writer.ok": true,
+    "writer.protocol": 3,
+    "writer.inventory": "@@INVENTORY_DIGEST@@"
+   },
+   "keep": []
+  }
+ },
+ "twins": [
+  {
+   "parts": [
+    "voice",
+    "api"
+   ],
+   "settings": [
+    "STUDIO_FILM_ONE_FILE",
+    "STUDIO_SPEECH_HD_MICRO_PER_MILLION",
+    "STUDIO_VOICE_TONES",
+    "STUDIO_FINISHING_PRICES_READ",
+    "STUDIO_FINISHING_PROJECT",
+    "STUDIO_FINISHING_DAILY_MICRO",
+    "STUDIO_FINISHING_VERSION_MICRO",
+    "STUDIO_FINISHING_HELD_BACK_MICRO",
+    "STUDIO_FINISHING_RUN_MICRO",
+    "STUDIO_FINISHING_STORAGE_BYTES",
+    "STUDIO_FINISHING_PREVIEW_MICRO",
+    "STUDIO_SPEECH_URL",
+    "STUDIO_VERSIONS_CONTAINER",
+    "STUDIO_FINISHING_QUEUE",
+    "STUDIO_VERSIONS_TABLE_ACCOUNT",
+    "STUDIO_VERSIONS_TABLE"
+   ]
+  }
+ ],
+ "stages": [
+  {
+   "name": "programs that understand the old and the new, every switch off",
+   "steps": [
+    {
+     "id": "voice",
+     "part": "voice",
+     "image": "@@VOICE_IMAGE@@"
+    },
+    {
+     "id": "api",
+     "part": "api",
+     "revision": "r55-550",
+     "no_visitors": true,
+     "probes": [
+      "api-programs"
+     ],
+     "image": "@@API_IMAGE@@"
+    },
+    {
+     "id": "api-visitors",
+     "part": "api",
+     "traffic": "ca-textvideo-api-v44-pilot--r55-550"
+    },
+    {
+     "id": "api-old-off",
+     "part": "api",
+     "stop_revision": "@@API_REVISION_IS@@",
+     "quiet_seconds": 300
+    },
+    {
+     "id": "studio",
+     "part": "studio",
+     "image": "@@STUDIO_IMAGE@@",
+     "revision": "r55-550",
+     "web": [
+      {
+       "name": "Studio's page",
+       "url": "@@STUDIO_URL@@/",
+       "status": 200,
+       "sha256": "@@PAGE_SHA256@@"
+      },
+      {
+       "name": "Studio's health",
+       "url": "@@STUDIO_URL@@/healthz",
+       "status": 200
+      },
+      {
+       "name": "Studio without a sign-in",
+       "url": "@@STUDIO_URL@@/projects/@@PROJECT@@/ledger/setup",
+       "status": 401,
+       "echo": "X-Video-Trace-Id"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "switches for the MP4",
+   "steps": [
+    {
+     "id": "voice-switches",
+     "part": "voice",
+     "env": {
+      "STUDIO_FILM_ONE_FILE": "1",
+      "STUDIO_SPEECH_HD_MICRO_PER_MILLION": "@@HD_SPEECH_MICRO@@",
+      "STUDIO_VOICE_TONES": "@@VOICE_TONES@@",
+      "STUDIO_FINISHING_PRICES_READ": "@@PRICES_READ@@",
+      "STUDIO_FINISHING_ONE_AT_A_TIME": "1"
+     }
+    },
+    {
+     "id": "voice-every-minute",
+     "part": "voice",
+     "event": "@@VOICE_EVENT@@"
+    },
+    {
+     "id": "api-switches",
+     "part": "api",
+     "revision": "r55-550-mp4",
+     "no_visitors": true,
+     "probes": [
+      "api-switches"
+     ],
+     "env": {
+      "STUDIO_FILM_ONE_FILE": "1",
+      "STUDIO_SPEECH_HD_MICRO_PER_MILLION": "@@HD_SPEECH_MICRO@@",
+      "STUDIO_VOICE_TONES": "@@VOICE_TONES@@",
+      "STUDIO_FINISHING_PRICES_READ": "@@PRICES_READ@@",
+      "STUDIO_FILM_PRICES": "1"
+     }
+    },
+    {
+     "id": "api-switches-visitors",
+     "part": "api",
+     "traffic": "ca-textvideo-api-v44-pilot--r55-550-mp4"
+    },
+    {
+     "id": "api-switches-old-off",
+     "part": "api",
+     "stop_revision": "ca-textvideo-api-v44-pilot--r55-550",
+     "quiet_seconds": 300
+    },
+    {
+     "id": "studio-wakes-the-api",
+     "part": "studio",
+     "env": {
+      "STUDIO_WAKE_API_AT_START": "true"
+     },
+     "revision": "r55-550-mp4",
+     "web": [
+      {
+       "name": "Studio's page",
+       "url": "@@STUDIO_URL@@/",
+       "status": 200,
+       "sha256": "@@PAGE_SHA256@@"
+      },
+      {
+       "name": "Studio's health",
+       "url": "@@STUDIO_URL@@/healthz",
+       "status": 200
+      },
+      {
+       "name": "Studio without a sign-in",
+       "url": "@@STUDIO_URL@@/projects/@@PROJECT@@/ledger/setup",
+       "status": 401,
+       "echo": "X-Video-Trace-Id"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
