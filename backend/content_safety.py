@@ -290,7 +290,7 @@ class Store:
     def set_aside(self, key, project, micro, conf, *, write=True):
         """Before paid work is approved: the most that checking its result can cost is counted today and kept for it. Pressed
         twice it counts once; if more is needed than was kept, the difference is added. ``write`` False: only whether it could be
-        done now, for a price that is shown. True: this call set something aside, so a refusal of the work may give it back."""
+        done now, for a price that is shown. It is never given back. True: this call set something aside."""
         for _ in range(8):
             have, etag = self._read("aside:" + key)
             if have is not None and have["project"] != project:
@@ -302,25 +302,11 @@ class Store:
             doc, betag = self._day()
             if doc["spent"] + more > conf["daily"]:
                 raise SafetyRefused("safety_limit_reached")
-            same = have is not None and have["day"] == doc["day"]     # ``today``: what of it was counted on ``day``; an older part stays with its own day
             kept = {"project": project, "micro": micro, "left": (have["left"] if have is not None else 0) + more, "day": doc["day"],
-                    "today": (have["today"] if same else 0) + more, "at": self.clock().isoformat()}
+                    "at": self.clock().isoformat()}
             if not write or self._commit(("aside:" + key, kept, etag), ("budget", {**doc, "spent": doc["spent"] + more}, betag)):
                 return write
         raise SafetyRefused("safety_unavailable")
-
-    def put_back(self, key, project):
-        """The work was refused for certain, so nothing will be checked: what was kept for it counts no longer today."""
-        for _ in range(8):
-            have, etag = self._read("aside:" + key)
-            if have is None or have["project"] != project or not have["left"]:
-                return
-            doc, betag = self._day()
-            writes = [("aside:" + key, {**have, "micro": have["micro"] - have["left"], "left": 0, "today": 0}, etag)]
-            if betag is not None and doc["day"] == have["day"]:       # never more than was counted on that very day
-                writes.append(("budget", {**doc, "spent": max(0, doc["spent"] - min(have["left"], have["today"]))}, betag))
-            if self._commit(*writes):
-                return
 
     def keep_text(self, project, script, language, levels, checked):
         """These exact words were checked whole: in the script's own language, in the language that is spoken and in English again.

@@ -426,9 +426,8 @@ def _aside(project, base, settings, kind, version):
     spoken = [r["language"] for r in settings["voice"]["languages"]] if "voice" in settings else []
     films = len(spoken) or (1 if kind == "film" else 0)
     if films:
-        return lv.set_aside(f"version:{version}", project, base["seconds"], len(base["shots"]), films=films, write=version is not None,
+        lv.set_aside(f"version:{version}", project, base["seconds"], len(base["shots"]), films=films, write=version is not None,
                      scene=bool(spoken) and settings["voice"]["scene_percent"] > 0 and bool(set(spoken) & cs.BY_TEXT))
-    return lambda: None
 
 
 def _before(doc, now):
@@ -458,14 +457,9 @@ async def approve_version(project_id: UUID, request: Request):
         limits.current(store.clock())
         if not fv._uuid(doc["version_id"]):
             raise fv.VersionRefused("version_invalid")
-        put_back = _aside(pid, base, settings, doc["kind"], doc["version_id"])
-        try:
-            v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
-            return _view(_send(store, v, limits))
-        except fv.VersionRefused:                                    # not made by this press, for certain;
-            if store.get(doc["version_id"]) is None:                 # and no other one with the same ID made it beside this one
-                put_back()
-            raise
+        _aside(pid, base, settings, doc["kind"], doc["version_id"])
+        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
+        return _view(_send(store, v, limits))
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
 
 

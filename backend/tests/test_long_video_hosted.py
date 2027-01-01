@@ -129,6 +129,18 @@ class World:
         return f"/projects/{PROJECT}/long-video/quotes/{self.quote['quote_id']}/export"
 
 
+def never_checked(monkeypatch):
+    """5.5: the table answers that no content check was ever used here. Without that answer nothing is shown."""
+    from azure.core.exceptions import ResourceNotFoundError
+    import film_version_routes
+
+    class Empty:
+        def get_entity(self, **_):
+            raise ResourceNotFoundError("none")
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "FilmVersions")
+    monkeypatch.setattr(film_version_routes, "_versions_table", Empty)
+
+
 @pytest.fixture
 def world(monkeypatch, tmp_path):
     def no_network(*_a, **_k):
@@ -153,6 +165,7 @@ def world(monkeypatch, tmp_path):
                  "AZURE_CLIENT_ID": str(UUID(int=0x9100))}.items():
         monkeypatch.setenv(k, v)
     w = World(tmp_path, monkeypatch)
+    never_checked(monkeypatch)
 
     def actor(_table, authorization):
         return {OWNER_H["Authorization"]: Actor(OWNER, True),

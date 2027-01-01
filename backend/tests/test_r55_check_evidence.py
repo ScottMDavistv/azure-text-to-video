@@ -389,25 +389,19 @@ def test_one_refused_language_stops_neither_the_look_at_another_nor_its_captions
     assert [c["language"] for c in captions.json()["captions"]] == ["fr"]
 
 
-def test_a_refused_approval_gives_the_money_back_and_a_larger_one_adds_to_it(world):  # noqa: F811
+def test_what_was_set_aside_is_never_given_back_and_a_larger_approval_adds_to_it(world):  # noqa: F811
     s, conf = world.store, {**world.conf, "daily": 1000}
     assert s.set_aside("version:1", "p", 300, conf) is True and s.set_aside("version:1", "p", 300, conf) is False
     assert s.set_aside("version:1", "p", 500, conf) is True and s.spent() == 500           # two languages more
-    s.put_back("version:1", "p")
-    s.put_back("version:1", "p")
-    assert s.spent() == 0
-    assert s.set_aside("version:1", "p", 300, conf) is True and s.spent() == 300           # approved after all
     s.spend("p", 100, conf, "version:1")
-    s.put_back("version:1", "q")
-    s.put_back("version:1", "p")
-    assert s.spent() == 100                                                                # what was asked for stays counted
-    s.set_aside("version:2", "p", 200, conf)
+    assert s.spent() == 500                                                                # paid from what was set aside
     s.clock = lambda: NOW + timedelta(days=1)
-    s.put_back("version:2", "p")
-    assert s.spent() == 0 and s.set_aside("version:2", "p", 200, conf) is True and s.spent() == 200
+    assert s.set_aside("version:1", "p", 500, conf) is False and s.spent() == 0            # approved again tomorrow: still its own money
+    assert s.set_aside("version:1", "p", 600, conf) is True and s.spent() == 100
+    assert not hasattr(cs.Store, "put_back")
 
 
-def test_work_that_is_refused_uses_up_nothing_of_the_days_limit(on, monkeypatch):  # noqa: F811
+def test_work_that_is_refused_keeps_its_share_and_counts_once(on, monkeypatch):  # noqa: F811
     st = on
     state(st)
     st.look()
@@ -420,8 +414,9 @@ def test_work_that_is_refused_uses_up_nothing_of_the_days_limit(on, monkeypatch)
         m.setattr(fv.Store, "begin", busy)
         for _ in range(3):
             assert st.approve(doc, seen).status_code == 422 or True
-    assert st.store.spent() == before
-    assert st.approve(doc, seen).status_code == 202 and st.store.spent() > before
+        kept = st.store.spent()
+    assert kept > before                                     # an approval whose answer is late may still be on its way
+    assert st.approve(doc, seen).status_code == 202 and st.store.spent() == kept
 
 
 def test_nothing_is_sold_that_could_never_be_shown(on, monkeypatch):  # noqa: F811
@@ -496,36 +491,31 @@ def test_words_in_another_order_or_from_a_mixed_up_channel_are_no_answer():
     pytest.raises(cs.NoAnswer, cs.heard, raw([(0, "a kite", 0), (0, "flies", 1)], [two[0], {**two[1], "channel": 0}]), 5000)
 
 
-def test_money_goes_back_only_to_the_day_it_was_counted_on(world):  # noqa: F811
-    w, day = world, world.store.clock
-    conf = {**w.conf, "read": day(), "daily": 1000}
-    assert w.store.set_aside("film:a", "p", 300, conf)
-    w.store.clock = lambda: day() + timedelta(days=1)
-    w.store.spend("p", 50, conf)
-    assert w.store.set_aside("film:a", "p", 400, conf) and w.store.spent() == 150              # 100 more, today
-    w.store.put_back("film:a", "p")
-    assert w.store.spent() == 50                                                            # yesterday's 300 are not taken off today's
-
-
-def test_a_refused_press_gives_nothing_back_when_another_one_made_the_version(on, monkeypatch):  # noqa: F811
-    st, back = on, []
+def test_an_approval_that_finishes_late_still_finds_its_money(on, monkeypatch):  # noqa: F811
+    """Two presses at once: one is refused while the other one still makes the version. Nothing is refunded to either."""
+    st = on
     state(st)
     st.look()
     doc = st.ask(st.upload().json()["image"])
     shown = st.preview(doc).json()
-    monkeypatch.setattr(cs.Store, "put_back", lambda me, key, project: back.append(key))
-    real, there = fv.Store.begin, []
+    sent = {**doc, "version_id": vid(7), "settings_digest": shown["settings_digest"], "maximum_micro": shown["maximum_micro"], "approve_before": shown["approve_before"]}
+    real, late = fv.Store.begin, []
 
     def begin(me, version_id, **kw):
-        if there:
-            real(me, version_id, **kw)
+        late.append(lambda: real(me, version_id, **kw))
         raise fv.VersionRefused("storage_full")
     monkeypatch.setattr(fv.Store, "begin", begin)
-    for another in (False, True):
-        there[:] = [1] * another
-        sent = {**doc, "version_id": vid(7 + another), "settings_digest": shown["settings_digest"], "maximum_micro": shown["maximum_micro"], "approve_before": shown["approve_before"]}
-        assert code(st.s.api.post(st.url("film-versions"), json=sent, headers=OWNER_H))[1] == "storage_full"
-    assert len(back) == 1
+    assert code(st.s.api.post(st.url("film-versions"), json=sent, headers=OWNER_H))[1] == "storage_full"
+    kept, _ = st.store._read("aside:version:" + vid(7))
+    late[0]()                                                # the other press arrives after the refusal
+    assert kept["left"] == kept["micro"] > 0 and st.store._read("aside:version:" + vid(7))[0] == kept
+
+
+def test_without_the_table_nobody_may_say_that_there_was_never_a_check(monkeypatch):
+    for name in ("STUDIO_CONTENT_SAFETY", "STUDIO_SAFETY_SINCE", "STUDIO_VERSIONS_TABLE"):
+        monkeypatch.delenv(name, raising=False)
+    assert refused(lv.check_began)[0] == "safety_unavailable"
+    assert refused(lambda: lv.may_be_seen("p", lambda: ["0" * 64], NOW))[0] == "safety_unavailable"
 
 
 def test_a_logo_is_checked_before_a_still_or_a_price_shows_it(on):  # noqa: F811
