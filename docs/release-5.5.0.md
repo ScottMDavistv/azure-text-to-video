@@ -58,6 +58,7 @@ ADMIN moved all content checks (R157, R194, R195, R197 to R200, R257, R259) to r
 | `LEDGER_PRICE_EXACT=1`, then `LEDGER_PRICE_CARDS` | Balance reader, then ledger writer. Set but empty stops the writer. Cards are changed only while nothing is built | R248 |
 | `STUDIO_MONEY_APART=1`, `STUDIO_ENABLE_MONEY_APART=true`, `VITE_ENABLE_MONEY_APART` | API, gateway, Studio's build | R188, R168.08 |
 | `STUDIO_WORK_IDS=1`, `STUDIO_ENABLE_WORK_IDS=true`, `VITE_ENABLE_WORK_IDS` | API, gateway, Studio's build | R242 |
+| `STUDIO_VERSIONS_TABLE_ID` | API, together with its first 5.5 image: the whole Azure name of the approved table. Without it, no new plan can use a saved clip | R220 |
 | `STUDIO_SEGMENT_LIBRARY=1`, then `STUDIO_ENABLE_SEGMENT_LIBRARY=true` | API, then gateway. To switch it off again: `closed` in the API, never removed | R220 |
 | `LEDGER_KEY_VERSIONS`, `STUDIO_FAL_KEYS`, `STUDIO_FAL_KEYS_ADMIN`, `FAL_KEY_SERVICE…`, `STUDIO_ENABLE_FAL_KEYS`, `VITE_ENABLE_FAL_KEYS` | Order and values: `deploy/r55/keys/README.md` | R205 to R212, R244 |
 | `STUDIO_CONTENT_SAFETY`, every `STUDIO_SAFETY_…`, `LEDGER_INPUT_CHECK` | **Not set in 5.5.** They belong to release 5.9 | Content check |

@@ -59,6 +59,9 @@ ENDPOINTS = sorted([FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, base
 ORIGIN = "https://studio.example"
 FINISHING_ENV = {"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
                  "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3)}
+# the one approved table of the versions, as an install names it (R220, review V12a)
+VERSIONS_TABLE = {"STUDIO_VERSIONS_TABLE_ACCOUNT": "synthetic", "STUDIO_VERSIONS_TABLE": "FilmVersions",
+                  "STUDIO_VERSIONS_TABLE_ID": "/subscriptions/00000000-0000-4000-8000-0000000000aa/resourceGroups/rg-synthetic/providers/Microsoft.Storage/storageAccounts/synthetic/tableServices/default/tables/FilmVersions"}
 REFERENCE_KEY = "5a" * 32                       # synthetic: signs only the addresses of these tests
 CLOUD_SETTINGS = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY", "AZURE_CLIENT_SECRET",
                   "AZURE_FEDERATED_TOKEN_FILE", "IDENTITY_ENDPOINT", "MSI_ENDPOINT", "AZURE_STORAGE_CONNECTION_STRING",
@@ -228,7 +231,8 @@ class SyntheticStudio:
         for k, v in FINISHING_ENV.items():
             p.setenv(k, v)
         p.setenv("STUDIO_FINISHING_PRICES_READ", self.clock().date().isoformat())
-        p.setenv("STUDIO_VERSIONS_TABLE", "FilmVersions")       # 5.5: an empty table is the proof that no content check was ever used
+        for k, v in VERSIONS_TABLE.items():                     # 5.5: an empty table is the proof that no content check was ever used
+            p.setenv(k, v)
         # every install begins with a Stop of the voice services, which writes the project's budget row. The saved clips (R220, review
         # V12) take that row as the proof that this is the right table
         store = film_versions.Store(self.versions)
