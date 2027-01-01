@@ -426,3 +426,13 @@ def test_the_read_passes_the_published_shape(w):
     w.minutes(2)
     got = w.client(L.ROLE_API).read("coverage")
     assert got.kind == "committed" and got.result["problem"] is None and set(got.result["feeds"]) == set(L.COVERAGE_FEEDS)
+
+
+@pytest.mark.parametrize("value", ["", "on", "1", "ONLY"])
+def test_a_wrong_value_of_the_switch_is_refused_and_never_off(value):
+    import io
+    import ledger_jobs_main as jobs
+    out = io.StringIO()
+    assert jobs.collector_main(env={"LEDGER_COVERAGE": value}, source=object(), state=object(), out=out) == 5 and "LEDGER_COVERAGE" in out.getvalue()
+    with pytest.raises(ValueError):
+        L.Ledger(None, account="a", environment="e", clock=None, shapes={}, coverage=value)

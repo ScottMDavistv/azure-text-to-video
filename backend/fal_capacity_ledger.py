@@ -850,7 +850,10 @@ class Ledger:
             return None
         if self.clock() - _utc(p["receivedAt"]) > max_age:
             return None
-        if self.cards is not None and self._card_for(cur, shape, p) is None:
+        if self.cards is None:
+            # R248: a shape stopped by a bill above its maximum stays stopped also when the cards are taken away
+            return None if shape in json.loads(cur.get("stoppedShapes", "{}")) else p
+        if self._card_for(cur, shape, p) is None:
             return None
         return p
 

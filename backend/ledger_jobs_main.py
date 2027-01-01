@@ -314,7 +314,7 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     if state is None:
         out.write(json.dumps({"job": "collector", "refused": "collector state not configured"}) + "\n")
         return 5
-    if env.get("LEDGER_COVERAGE") not in (None, "", "both", "only"):          # R246: a wrong value is refused, never "off"
+    if env.get("LEDGER_COVERAGE") not in (None, "both", "only"):          # R246: a wrong value is refused, never "off"
         out.write(json.dumps({"job": "collector", "refused": "LEDGER_COVERAGE"}) + "\n")
         return 5
     claim = _Claim(state, owner or uuid.uuid4().hex, clock)
