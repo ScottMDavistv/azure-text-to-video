@@ -5,7 +5,7 @@ import { dayTime, fileName } from './filmVersions.mjs'
 /** Release 5.5 (R220): every saved clip of this project, its download, and the bin. Nothing here renders or costs anything. */
 export function StudioSegments({ api, nameOf, saveFile }: {
   api: SegmentsApi
-  nameOf: (videoId: string, at: string) => string
+  nameOf: (videoId: string, at: string | null) => string
   saveFile: (blob: Blob, name: string) => void
 }) {
   const [list, setList] = useState<SegmentList | null>(null)
@@ -49,7 +49,7 @@ export function StudioSegments({ api, nameOf, saveFile }: {
     setNotice(now.state === 'binned' ? `Shot ${position} of ${title(id)} is in the bin.` : `Shot ${position} of ${title(id)} is back.`)
     await readList.current(signal)
   })
-  const title = (id: string) => nameOf(id, list?.videos.find(v => v.id === id)?.at ?? '')
+  const title = (id: string) => nameOf(id, list?.videos.find(v => v.id === id)?.at ?? null)
 
   return <section className="studio-card studio-segments" aria-labelledby="saved-clips">
     <div className="panel-heading"><h2 id="saved-clips">Saved clips</h2>
@@ -67,7 +67,7 @@ export function StudioSegments({ api, nameOf, saveFile }: {
               {asked?.position === c.position && <div role="group" aria-label={`Put shot ${c.position} into the bin`}>
                 {asked.uses.inUse ? <p>A video that is being made needs this clip. Try again when it is finished.</p> : <>
                   <p>{asked.uses.usedBy.length ? 'These videos use this clip. They keep playing, but can then no longer be made again with it:' : 'No finished video uses this clip.'}</p>
-                  {asked.uses.usedBy.length > 0 && <ul>{asked.uses.usedBy.map(u => <li key={u.id}>{nameOf(u.id, u.at ?? '')}</li>)}</ul>}
+                  {asked.uses.usedBy.length > 0 && <ul>{asked.uses.usedBy.map(u => <li key={u.id}>{nameOf(u.id, u.at)}</li>)}</ul>}
                   <p>After {list.binDays} days the clip is deleted for good.</p></>}
                 <span className="studio-actions">
                   {!asked.uses.inUse && <button type="button" className="primary" disabled={!!busy} onClick={() => void change(c.position, signal => api.toBin(open, c.position, asked.uses.confirm, signal))}>Put into the bin</button>}

@@ -49,6 +49,7 @@ def finishing(studio, patch, folder):
     import test_r54_part3 as three
     for k, v in {**three.RATES, **three.SERVICES, "STUDIO_FINISHING_PREVIEW_MICRO": "2000000", "STUDIO_FINISHING_DAILY_MICRO": "20000000"}.items():
         two.ENV[k] = v
+    patch.setenv("STUDIO_SEGMENT_LIBRARY", "1")                 # 5.5 (R220)
     films = two.Studio54(studio, patch, Path(folder), film=False)
 
     class Azure(three.Azure):
@@ -165,22 +166,22 @@ class Demo:
     def relayed(self, method, path, body, got):
         """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
         from studio_durable_gateway import app as gateway
-        from studio_durable_gateway import versions
+        from studio_durable_gateway import segments, versions
         if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
             detail = got.json().get("detail")
             code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
             return json.dumps({"detail": gateway.REFUSED, **({k: detail[k] for k in ("code", "line", "shot") if k in detail} if code else {}), **(gateway._where(detail.get("where")) if code in ("content_refused", "content_unchecked") else {})}).encode()
-        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path) or versions.VIEWING.pattern.fullmatch(path):
+        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path) or versions.VIEWING.pattern.fullmatch(path) or segments.FILE.pattern.fullmatch(path):
             return got.content
         doc = got.json()
         if method == "GET":
             build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
-            film = next((r for r in (*versions.READS, versions.SERVICES) if r.pattern.fullmatch(path)), None)
-            doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
+            film = next((r for r in (*versions.READS, versions.SERVICES, *segments.READS) if r.pattern.fullmatch(path)), None)
+            doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else (segments if film.name in segments.NAMES else versions).read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
                    gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True, film=True)
+            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True, film=True, clips=True)
             picture = spec is not None and spec.name in gateway.FILE_ROUTES            # 5.4: the body is the picture itself
             sent = json.loads(body) if body and not picture else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
