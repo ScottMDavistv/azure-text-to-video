@@ -740,7 +740,6 @@ answers `unknown_command` and the read `coverage` answers `unknown_read`, as a 5
 | Balance reader `LEDGER_COVERAGE` | `both` | sends the lists in the new form, and the old `recon` row as well, up to 200 IDs |
 | | `only` | no longer reads every ID since the baseline |
 | Writer `LEDGER_COVERAGE_RESIDUAL` | the value `residual` of the read `coverage` | ADMIN accepts that a bill later than 89 days cannot be found at Fal, for exactly this account, baseline and limit. Anything else stops the writer at its start or counts for nothing |
-| Writer `LEDGER_COVERAGE_RECONCILED` | up to 20 digests from `held` of the read `coverage`, with commas | ADMIN's own reconciliation: see "The way out" |
 
 ### `record_coverage`
 - roles: Collect. owner: no. args: `epoch`, `claim`, `gen`, `read`, `facts`; one part of one complete read of one list. `read` is
@@ -783,10 +782,9 @@ proven. Anything missing: `history_missing`, and nothing new. Activation and Res
 ### The way out
 1. **Proof.** Fal shows exactly the disputed fact, or the open time is read whole. It then goes on by itself; nobody has to do anything.
 2. **Hold.** Without proof it stays stopped. Clips that are under way are still collected and their money is still booked. Nothing is lost and nothing is given back.
-3. **ADMIN's own reconciliation**, for what Fal will never show: `held` names each such row with a digest of exactly its present state.
-After comparing it with Fal's own pages, ADMIN approves a change of the writer's settings that names that digest. The row becomes
-`reconciled` with everything that was in dispute; a row that changed meanwhile is not meant. It settles no fact and gives back no
-money, and from then on no lost send is proven absent from this record. There is no button for it.
+3. **No other way.** No command, setting or button closes a row without that proof, and no row is edited by hand. `held` names every
+open row with its problem and the digest of its present state, for the written recovery procedure. What Fal can never show again stays blocked
+until a separate decision about exactly that case.
 
 ### read `coverage`
 - roles: Collect, Api. body: `{}`. result, or null before a baseline: `{baselineAt, feeds, held, next, oldList, problem, residual, terms}`.

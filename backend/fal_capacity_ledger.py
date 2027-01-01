@@ -552,7 +552,7 @@ class OwnerToken:
 class Ledger:
     def __init__(self, table, *, account, environment, clock, shapes,
                  reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b"", pilot_rules=True,
-                 cards=None, coverage=None, residual_accepted=None, reconciled=()):
+                 cards=None, coverage=None, residual_accepted=None):
         """``shapes``: server-owned billing specs (step-1c M4, step-1d H1),
         {shape: {"endpoint": str, "units": int, "billing": {key: exact str value},
                  "allowed": [every permitted payload key]}}.
@@ -579,9 +579,6 @@ class Ledger:
         self.coverage = coverage             # 5.5 (R246): None: as 5.4.4; "record": kept; "enforce": also decides
         if residual_accepted is not None and not (type(residual_accepted) is str and SHA256_RE.fullmatch(residual_accepted)):
             raise ValueError("coverage residual")
-        if type(reconciled) not in (tuple, list) or len(reconciled) > 20 or not all(type(x) is str and SHA256_RE.fullmatch(x) for x in reconciled):
-            raise ValueError("coverage reconciliation")
-        self.reconciled = frozenset(reconciled)         # ADMIN's own reconciliation: exactly these states of these rows (read ``coverage``, ``held``)
         self.residual_accepted = residual_accepted      # ADMIN's decision about bills later than Fal can show: for exactly these terms
         self.read_keys_end = None          # 5.5 (R212): with key versions on, the end dates of the keys in use
         self.cards = cards                   # 5.5 (R248): ``price_cards``, or None: no card is asked for
@@ -2639,8 +2636,7 @@ class Ledger:
                 refused("coverage_" + problem, retryable=problem != "residual_undecided")
             if first and any(self._rows(f"seen:{feed}:") for feed in COVERAGE_FEEDS):
                 refused("historical_activity_before_activation")
-            lost = self._history_lost(acct)                # as ever: all that the ledger knew before, compared again right now
-            if lost and not (self._get("covhistory")["state"] == "reconciled" and self._get("covhistory")["digest"] == self._hash(lost)):
+            if self._history_lost(acct):                   # as ever: all that the ledger knew before, compared again right now
                 refused("coverage_history_missing")
             if self._unbound(acct):
                 refused("historical_activity_unbound")
@@ -2777,7 +2773,7 @@ class Ledger:
         cov = self._cov(acct, feed)
         covered = cov["coveredTo"] if cov is not None else ""
         problem, wrong, shown = cr["problem"] if mine else "", [], json.loads(cr["shown"]) if mine else []
-        disputes, accepted = self._disputes(acct, feed)
+        disputes = [d for r in self._issue_rows(acct, "open", feed) for d in self._issue_facts(r)]
         known = {r["RowKey"]: r for r in self._between(f"seen:{feed}:{keys[0]}", f"seen:{feed}:{keys[-1]}~")} if keys else {}
         ends = {r["RowKey"]: r for r in self._between(f"seenend:{keys[0]}", f"seenend:{keys[-1]}~")} if keys and feed == "req" else {}
         ops, fresh, stamp = [], [], _iso(now)
@@ -2797,17 +2793,16 @@ class Ledger:
                     continue
             if differs is None and feed == "req" and end_row is not None and (end_row["endedAt"], end_row["status"]) != (a, b):
                 differs = ("ended_differs", [at, _id, rid, endpoint, end_row["endedAt"], end_row["status"]])      # also: ended before, and open now
-            if differs is not None and accepted.get(key) != fact_digest(fact):
+            if differs is not None:
                 wrong.append({"key": key, "why": differs[0], "expected": differs[1], "observed": fact})
                 continue
             if row is None:
                 ops.append(self._new(f"seen:{feed}:{key}", **body, at=stamp, gen=int(gen), epoch=int(epoch), claim=str(int(claim)),
-                                     late=bool(covered) and at < covered, **({"reconciled": True} if differs else {})))
+                                     late=bool(covered) and at < covered))
                 fresh.append(key)
             if feed == "req" and end_row is None and a:
                 ops.append(self._new("seenend:" + key, endedAt=a, status=b, at=stamp))
-            if differs is None:
-                shown += [d["key"] for d in disputes if d["key"] not in shown and self._settles(d, key, fact)]
+            shown += [d["key"] for d in disputes if d["key"] not in shown and self._settles(d, key, fact)]
         digests = (json.loads(cr["digests"]) if mine else []) + [part_digest]
         oldest = min([*fresh, cr["oldestNew"]] if mine and cr["oldestNew"] else fresh, default="")
         out, every, whole = {"state": "partial", "problem": None}, None, part == parts
@@ -2819,7 +2814,7 @@ class Ledger:
             every = [x.split(" ")[0] for x in lines]
             if any(x >= y for x, y in zip(every, every[1:])) or _lines_digest(lines) != read["digest"]:
                 raise LedgerRefused("evidence_invalid")              # not the list that was announced, fact by fact
-            missing = [d for d in self._coverage_missing(acct, feed, start, end, set(every)) if accepted.get(d["key"]) != "absent"]
+            missing = self._coverage_missing(acct, feed, start, end, set(every))
             if problem != "conflict":
                 problem = "contradicted" if missing else problem or self._coverage_joins(acct, cov, feed, kind, start, now, read["scope"])
             wrong += missing
@@ -2983,19 +2978,10 @@ class Ledger:
     def _issue_rows(self, acct, state, feed=None):
         return [r for r in self._rows(f"covissue:{feed}:" if feed else "covissue:") if r["state"] == state and r["baselineAt"] == acct.get("baselineAt")]
 
-    def _disputes(self, acct, feed):
-        """(the facts of this list that are in dispute, {key: what ADMIN's own reconciliation took as it is})"""
-        rows = [r for r in self._rows(f"covissue:{feed}:") if r["baselineAt"] == acct.get("baselineAt")]
-        return ([d for r in rows if r["state"] == "open" for d in self._issue_facts(r)],
-                {d["key"]: fact_digest(d["observed"]) if d["observed"] else "absent" for r in rows if r["state"] == "reconciled" for d in self._issue_facts(r)})
-
     def _hole(self, acct, feed, problem, lo, hi, epoch, gen, claim, read_id):
         """One row for each list and reason: the time that is not proven whole. It only grows until that time was read."""
-        for n in range(1000):                                        # a row that ADMIN reconciled stays as it is; the next hole gets its own
-            key = f"covhole:{feed}:{problem}:{n:03d}"
-            row = self._get(key)
-            if row is None or row["state"] != "reconciled":
-                break
+        key = f"covhole:{feed}:{problem}"
+        row = self._get(key)
         was = row is not None and row["state"] == "open" and row["baselineAt"] == acct["baselineAt"]
         return self._put(key, state="open", baselineAt=acct["baselineAt"], problem=problem, since=min(lo, row["since"]) if was else lo, to=max(hi, row["to"]) if was else hi,
                          at=row["at"] if was else _iso(self.clock()), times=int(row["times"]) + 1 if row is not None else 1, readId=read_id if not was or row["readId"] == read_id else "",
@@ -3011,21 +2997,12 @@ class Ledger:
             and json.loads(cr["result"])["state"] == "partial" and self.clock() - _utc(cr["startedAt"]) <= COVERAGE_UNDER_WAY
 
     def _held(self, acct):
-        """Every open row that only ADMIN's own reconciliation could end, with the digest that names exactly this state of it."""
-        askable = self._askable_from(acct, self.clock())
-        rows = self._issue_rows(acct, "open") + [r for r in self._holes(acct) if r["since"] < askable] + self._aged(acct)
+        """Every open row, with the digest that names exactly this state of it: what a recovery is about, and its receipt."""
+        rows = self._issue_rows(acct, "open") + self._holes(acct) + self._aged(acct)
         history = self._get("covhistory")
         if history is not None and history["state"] == "missing" and history["baselineAt"] == acct.get("baselineAt"):
             rows.append(history)
         return [(r, self._hash({k: v for k, v in r.items() if not (r["RowKey"] == "covhistory" and k == "at")})) for r in rows]
-
-    def _reconciled(self, acct, feed, skip=()):
-        """ADMIN's reconciliation of exactly named rows of this list. The row stays, with everything that was in dispute; only its
-        state changes. It settles no fact, gives back no money, and a proof for a lost send never reaches back over it."""
-        if not self.reconciled:
-            return []
-        return [self._upd(r, state="reconciled", reconciledAt=_iso(self.clock()), reconciliation=digest) for r, digest in self._held(acct)
-                if digest in self.reconciled and r["RowKey"] not in skip and (r["RowKey"].split(":") + [""])[1] == feed][:1]
 
     def _coverage_narrow(self, acct, feed, length, fence):
         """This much of the list does not fit into one run: the next piece is half as long."""
@@ -3063,10 +3040,6 @@ class Ledger:
         for r in [r for r in self._holes(acct, feed) if lo <= r["since"] < hi]:
             ops.append(self._upd(r, **({"state": "resolved", "resolvedAt": _iso(now)} if r["to"] <= hi else {"since": hi, "readId": ""})))
             base["cleanSince"] = _fact_time(now)
-        done = self._reconciled(acct, feed, skip={o[1]["RowKey"] for o in ops})
-        if done:
-            ops += done
-            base["cleanSince"] = _fact_time(now)
         if kind == "recent" and base["settledTo"] < askable:         # Fal cannot be asked about this time again, and it was never read
             ops += self._aged_out(acct, feed, base["settledTo"], askable, "never_read")
             base["settledTo"] = askable
@@ -3100,7 +3073,7 @@ class Ledger:
 
     def _aged_out(self, acct, feed, since, to, why, **more):
         """Fal can no longer be asked about this time: kept on record, never assumed to be empty.
-          never_read      open: stops everything until ADMIN's own reconciliation
+          never_read      open, and no read closes it: Fal cannot prove anything about it any more
           new_model       the time before a model was added: open, unless the whole lists of bills show that it was never used then
           not_read_again  it was read whole once, only not a last time: the late bill that ADMIN's accepted risk is about"""
         key = f"covaged:{feed}:{why}:{since}"
@@ -3135,9 +3108,6 @@ class Ledger:
             lost = self._history_lost(acct, [(feed, f) for f in just_now])                # once: all that the ledger knew before is in the new record
             row = dict(state="missing" if lost else "complete", baselineAt=acct["baselineAt"], problem="history_missing" if lost else "",
                        count=len(lost), digest=self._hash(lost), facts=json.dumps(lost[:20]))
-            mine = self._hash({"PartitionKey": self.pk, "RowKey": "covhistory", **row})
-            if lost and mine in self.reconciled:
-                row.update(state="reconciled", reconciliation=mine)
             ops.append(self._put("covhistory", **row, at=_iso(self.clock())))
         if self.residual_accepted and self.residual_accepted == self._residual_terms(acct) and self._get("covresidual:" + self.residual_accepted) is None:
             ops.append(self._new("covresidual:" + self.residual_accepted, at=_iso(self.clock()), baselineAt=acct["baselineAt"], days=COVERAGE_ASKABLE.days))
@@ -3275,10 +3245,13 @@ class Ledger:
         return None
 
     def _receipt(self, acct, obs, epoch, gen):
-        """The whole receipt of one run, or None."""
+        """The whole receipt of one run, or None. It has to carry the claim that ended that run."""
         row = self._get("covgen:" + _fact_time(_utc(obs["receivedAt"]))) if obs is not None else None
         mine = {"epoch": epoch, "gen": gen, "baselineAt": acct.get("baselineAt"), "accountFp": self.account, "env": self.env, "scope": coverage_scope(self._coverage_models())}
-        return row if row is not None and all(row[k] == v for k, v in mine.items()) and set(json.loads(row["feeds"])) == set(COVERAGE_FEEDS) else None
+        tick = self._get(f"ev:tick:d-{epoch}-g{gen}")
+        if row is None or any(row[k] != v for k, v in mine.items()) or set(json.loads(row["feeds"])) != set(COVERAGE_FEEDS) or tick is not None and tick.get("claim") != row["claim"]:
+            return None
+        return row
 
     def _receipt_digest(self, row):
         """The identity of one receipt: its run, claim, account, baseline, models and window, every fact of the three lists, and
@@ -3295,7 +3268,7 @@ class Ledger:
         their own, the most urgent first: the place of a contradiction, then history not read yet, oldest first, then history to
         be read again. Each is small enough for one run; ``dense`` makes the next one smaller. ``terms``: requests of an open
         plan whose end the ledger does not have. ``oldList``: whether the old list of every ID can still be read beside it: only so
-        long is there a way back to it. ``held``: open rows that only ADMIN's own reconciliation could end, each with its digest."""
+        long is there a way back to it. ``held``: the open rows, each with the digest of its present state."""
         self._role(caller, ROLE_COLLECT, ROLE_API)
         acct, now = self._begin(), self.clock()
         if acct.get("baselineSet") is not True:
@@ -3358,8 +3331,6 @@ class Ledger:
         receipts, or None."""
         if self._coverage_problem(acct) is not None or self._unbound(acct):
             return None
-        if any(r["state"] == "reconciled" for prefix in ("covissue:", "covaged:", "covhole:", "covhistory") for r in self._rows(prefix)):
-            return None                                              # what ADMIN took as it is proves nothing about a send
         clean = max(self._cov(acct, feed)["cleanSince"] for feed in COVERAGE_FEEDS)
         mine = {"baselineAt": acct["baselineAt"], "accountFp": self.account, "env": self.env, "scope": coverage_scope(self._coverage_models())}
         rows = [r for r in self._between("covgen:" + max(_fact_time(sent), clean) + "~", "covgen:~") if all(r[k] == v for k, v in mine.items())]

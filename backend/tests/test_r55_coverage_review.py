@@ -273,64 +273,6 @@ def test_a_billed_id_of_an_older_read_has_to_be_in_the_list_it_came_from(w):
     assert set(w.ledger._history_lost(w.acct(), [tagged])) == {"bill:" + rid, f"bill:{rid}:bill-" + "a" * 40}
 
 
-# ------------------------------------------------------------------ the way out: proof, or ADMIN's own reconciliation of exactly one row
-def held(w):
-    return w.ledger.read_coverage(w.collector)["held"]
-
-
-def test_a_reconciliation_names_one_row_in_one_state_and_keeps_it(w):
-    rid, at = disputed_bill(w)
-    (entry,) = held(w)
-    assert entry["problem"] == "conflict" and entry["row"] == issues(w)[0]["RowKey"]
-    w.ledger.reconciled = frozenset({"0" * 64})
-    w.clock.step(minutes=1)
-    send(w, [], feed="bill")
-    assert len(issues(w)) == 1                                           # not this one
-    w.ledger.reconciled = frozenset({entry["digest"]})
-    w.clock.step(minutes=1)
-    send(w, [bill_fact(w, at, rid, "8000")], feed="bill")
-    assert len(issues(w)) == 1                                           # a read that is itself in doubt ends nothing
-    w.clock.step(minutes=1)
-    send(w, [], feed="bill")
-    (row,) = issues(w, "reconciled")
-    assert not issues(w) and row["reconciliation"] == entry["digest"] and disputes(w, row)[0]["observed"][4] == "8000" and held(w) == []
-    w.clock.step(minutes=1)
-    assert send(w, [bill_fact(w, at, rid, "8000")], feed="bill")["state"] == "complete" and w.facts("bill")[0]["reconciled"] is True
-    w.clock.step(minutes=1)
-    assert send(w, [bill_fact(w, at, rid, "9000")], feed="bill")["problem"] == "conflict"      # what was taken is exactly what was shown
-
-
-def test_lost_time_can_be_reconciled_but_proves_no_lost_send_any_more(w):
-    w.accept()
-    w.minutes(3)
-    w.clock.step(days=95)
-    w.minutes(3)
-    w.caught_up(until=("aged_out",))
-    w.ledger.reconciled = frozenset(h["digest"] for h in held(w))
-    w.minutes(3)
-    w.caught_up()
-    assert usable(w) == (True, True) and {r["state"] for r in w.ledger._rows("covaged:")} == {"reconciled", "read_before"}
-    sent = w.clock() - 2 * DAY
-    assert w.ledger._two_covered_reads(w.acct(), sent, w.clock(), sent) is None
-
-
-def test_a_history_that_cannot_be_shown_can_be_reconciled_only_as_it_is(w):
-    ledger_bill(w, str(uuid.uuid4()), committedAt=(w.clock() + timedelta(seconds=30)).isoformat())
-    first_read(w)
-    w.ledger.reconciled = frozenset({held(w)[0]["digest"]})
-    w.minutes(8)
-    w.caught_up()
-    assert w.row("covhistory")["state"] == "reconciled" and usable(w) == (True, True)
-    older_read(w, requests=[str(uuid.uuid4())])
-    assert usable(w) == (True, False)                                    # something more is missing: not what was reconciled
-
-
-@pytest.mark.parametrize("value", ["x", ("x",), ("0" * 63,), ("",), tuple(["0" * 64] * 21)])
-def test_a_wrong_reconciliation_stops_the_writer_at_its_start(value):
-    with pytest.raises(ValueError):
-        L.Ledger(None, account="a", environment="e", clock=None, shapes={}, coverage="enforce", reconciled=value)
-
-
 def test_no_command_goes_over_the_limit_of_one_transaction(w, monkeypatch):
     sizes, finish = [], w.ledger._finish
     monkeypatch.setattr(w.ledger, "_finish", lambda acct, ops, **kw: (sizes.append(len(ops)), finish(acct, ops, **kw))[1])
@@ -343,30 +285,3 @@ def test_no_command_goes_over_the_limit_of_one_transaction(w, monkeypatch):
     w.clock.step(minutes=1)
     assert len(w.ledger._holes(w.acct())) == 3
     assert send(w, facts)["state"] == "complete" and not w.ledger._holes(w.acct()) and max(sizes) <= 98
-
-
-@pytest.mark.parametrize("value, want", [(None, ()), ("", None), ("x", None), ("a" * 64, ["a" * 64]), ("a" * 64 + "," + "b" * 64, ["a" * 64, "b" * 64]), ("a" * 64 + ",", None)])
-def test_the_setting_of_the_writer_is_exact_or_stops_it(monkeypatch, value, want):
-    import ledger_writer_main as main
-
-    class Stop(Exception):
-        pass
-    seen, real = {}, main.Ledger
-
-    def ledger(table, **kw):
-        real(table, **{**kw, "clock": None})
-        seen.update(kw)
-        raise Stop
-    monkeypatch.setattr(main, "Ledger", ledger)
-    monkeypatch.setattr(main, "WriterConfig", type("C", (), {"from_env": staticmethod(lambda **_kw: type("E", (), {
-        "entry": {"identity": "i", "storageAccount": "a", "table": "t"}, "account": "a", "environment": "e", "owner_oids": []})())}))
-    monkeypatch.setattr(main, "TableServiceClient", lambda **kw: type("T", (), {"get_table_client": lambda self, n: None})())
-    monkeypatch.setattr(main, "ManagedIdentityCredential", lambda **kw: None)
-    for k, v in {"AZURE_CLIENT_ID": "i", "LEDGER_TAG_SECRET": "x" * 32, "LEDGER_SHAPES": "{}"}.items():
-        monkeypatch.setenv(k, v)
-    monkeypatch.delenv("LEDGER_COVERAGE_RECONCILED", raising=False)
-    if value is not None:
-        monkeypatch.setenv("LEDGER_COVERAGE_RECONCILED", value)
-    with pytest.raises(ValueError if want is None else Stop):
-        main.build_app()
-    assert not seen if want is None else seen["reconciled"] == want
