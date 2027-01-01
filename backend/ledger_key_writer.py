@@ -3,6 +3,9 @@
 
 The same rules as for the writer's other commands, with the writer's own functions: an app token with exactly one role, this
 ledger's account and environment, strict arguments, ADMIN's token where it is needed, fixed refusals, nothing echoed."""
+import r184_observability as diag
+from azure.core.exceptions import AzureError
+from fal_capacity_ledger import LedgerAmbiguous, LedgerConflict, LedgerRefused
 from fastapi import Request
 
 import ledger_wire_schema as wire
@@ -31,6 +34,32 @@ def _arguments(body, required, optional, bad):
     return body
 
 
+def _logged(name, call):
+    """R249: one line for each command, in the writer's own words: what was saved, or why not. Never an argument or an answer."""
+    replay = diag.REPLAYED.set(False)
+    try:
+        result = call()
+        # a permit that met something unexpected, or a proof that is not there yet: not what was asked for
+        declined = name in ("use_key_permit", "prove_render_key") and result["state"] in ("refused", "waiting")
+        diag.emit("writer_command", command=name, reason=result.get("reason") if declined else None,
+                  outcome="replayed" if diag.REPLAYED.get() else "declined" if declined else "committed")
+        return result
+    except LedgerConflict:
+        diag.emit("writer_command", command=name, outcome="no_write", reason="concurrent_update", retryable=True)
+        raise
+    except LedgerRefused as exc:
+        diag.emit("writer_command", command=name, outcome="no_write", reason=exc.code)
+        raise
+    except LedgerAmbiguous:
+        diag.emit("writer_command", command=name, outcome="unknown", reason="outcome_unknown")
+        raise
+    except AzureError:
+        diag.emit("writer_command", command=name, outcome="unavailable", reason="storage_unavailable")
+        raise
+    finally:
+        diag.REPLAYED.reset(replay)
+
+
 def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply):
     """Before the writer's general routes, so that only these exact names are answered here."""
     keys = KeyVersions(ledger)
@@ -49,12 +78,13 @@ def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply)
                 this_ledger(request)
                 args = _arguments(svc._parse(raw), required, optional, svc.BadRequest)
                 if not owner:
-                    return reply(200, {"result": method(caller, **args)})
+                    call = lambda: method(caller, **args)                                            # noqa: E731
+                    return reply(200, {"result": _logged(name, call) if name in KEY_COMMANDS else call()})
                 text = request.headers.get("x-ledger-owner-token")
                 token = svc.owner_token(text, request.headers.get("x-ledger-confirm"), cfg, jwks)
                 # the claims of that very token, which was just verified; never anything from the body
                 more = {"sign_in": svc._decode(text, cfg, jwks)[0]} if name == "key_permit_issue" else {}
-                return reply(200, {"result": method(caller, token, **args, **more)})
+                return reply(200, {"result": _logged(name, lambda: method(caller, token, **args, **more))})
             return await off_loop("general", run)
         app.add_api_route(path + name, handle, methods=["POST"], name=name)
 

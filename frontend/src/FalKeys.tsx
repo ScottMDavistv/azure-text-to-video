@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { KEYS, PURPOSES, WORDS, activate, createPaste, mayTryAgain, stateWords, waitForCheck } from './falKeys.mjs'
-import type { FalKey, FalKeysApi, FalKeysStatus, KeyPurpose, Paste } from './falKeys.mjs'
+import type { FalKey, FalKeysApi, FalKeysStatus, KeyPurpose, KeysStart, Paste } from './falKeys.mjs'
 import { checkDone, confirmChecked, previewChecked, runCheck } from './ledgerResume.mjs'
 import './StudioPages.css'
 import './FalKeys.css'
@@ -27,6 +27,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
   const [step, setStep] = useState<Step>(IDLE)
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
+  const [first, setFirst] = useState<KeysStart | null>(null)
   const input = useRef<HTMLInputElement | null>(null)
   const paste = useRef<Paste | null>(null)
   const task = useRef<AbortController | null>(null)
@@ -124,6 +125,24 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
     } catch (cause) { setNotice(said(cause, 'The key was not discarded.')) } finally { setBusy(null); void refresh() }
   }
 
+  async function showFirst() {
+    const signal = begin()
+    setBusy('first')
+    try { setFirst(await api.startPreview(signal)) }
+    catch (cause) { if (!signal.aborted) setNotice(said(cause, 'The keys in use could not be read. Nothing was changed.')) } finally { setBusy(null) }
+  }
+
+  async function start() {
+    if (!first) return
+    const signal = begin()
+    const opened = signIn()                                         // straight from the click: the sign-in window
+    setBusy('first')
+    try {
+      await api.start(first.confirm, await opened, signal)
+      setNotice('The Fal keys page is set up. No key was changed.')
+    } catch (cause) { if (!signal.aborted) setNotice(said(cause, 'The page was not set up. No key was changed. You can try again.')) } finally { setFirst(null); setBusy(null); void refresh() }
+  }
+
   async function stop() {
     setBusy('stop')
     try { setNotice(await setup.stop(begin()) === 'stopped' ? 'The ledger is stopped.' : 'The stop was sent. It is not confirmed yet.') }
@@ -139,7 +158,11 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
       <button type="button" className="secondary" onClick={openSetup}>Ledger setup</button></div>
     <p role="status" aria-live="polite">{notice}</p>
     {!status && <section className="studio-card"><p>{failed ? 'The keys could not be read yet. The video server may still be starting. Studio tries again by itself.' : 'Reading…'}</p></section>}
-    {status && !status.started && <section className="studio-card"><p>{WORDS.keys_not_started}</p></section>}
+    {status && !status.started && <section className="studio-card" aria-labelledby="fal-keys-first"><h2 id="fal-keys-first">Set up this page, once</h2>
+      <p>Studio first writes down which four keys are in use today. This changes no key.</p>
+      {first && <dl className="studio-facts">{first.keys.map(k => <div key={k.purpose}><dt>{KEYS[k.purpose].name}</dt><dd>Ends {day(k.expiresAt)}</dd></div>)}</dl>}
+      <div className="studio-actions">{first ? <button type="button" className="primary" disabled={working} onClick={() => void start()}>Sign in and confirm</button>
+        : <button type="button" className="primary" disabled={working} onClick={() => void showFirst()}>Show the keys in use</button>}</div></section>}
     {status?.started && <>
       <section className="studio-card" aria-labelledby="fal-keys-now"><h2 id="fal-keys-now">The keys today</h2>
         <div className="studio-scroll"><table className="studio-list"><thead><tr><th scope="col">Key</th><th scope="col">State</th><th scope="col">Ends in Fal</th><th scope="col">Last change</th><th scope="col"><span className="studio-hidden">Actions</span></th></tr></thead>

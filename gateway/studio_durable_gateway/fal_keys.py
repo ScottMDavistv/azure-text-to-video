@@ -9,13 +9,16 @@ from studio_owner_gateway import routes
 
 ID, HEX32 = routes.UUID_RE, r"[0-9a-f]{32}"
 _BASE = rf"/projects/(?P<project>{ID})/fal-keys"
-PERMIT = "lv-keys-permit"
+PERMIT, START = "lv-keys-permit", "lv-keys-start"
+WITH_OWNER_TOKEN = (PERMIT, START)
 MUTATIONS = (
     (re.compile(_BASE + r"/checks\Z"), "lv-keys-check", 200),
     (re.compile(_BASE + rf"/checks/(?P<job>{HEX32})/preview\Z"), "lv-keys-preview", 200),
     (re.compile(_BASE + rf"/checks/(?P<job>{HEX32})/permit\Z"), PERMIT, 200),
     (re.compile(_BASE + r"/save\Z"), "lv-keys-save", 200),
     (re.compile(_BASE + r"/discard\Z"), "lv-keys-discard", 200),
+    (re.compile(_BASE + r"/start/preview\Z"), "lv-keys-start-preview", 200),
+    (re.compile(_BASE + r"/start\Z"), START, 200),
 )
 READS = (routes.Route("lv-keys", re.compile(_BASE + r"\Z"), True, "json", None),
          routes.Route("lv-keys-result", re.compile(_BASE + rf"/checks/{HEX32}\Z"), True, "json", None))
@@ -25,7 +28,7 @@ PURPOSES = ("render", "billing", "requests", "clip")
 REFUSED_KEY = ("key_not_from_account", "key_wrong_rights", "key_without_end_date", "key_lasts_too_long", "key_ends_too_soon", "key_already_in_use",
                "key_rights_unknown")
 REASONS = frozenset({
-    "keys_not_started", "key_check_stale", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use",
+    "keys_not_started", "keys_started", "key_check_stale", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use",
     "key_unreadable", "key_not_the_checked_one", "vault_refused", "key_service_unavailable", "key_outcome_unknown",
     "sign_in_used", "sign_in_wrong_account", "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable",
     "sign_in_not_new", "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing"})
@@ -57,9 +60,9 @@ def _maybe(ok, v):
 def payload_ok(route, d):
     if route == "lv-keys-check":
         return {"purpose"} <= set(d) <= {"purpose", "fingerprint"} and d["purpose"] in PURPOSES and _is(r"[0-9a-f]{64}", d.get("fingerprint", "0" * 64))
-    if route == "lv-keys-preview":
+    if route in ("lv-keys-preview", "lv-keys-start-preview"):
         return d == {}
-    if route == PERMIT:
+    if route in WITH_OWNER_TOKEN:
         return set(d) == {"confirm"} and _is(r"[0-9a-f]{64}", d["confirm"])
     if route == "lv-keys-save":
         return set(d) == {"permit", "packet"} and _is(r"[0-9a-f]{64}", d["permit"]) and _is(r"[A-Za-z0-9+/]{512}", d["packet"])
@@ -103,6 +106,12 @@ def receipt(route, doc, sent):
     elif route == PERMIT:
         _need(set(doc) == {"permit", "expiresAt", "key"} and _is(r"[0-9a-f]{64}", doc["permit"]) and _time(doc["expiresAt"])
               and _is(r"[A-Za-z0-9+/]{500,700}={0,2}", doc["key"]))
+    elif route == "lv-keys-start-preview":
+        _need(set(doc) == {"keys", "confirm"} and _is(r"[0-9a-f]{64}", doc["confirm"]) and type(doc["keys"]) is list
+              and all(type(k) is dict and set(k) == {"purpose", "expiresAt"} and _time(k["expiresAt"]) for k in doc["keys"])
+              and [k["purpose"] for k in doc["keys"]] == list(PURPOSES))
+    elif route == START:
+        _need(doc == {"started": True} and doc["started"] is True)
     elif route == "lv-keys-save":
         _need(set(doc) == {"state"} and doc["state"] in ("saved", "unclear"))
     else:

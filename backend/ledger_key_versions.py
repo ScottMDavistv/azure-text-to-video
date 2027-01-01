@@ -126,6 +126,22 @@ class KeyVersions:
         _need(len({v["keyIdFp"] for v in versions.values()}) == 4 and len({v["version"] for v in versions.values()}) == 4)
         return {"versions": versions}
 
+    def read_start_preview(self, caller, *, versions):
+        """For Studio: the install names version and end date of each key; which key each one is comes from the ledger's own
+        rows (the activation, the approved scope). The command checks all of it again."""
+        self.l._role(caller, ROLE_API)
+        _need(type(versions) is dict and set(versions) == set(PURPOSES)
+              and all(type(v) is dict and set(v) == {"version", "expiresAt"} for v in versions.values()))
+        _need(all(self._slot(p) is None for p in PURPOSES), "keys_started")
+        act, scope = self.l._activation(self.l._begin()), self.l._scope()
+        _need(act is not None and act.get("state") == "active" and scope is not None, "activation_missing")
+        pinned = {k["role"]: k["keyIdFp"] for k in scope["readKeys"]}
+        _need(set(_SCOPE_ROLE.values()) <= set(pinned), "keys_mismatch")
+        _need(versions["render"]["version"] == act["vaultVersion"], "activation_mismatch")
+        values = self.start_values({p: {**versions[p], "keyIdFp": act["keyIdFp"] if p == "render" else pinned[_SCOPE_ROLE[p]]}
+                                    for p in PURPOSES})
+        return {"values": values, "confirm": confirm_hash("keyStart", self.l.account, self.l.env, ["keyslots"], values)}
+
     def start(self, caller, token, *, operation_id, versions):
         """Once, at the install. The render key must be the one of the present activation, the read keys the ones of the
         approved scope: this writes down what is so, and can switch nothing."""
@@ -572,6 +588,6 @@ METHODS = {
     "key_start": "start", "key_check_open": "open_check", "key_permit_issue": "issue_permit", "key_discard": "discard",
     "record_key_check": "record_check", "use_key_permit": "use_permit", "record_key_saved": "record_saved",
     "record_key_unclear": "record_unclear", "record_key_switched": "record_switched", "settle_key_save": "settle_unclear",
-    "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_status": "read_status", "key_check": "read_check",
+    "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_start_values": "read_start_preview", "key_status": "read_status", "key_check": "read_check",
     "key_permit_values": "read_permit_preview", "key_open_check": "read_open_check", "key_permit": "read_permit",
     "key_switch_off": "read_switch_off", "key_unclear": "read_unclear", "key_version": "read_version"}

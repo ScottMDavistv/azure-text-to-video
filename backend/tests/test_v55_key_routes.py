@@ -147,6 +147,27 @@ def test_a_lost_answer_of_the_key_service_is_said_as_it_is(s):
     assert permit(s, other, auth_time=int(time.time()) + 2) == (422, "key_service_unavailable")
 
 
+def test_the_page_is_set_up_once_from_what_is_in_use(s, monkeypatch):
+    w, full = s.p.w, s.p.w.versions()
+    for p in PURPOSES:
+        del w.table.rows[(w.ledger.pk, "keyslot:" + p)]
+    assert s.call("GET", "")[1]["started"] is False
+    assert s.call("POST", "/start/preview", {}) == (422, "keys_not_started")                     # the install has not said which
+    named = {p: {k: v for k, v in full[p].items() if k != "keyIdFp"} for p in PURPOSES}
+    monkeypatch.setenv("STUDIO_FAL_KEYS_START", json.dumps({**named, "render": {**named["render"], "version": "f" * 32}}))
+    assert s.call("POST", "/start/preview", {}) == (422, "activation_mismatch")
+    monkeypatch.setenv("STUDIO_FAL_KEYS_START", json.dumps(named))
+    status, shown = s.call("POST", "/start/preview", {})
+    assert status == 200 and [k["expiresAt"] for k in shown["keys"]] == [full[p]["expiresAt"] for p in PURPOSES]
+    token = s.p.owner("keyStart", ["keyslots"], {"versions": full})
+    assert token["X-Ledger-Confirm"] == shown["confirm"]                                          # the right four keys, worked out by the ledger
+    assert s.call("POST", "/start", {"confirm": shown["confirm"]}) == (422, "invalid_request")
+    assert s.call("POST", "/start", {"confirm": "0" * 64}, token=token["X-Ledger-Owner-Token"]) == (409, "confirm_mismatch")
+    assert s.call("POST", "/start", {"confirm": shown["confirm"]}, token=token["X-Ledger-Owner-Token"]) == (200, {"started": True})
+    assert [k["version"] for k in s.call("GET", "")[1]["keys"]] == [V[p] for p in PURPOSES]
+    assert s.call("POST", "/start/preview", {}) == (422, "keys_started")
+
+
 def test_switched_off_there_is_nothing(s, monkeypatch):
     for value in ("0", "", "true"):
         monkeypatch.setenv("STUDIO_FAL_KEYS", value)
@@ -167,7 +188,7 @@ def test_a_key_in_the_clear_has_no_way_through_the_gateway():
 
 def test_the_words_agree_in_the_ledger_the_gateway_and_studio():
     studio = (__import__("pathlib").Path(__file__).resolve().parents[2] / "frontend" / "src" / "falKeys.mjs").read_text()
-    page_only = {"keys_started", "key_save_held"}                             # never an answer to the page
+    page_only = {"key_save_held"}                             # never an answer to the page
     assert set(KEY_REFUSALS) - page_only <= fal_keys.REASONS
     assert all(f"{code}:" in studio for code in fal_keys.REASONS | set(fal_keys.REFUSED_KEY)), [c for c in fal_keys.REASONS | set(fal_keys.REFUSED_KEY) if f"{c}:" not in studio]
 
@@ -175,7 +196,7 @@ def test_the_words_agree_in_the_ledger_the_gateway_and_studio():
 def test_the_intake_gate_knows_exactly_these_addresses():
     from intake_scope import SETUP_SCOPE, intake_scope_for
     base = f"/projects/{PROJECT}/fal-keys"
-    for path in ("/checks", "/checks/" + "a" * 32 + "/preview", "/checks/" + "a" * 32 + "/permit", "/save", "/discard"):
+    for path in ("/checks", "/checks/" + "a" * 32 + "/preview", "/checks/" + "a" * 32 + "/permit", "/save", "/discard", "/start", "/start/preview"):
         assert intake_scope_for("POST", base + path) == SETUP_SCOPE
     for path in ("", "/other", "/checks/x/permit", "/save/x"):
         assert intake_scope_for("POST", base + path) is None

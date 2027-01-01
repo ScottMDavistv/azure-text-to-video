@@ -61,6 +61,9 @@ class Live:
 p = World(patch)
 w = p.w
 w.clock = w.ledger.clock = Live()
+for purpose, v in (first := w.versions()).items():                                  # before the page is set up
+    del w.table.rows[(w.ledger.pk, "keyslot:" + purpose)]
+patch.setenv("STUDIO_FAL_KEYS_START", json.dumps({x: {"version": v["version"], "expiresAt": v["expiresAt"]} for x, v in first.items()}))
 lock = threading.RLock()
 fal_list = []                                                                     # what Fal's own list shows
 patch.setattr(evidence, "account_fingerprint", lambda name: ACCOUNT)
@@ -209,6 +212,11 @@ try:
             page.get_by_role("button", name="Check the key").click()
 
         page.goto(f"http://127.0.0.1:{port}/e2e/fal-keys.html")
+        page.get_by_role("button", name="Show the keys in use").click(timeout=60_000)
+        page.get_by_role("button", name="Sign in and confirm").wait_for()
+        shot("0-set-up")
+        page.get_by_role("button", name="Sign in and confirm").click()
+        page.get_by_text("The Fal keys page is set up").wait_for()
         page.get_by_role("heading", name="The keys today").wait_for(timeout=60_000)
         assert page.get_by_role("row").count() == 5
         shot("1-the-keys")

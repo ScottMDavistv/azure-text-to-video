@@ -7,6 +7,7 @@ export interface FalKey {
   replacedAt: string | null; byOwner: boolean; checkedAt: string | null
 }
 export interface FalKeysStatus { started: boolean; keys: FalKey[]; idle: boolean | null; sendingStopped: boolean | null; endsFirst: string | null }
+export interface KeysStart { keys: { purpose: KeyPurpose; expiresAt: string }[]; confirm: string }
 export interface KeyCheck {
   purpose: KeyPurpose; state: 'open' | 'unanswered' | 'superseded' | 'passed' | 'refused' | 'used'; reason: string | null
   checkedAt: string | null; expiresAt: string | null; permissions: string[] | null; recheck: boolean
@@ -18,6 +19,8 @@ export interface FalKeysApi {
   preview(check: string, signal?: AbortSignal): Promise<{ purpose: KeyPurpose; expiresAt: string; confirm: string }>
   permit(check: string, confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ permit: string; expiresAt: string; key: string }>
   save(permit: string, packet: string, signal?: AbortSignal): Promise<'saved' | 'unclear'>
+  startPreview(signal?: AbortSignal): Promise<KeysStart>
+  start(confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ started: true }>
   discard(purpose: KeyPurpose, version: string, signal?: AbortSignal): Promise<{ state: 'discarded' }>
 }
 export interface Paste {

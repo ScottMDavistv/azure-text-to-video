@@ -1,6 +1,6 @@
 // R212: one email to ADMIN for each saved Fal key. Independently approved preview/apply; the default deploys nothing.
-// It looks for the key service's one fixed line, which holds the purpose and nothing of a key. Refused saves write no such
-// line. The purpose splits the result, so two different keys saved in one window give two emails; the ledger does not allow
+// It looks for the key service's fixed lines "saved" and "unclear" (the vault's answer was lost, the key may be there). They hold
+// the purpose and nothing of a key. Refused saves write no such line. The purpose splits the result, so two different keys saved in one window give two emails; the ledger does not allow
 // the same key to be replaced twice within a window. Cost to be confirmed before it is applied.
 targetScope = 'resourceGroup'
 
@@ -30,7 +30,7 @@ resource keySaved 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = if (acti
   kind: 'LogAlert'
   properties: {
     displayName: 'Video Render Tool: a Fal key was saved'
-    description: 'A new version of one of the four Fal keys was saved from Studio. If that was not you, press Stop in Studio and end the key in Fal.'
+    description: 'A new version of one of the four Fal keys was saved from Studio, or the answer to a save was lost. If that was not you, press Stop in Studio and end the key in Fal.'
     enabled: true
     severity: 3
     evaluationFrequency: 'PT5M'
@@ -40,7 +40,7 @@ resource keySaved 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = if (acti
     criteria: {
       allOf: [
         {
-          query: '${table} | where ${appColumn} == "${appName}" | extend line = parse_json(${column}) | where tostring(line.event) == "fal-key-saved" | project TimeGenerated, purpose = tostring(line.purpose)'
+          query: '${table} | where ${appColumn} == "${appName}" | extend line = parse_json(${column}) | where tostring(line.event) in ("fal-key-saved", "fal-key-unclear") | project TimeGenerated, purpose = tostring(line.purpose)'
           timeAggregation: 'Count'
           operator: 'GreaterThan'
           threshold: 0

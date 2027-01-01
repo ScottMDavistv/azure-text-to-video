@@ -206,9 +206,9 @@ def test_the_services_app_is_private_single_and_off_by_default():
 
 
 def test_the_email_looks_for_exactly_the_services_line():
-    from fal_key_service.service import SAVED_LINE
+    from fal_key_service.service import SAVED_LINE, UNCLEAR_LINE
     code = _code("studio-fal-vault-key-saved-alert.bicep")
-    assert f'tostring(line.event) == "{SAVED_LINE}"' in code and "param activate bool = false" in code
+    assert f'tostring(line.event) in ("{SAVED_LINE}", "{UNCLEAR_LINE}")' in code and "param activate bool = false" in code
     app = re.search(r"param appName string = '([^']+)'", code)[1]
     assert f"param appName string = '{app}'" in _code("studio-fal-vault-key-service-app.bicep")
     from test_v55_key_service import KEY, Port, Secrets, URL, packet, permit

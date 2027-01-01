@@ -18,6 +18,10 @@ export const WORDS = {
   key_already_in_use: 'This key is already in use here. Make a new one in Fal.',
   key_rights_unknown: 'The approved rights for this key could not be read. Nothing was saved.',
   keys_not_started: 'The Fal keys page is not set up yet.',
+  keys_started: 'The Fal keys page is already set up.',
+  activation_missing: 'No render key is turned on. Turn one on in the ledger setup first.',
+  activation_mismatch: 'The render key in use is another one than the install wrote down. Nothing was changed.',
+  keys_mismatch: 'The keys in use are others than the approved ones. Nothing was changed.',
   key_check_stale: 'The check is more than ten minutes old. Paste the key again.',
   key_permit_stale: 'The permission to save has run out. Paste the key again.',
   key_change_unfinished: 'Another key change is not finished yet. Look at the list below.',
@@ -113,6 +117,12 @@ export function createFalKeys({ request, project }) {
       need(['saved', 'unclear'].includes(data.state))
       return data.state
     },
+    startPreview: async signal => {
+      const data = await post('/start/preview', {}, signal)
+      need(HEX64.test(data.confirm) && Array.isArray(data.keys) && data.keys.length === 4 && data.keys.every((k, i) => k.purpose === PURPOSES[i] && time(k.expiresAt)))
+      return data
+    },
+    start: (confirm, ownerToken, signal) => post('/start', { confirm }, signal, { ownerToken }),
     discard: (purpose, version, signal) => post('/discard', { purpose, version }, signal),
   }
 }

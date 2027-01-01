@@ -305,3 +305,17 @@ def test_every_key_refusal_has_its_reason_in_the_logs():
     import r184_observability as diag
     from ledger_key_names import KEY_REFUSALS
     assert set(diag._KEY_REASONS) == set(KEY_REFUSALS)
+
+
+def test_the_writer_logs_every_key_command_without_what_was_sent(p, monkeypatch, capsys):
+    import r184_observability as diag
+    told, real = [], diag.emit
+    monkeypatch.setattr(diag, "emit", lambda event, **f: (told.append((event, f)), real(event, **f)))
+    p.save("billing")
+    mine = [f for e, f in told if e == "writer_command" and f.get("outcome")]
+    assert [(f["command"], f["outcome"]) for f in mine] == [(c, "committed") for c in (
+        "key_check_open", "record_key_check", "key_permit_issue", "use_key_permit", "record_key_saved")]
+    told.clear()
+    assert p.client(ROLE_API).command("key_discard", {"purpose": "billing", "version": "0" * 32}).code == "key_version_changed"
+    assert ("no_write", "key_version_changed") in [(f.get("outcome"), f.get("reason")) for e, f in told if e == "writer_command"]
+    assert FP not in str(told) and KEY not in str(told)

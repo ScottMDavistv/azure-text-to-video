@@ -32,6 +32,7 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "prove_render_key": ((_ADOPT,), False, {}, {}, {"state": "enum:active|waiting"}),
 }
 KEY_READS = {      # name: (roles, arguments, the answer, whether null means "none")
+    "key_start_values": ((_API,), {"versions": "object"}, {"values": "object", "confirm": "sha256"}, False),
     "key_status": ((_API,), {}, {"started": "bool", "keys": "any", "idle": "bool?", "sendingStopped": "bool?", "endsFirst": "iso?"}, False),
     "key_check": ((_API,), {"check_id": "str"}, {"purpose": "str", "state": "enum:open|unanswered|superseded|passed|refused|used", "reason": "str?",
                   "checkedAt": "iso?", "expiresAt": "str?", "permissions": "any", "recheck": "bool"}, False),

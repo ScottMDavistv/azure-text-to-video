@@ -713,7 +713,7 @@ class DurableUpstream(FixedUpstream):
         spec = _mutation(method, path, long_video=True, ledger=True, setup=True, film=True, keys=True)
         if (spec is None or len(body) > _body_limit(spec.name)
                 or (bool(body) != (spec.name not in NO_BODY))
-                or (owner_token is not None and (spec.name not in ("lv-approve", "lv-setup", fal_keys.PERMIT)
+                or (owner_token is not None and (spec.name not in ("lv-approve", "lv-setup", *fal_keys.WITH_OWNER_TOKEN)
                                                  or not _owner_token_ok(owner_token)))
                 or (content_type is not None) != (spec.name in FILE_ROUTES)
                 or (content_type is not None and content_type not in IMAGE_TYPES)):
@@ -1350,7 +1350,7 @@ class DurableOwnerGateway(OwnerGateway):
             await self._deny(send, 403, "Access denied.")
             return spec.name, 403, "scope-refused"
         owner_token = h.get(OWNER_TOKEN_HEADER)
-        if (self.r184_ledger and spec.name == "lv-approve") or spec.name in ("lv-setup", fal_keys.PERMIT):
+        if (self.r184_ledger and spec.name == "lv-approve") or spec.name in ("lv-setup", *fal_keys.WITH_OWNER_TOKEN):
             if not _owner_token_ok(owner_token):
                 await self._deny(send, 422, "Owner confirmation sign-in is required.")
                 return spec.name, 422, "owner-token-refused"
@@ -1397,7 +1397,7 @@ class DurableOwnerGateway(OwnerGateway):
         if spec.name.startswith("lv-"):
             return await self._forward_mutation(send, spec, method, path, bearer, body, long_video_document=document,
                                                 owner_token=owner_token if (spec.name == "lv-approve" and self.r184_ledger)
-                                                or spec.name in ("lv-setup", fal_keys.PERMIT) else None)
+                                                or spec.name in ("lv-setup", *fal_keys.WITH_OWNER_TOKEN) else None)
         return await self._forward_mutation(send, spec, method, path, bearer, body, paid_duration=paid_duration)
 
     async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid_duration=None, long_video_document=None,

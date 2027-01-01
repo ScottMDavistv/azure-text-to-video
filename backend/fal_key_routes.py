@@ -4,9 +4,10 @@ answers as if it did not exist.
 It passes things on and decides nothing: the ledger judges, the key service writes. What ADMIN pasted never comes here in
 the clear: first the SHA-256 of the key's ID, later one packet that only the key service can open. Every call is for the
 project's owner; the permit also needs ADMIN's new sign-in, which the ledger checks itself."""
+import json
 import os
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
@@ -91,6 +92,36 @@ def _check_id(value):
 @router.get("/{project_id}/fal-keys")
 async def fal_keys(project_id: UUID, request: Request):
     return await _run(project_id, request, lambda client, _: _told(client.read("key_status")), writes=False)
+
+
+def _first(client):
+    """The four present versions with their end dates, as the install wrote them into ``STUDIO_FAL_KEYS_START``. No secret:
+    a version is only a name in the vault. Without the setting, or with half of it, there is no first start."""
+    try:
+        versions = json.loads(os.environ.get("STUDIO_FAL_KEYS_START", ""))
+    except ValueError:
+        raise StudioHeld("keys_not_started") from None
+    return _told(client.read("key_start_values", {"versions": versions}))
+
+
+@router.post("/{project_id}/fal-keys/start/preview")
+async def start_preview(project_id: UUID, request: Request):
+    """R210: what ADMIN confirms once, before the page can be used: the keys that are in use today."""
+    def run(client, _):
+        got = _first(client)
+        return {"keys": [{"purpose": p, "expiresAt": got["values"]["versions"][p]["expiresAt"]} for p in PURPOSES], "confirm": got["confirm"]}
+    return await _run(project_id, request, run, keys=(set(), set()))
+
+
+@router.post("/{project_id}/fal-keys/start")
+async def start(project_id: UUID, request: Request):
+    token = request.headers.get("x-ledger-owner-token")
+
+    def run(client, body):
+        _need(type(body["confirm"]) is str and SHA.fullmatch(body["confirm"]) and type(token) is str and 0 < len(token) <= 8192)
+        return _told(client.command("key_start", {"operation_id": str(uuid4()), "versions": _first(client)["values"]["versions"]},
+                                    owner_headers={"X-Ledger-Owner-Token": token, "X-Ledger-Confirm": body["confirm"]}))
+    return await _run(project_id, request, run, keys=({"confirm"}, set()))
 
 
 @router.post("/{project_id}/fal-keys/checks")
