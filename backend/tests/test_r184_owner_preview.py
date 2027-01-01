@@ -170,11 +170,11 @@ def test_writer_startup_creates_the_account_once_only_when_named(monkeypatch):
         account, environment, owner_oids, jwks_url = "acct-fp", "prod", ("o",), "x"
         entry = {"identity": "id", "storageAccount": "s", "table": "t"}
 
-    monkeypatch.setattr(m.WriterConfig, "from_env", staticmethod(lambda: Cfg()))
+    monkeypatch.setattr(m.WriterConfig, "from_env", staticmethod(lambda more_roles: Cfg() if more_roles == () else 1 / 0))
     monkeypatch.setattr(m, "Ledger", FakeLedger)
     monkeypatch.setattr(m, "TableServiceClient", lambda **k: type("T", (), {"get_table_client": lambda s, n: None})())
     monkeypatch.setattr(m, "ManagedIdentityCredential", lambda **k: None)
-    monkeypatch.setattr(m, "create_app", lambda *a: "app")
+    monkeypatch.setattr(m, "create_app", lambda *a, key_versions: "app" if key_versions is False else 1 / 0)      # 5.5: off unless named
     monkeypatch.setattr(m, "CachedJwks", lambda u: None)
     env = {"AZURE_CLIENT_ID": "id", "LEDGER_TAG_SECRET": "s" * 40, "LEDGER_SHAPES": "{}"}
     monkeypatch.setattr(m.os, "environ", dict(env))
