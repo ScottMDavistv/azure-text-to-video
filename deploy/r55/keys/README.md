@@ -4,7 +4,7 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the fil
 
 | File | What |
 |---|---|
-| `steps.json` | The keys' part of the rollout, in the form of the plans: `parts`, `probes`, `stages`. Changes only settings of programs that are installed already |
+| `steps.json` | The keys' part of the rollout, in the form of the plans: `parts`, `probes`, `stages`. Changes only settings of programs that are installed already. Its plan is named `keys`. It can be sealed only with the receipts that show the named steps of plans 1 and 2 as done (`after`) |
 | `check.py` | The check of these steps. It only reads and never sees a key |
 | `old_entries.ps1` | R258: takes the four old entries out of use, in three steps. A dry run unless `-Apply`. Not part of the rollout. It asks the ledger itself, with short runs of `check.py` in our jobs, before each change. It needs the keys' part switched on and set up |
 

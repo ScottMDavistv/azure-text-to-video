@@ -23,7 +23,7 @@ PWSH = os.environ.get("PWSH")
 def whole():
     """One release plan as Lane 1 makes it: the frame of his second plan, with these parts, probes and stages."""
     frame, mine = json.loads((ROOT / "deploy/r55/plans/2-ledger-and-jobs.json").read_text()), json.loads((KEYS / "steps.json").read_text())
-    return {**frame, "parts": {**frame["parts"], **mine["parts"]}, "probes": {**frame["probes"], **mine["probes"]}, "off_at_start": mine["off_at_start"], "stages": mine["stages"]}
+    return {**frame, "parts": {**frame["parts"], **mine["parts"]}, "probes": {**frame["probes"], **mine["probes"]}, "off_at_start": mine["off_at_start"], "stages": mine["stages"], "name": mine["name"], "after": mine["after"]}
 
 
 def steps():
@@ -64,6 +64,20 @@ def test_the_rehearsal_runs_both_stages_to_the_receipt_also_when_an_answer_is_lo
     after = w.load()["parts"]
     for name in ("job-r184-collector", "job-r184-adopter", "job-r184-lane-long"):
         assert {e["name"]: e["value"] for e in after[name]["properties"]["template"]["containers"][0]["env"]}["LEDGER_KEY_VERSIONS"] == "1"
+
+
+def test_the_keys_plan_has_its_own_name_and_is_sealed_only_after_the_steps_it_needs():
+    plan, others = whole(), {p.stem: json.loads(p.read_text()) for p in (ROOT / "deploy/r55/plans").glob("*.json")}
+    assert plan["name"] == "keys" and plan["name"] not in {o["name"] for o in others.values()}
+    assert plan["after"] == {"1-mp4": ["api-old-off", "studio"], "2-ledger-and-jobs": ["writer", "reader", "clip", "render"]}
+    good = values(plan)
+    assert sp.seal(plan, good, root=ROOT / "deploy/r55", job=JOB)
+    for name, ids in plan["after"].items():
+        assert set(ids) <= {s["id"] for g in others[name]["stages"] for s in g["steps"]}           # steps that really exist
+        for i in ids:                                                                             # without the receipt of any one of them: no plan
+            short = [{**b, "done": {k: v for k, v in b["done"].items() if (b["name"], k) != (name, i)}} for b in good["BUILT_ON"]]
+            with pytest.raises(sp.NotWhole, match=f"needs step {i} of {name}"):
+                sp.seal(plan, {**good, "BUILT_ON": short}, root=ROOT / "deploy/r55", job=JOB)
 
 
 def test_no_part_has_a_name_that_powershell_takes_for_something_else():
