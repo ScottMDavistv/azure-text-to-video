@@ -50,7 +50,7 @@ import uuid
 
 from azure.core import MatchConditions
 
-from ledger_collector import CollectorHalt, batches, publish, start, take_claim
+from ledger_collector import CollectorHalt, batches, cover, coverage_receipt, publish, start, take_claim
 import r184_observability as diag
 from ledger_settlement import SettlementHalt, settlement_tick
 
@@ -314,6 +314,9 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     if state is None:
         out.write(json.dumps({"job": "collector", "refused": "collector state not configured"}) + "\n")
         return 5
+    if env.get("LEDGER_COVERAGE") not in (None, "both", "only"):          # R246: a wrong value is refused, never "off"
+        out.write(json.dumps({"job": "collector", "refused": "LEDGER_COVERAGE"}) + "\n")
+        return 5
     claim = _Claim(state, owner or uuid.uuid4().hex, clock)
     try:                                               # step-3h4 Low: claim FIRST, before any writer contact
         current, etag = state.load()
@@ -372,6 +375,10 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             if hasattr(source, "tag_floor"):       # unknown -> the ordinary look-back; the fence then just waits
                 got = client.read("tag_floor")
                 source.tag_floor = got.result["from"] if got.kind == COMMITTED and got.result else None
+            if hasattr(source, "coverage") and env.get("LEDGER_COVERAGE") in ("both", "only"):     # R246, off by default
+                got = client.read("coverage")          # a writer that does not know it, or has it off: as before
+                source.coverage = got.result if got.kind == COMMITTED else None
+                source.coverage_only = env["LEDGER_COVERAGE"] == "only"
         budget = claim.left() - CLAIM_MARGIN_SECONDS
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
         try:
@@ -384,7 +391,14 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             return 2, {"halted": "evidence source failed", "epoch_rolled": rolled}
         if _check_generations(rows, epoch, next_gen) is None:
             return 2, {"halted": "source rows are not this epoch's next generations", "epoch_rolled": rolled}
-        for index, batch in enumerate(batches(rows, epoch=epoch)):
+        reads, covered = getattr(source, "coverage_reads", None) or [], None
+        # the tick is the run's last word: with coverage it follows the lists, so it is a batch of its own
+        parts = batches(rows, epoch=epoch) if not reads else batches(rows[:-1], epoch=epoch) + [None] + batches(rows[-1:], epoch=epoch)
+        for index, batch in enumerate(parts):
+            if batch is None:
+                covered = cover(client, reads, now=source._tick_now, scope=source.coverage_scope(), epoch=epoch, claim=claim.writer_claim, gen=claim.state["nextGen"] - 1,
+                                before_call=lambda: claim.before_writer_call())
+                continue
             claim.before_writer_call(inFlight=True)
             try:
                 recorded += publish(client, epoch, batch, claim=claim.writer_claim,
@@ -401,6 +415,10 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}
     report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    if env.get("LEDGER_COVERAGE") in ("both", "only"):        # R246: said apart from the run's own success
+        report["coverage"] = {"reads": covered or [], **coverage_receipt(client, covered or [])}
+        diag.emit("collector_tick", stage="coverage", epoch=epoch, generation=claim.state["nextGen"] - 1, claim=claim.writer_claim,
+                  receipt_valid=report["coverage"]["complete"])
     attested = attest_open_check(client, source, claim.state["nextGen"] - 1)
     if attested is not None:
         report["attest"] = attested
