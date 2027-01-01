@@ -414,7 +414,8 @@ Settle. 5.3: closes (cancels) a plan that can no longer send or complete, with t
 
 ### `decline_build`
 
-Api, or Settle once the quote has expired. 5.3: decides that a Build was not approved, by a permanent tombstone under the account ETag; answers `approved` if the approval is there.
+Api, or Settle once the quote has expired. 5.3: decides that a Build was not approved, by a permanent tombstone under the account ETag; answers `approved` if the approval is there. 5.5: also the one way to free a saved clip that a plan holds
+(`ledger_studio.close_if_never_approved`); never `cancel`, which stops approved work too.
 
 - Roles: Ledger.Api, Ledger.Settle. Owner: no.
 - Arguments: `approval_id`: str.
@@ -710,9 +711,9 @@ answers `price_stale` or `cutoff_passed` and gives no right. The quote's own end
 **One maximum.** Studio's API prepares a build only if the ledger's maximum is exactly the quote's own price, which it checked
 against today's spending limit. `approve` holds only the maximum that was prepared and shown; any other is `confirm_mismatch`.
 
-**The real commit decides** (the log says `approval_stored_late` or `approval_time_unknown`). `approve` writes a row `basis:` with the end of its price basis in the same transaction, and never
-changes it. Before every attempt and every send the ledger compares that end with the storage's own time of the row. Later, or
-unknown: `item_not_admitted` for an attempt, `approval_inactive` for a send; never sent, also when the answer to the approval was lost. The hold stays until ADMIN stops the
+**The real commit decides** (the log says `approval_stored_late` or `approval_time_unknown`). `approve` writes a row `basis:` with the moment of its decision and the end of its price basis in the same transaction, and never
+changes it. Before every attempt and every send the ledger compares both with the storage's own time of the row: not before the decision (the
+storage's clock may be 5 seconds behind), and before the end; the end itself is too late. Later, or unknown: `item_not_admitted` for an attempt, `approval_inactive` for a send; never sent, also when the answer to the approval was lost. The hold stays until ADMIN stops the
 video or its cutoff ends it.
 
 A bill above an item's approved maximum is posted in full and sets both stops, as before. It also stops that shape, for work

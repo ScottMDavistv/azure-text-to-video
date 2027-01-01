@@ -255,6 +255,25 @@ def _refused(client, quote_id, code):
     raise StudioHeld(code)
 
 
+def close_if_never_approved(client, quote_id):
+    """5.5 (R220, review V12): this plan can never be approved any more, or it was. The ledger decides both in one step
+    (``decline_build``, unchanged since 5.3): its lasting row and every approval need the same version of the account, so only one of the two
+    can win, and an approval that arrives later is refused by that row. True: closed for good, and it was never approved. False: it
+    was approved, now or long ago, and nothing of it was touched. Anything unclear is StudioHeld: then nothing may be released.
+    ``cancel`` is something else: it also stops a plan that was approved."""
+    import time
+    from ledger_client import RETRY
+    for wait in APPROVE_RETRY_SECONDS + (None,):                      # asking again changes nothing: the first answer stays
+        o = client.command("decline_build", {"approval_id": quote_id})
+        if o.kind not in (RETRY, UNKNOWN) or wait is None:
+            break
+        time.sleep(wait)
+    state = o.result.get("state") if o.kind == COMMITTED and type(o.result) is dict else None
+    if state not in ("not_approved", "stopped", "approved"):          # stopped: a Stop that came before any approval left the same lasting row
+        raise StudioHeld("ledger_unavailable")
+    return state != "approved"
+
+
 def read_back(client, quote_id, confirm):
     got = client.read("op", {"operation_id": operation_id(quote_id, confirm)})
     if got.kind == COMMITTED:
@@ -480,4 +499,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "close_if_never_approved", "ledger_shots", "operation_id", "UNKNOWN"]
