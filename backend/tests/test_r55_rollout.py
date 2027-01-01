@@ -246,7 +246,17 @@ def test_cut_off_at_any_moment_it_goes_on_without_sending_anything_twice(w, at):
     first = w.run()
     w.edit(lambda x: x["faults"].clear())
     last = w.receipt["last_checkpoint"]
-    if first and (w.run("-Continue", last) if last else w.run()):
+    again = ["-Continue", last] if last else []
+    code = first and w.run(*again)
+    if code and "nobody knows what became of the check" in w.receipt["why"]:
+        # cut off in the very moment in which a check was asked for: only ADMIN can say that Azure never took it
+        ask = sorted(notes(w).glob("ask-*.json"))[-1]
+        found = ask.with_name(ask.name.replace("ask-", "evidence-"))
+        found.write_text(json.dumps({**EVIDENCE, "note": sha(ask.read_text()), "number": json.loads(ask.read_text())["number"], "seen_at": iso(minutes=-1)}))
+        changes = w.changes
+        code = w.run(*again, "-Evidence", sha(found.read_text()))
+        assert w.changes[:len(changes)] == changes and "closed by ADMIN's evidence" in w.said, w.said
+    if code:
         # cut off in the very moment of a change: Azure never got it. This plan never sends it again; what is left is a new plan
         assert "the change did not arrive" in w.receipt["why"], w.said
         w.new_plan()
@@ -684,6 +694,7 @@ def test_how_everything_is_now_is_read_and_only_read(w):
 
 # ------------------------------------------------------------------ review V14, round 3: the six points of the agreed plan
 HOME = ".r55-rollout"
+EVIDENCE = {"outcome": "not accepted", "seen_where": "Azure portal, job-reader, execution history", "what_it_says": "The request with this number ended with 409 before a run was made", "seen_by": "ADMIN", "reviewed_by": "WorkSpace"}
 
 
 def notes(w):
@@ -883,8 +894,7 @@ def test_point_4_a_run_is_known_by_its_number_and_only_one_may_have_it(w):
 def test_point_4_admins_evidence_is_whole_reviewed_and_approved(w):
     lost_check(w)
     ask = (notes(w) / "ask-0001.json").read_text()
-    good = {"note": sha(ask), "number": json.loads(ask)["number"], "outcome": "not accepted", "seen_where": "Azure portal, job-reader, execution history", "what_it_says": "The request with this number ended with 409 before a run was made",
-            "seen_at": iso(minutes=-1), "seen_by": "ADMIN", "reviewed_by": "WorkSpace"}
+    good = {**EVIDENCE, "note": sha(ask), "number": json.loads(ask)["number"], "seen_at": iso(minutes=-1)}
     file = notes(w) / "evidence-0001.json"
     for bad, why in (({"note": "0" * 64}, "not about"), ({"outcome": "probably not"}, "neither"), ({"what_it_says": "it never ran"}, "statement alone"), ({"seen_at": iso(hours=9)}, "not seen after"), ({"reviewed_by": "ADMIN"}, "second reader"), ({"outcome": "ended"}, "does not name the run")):
         file.write_text(json.dumps({**good, **bad}))
