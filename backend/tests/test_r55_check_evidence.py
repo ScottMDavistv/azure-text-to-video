@@ -776,3 +776,17 @@ def test_a_part_of_a_finished_file_waits_before_its_second_attempt(world):  # no
     world.store.clock = lambda: start + cs.PATIENCE
     back = Counted()
     assert go(back) == cs.PASSED and len(back.asked) == 20
+
+
+@pytest.mark.parametrize("how", ["code", "words"])
+def test_a_missing_table_is_no_proof_that_there_was_never_a_check(world, monkeypatch, how):  # noqa: F811
+    from azure.core.exceptions import ResourceNotFoundError
+
+    def get_entity(**kw):
+        gone = ResourceNotFoundError("TableNotFound: the table does not exist" if how == "words" else "not found")
+        if how == "code":
+            gone.error_code = "TableNotFound"
+        raise gone
+    assert world.store.kept_date() is None                   # the table is there and has no such row
+    monkeypatch.setattr(world.store, "t", NS(get_entity=get_entity))
+    assert refused(world.store.kept_date)[0] == "safety_unavailable"

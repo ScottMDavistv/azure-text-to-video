@@ -190,13 +190,15 @@ def test_a_finding_beside_a_part_that_could_not_be_checked_is_not_releasable_unt
     st = on
     signed.who = st.s.bearers[OWNER_H["Authorization"]]
     st.bad_frame, st.azure_safe.found = 3, {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 4}
-    real, lost = cs.Client.image, [True]
+    real, lost, found = cs.Client.image, [True], []
 
     def image(me, data):
-        if lost and BAD.encode() not in data:
+        if lost and found:                                             # the picture after the finding has no answer
             raise cs.NoAnswer
+        found.extend([1] * (BAD.encode() in data))
         return real(me, data)
     with pytest.MonkeyPatch.context() as m:
+        m.setattr(cs, "AT_ONCE", 1)
         m.setattr(cs.Client, "image", image)
         state(st)
         assert st.look()["state"] == "ready"
@@ -204,6 +206,7 @@ def test_a_finding_beside_a_part_that_could_not_be_checked_is_not_releasable_unt
         assert (got["state"], got["may_release"], got["incomplete"]) == ("refused", [], True)
         assert code(st.s.play(st.quote_id)) == (409, "content_held")
         lost.clear()
+        st.s.clock.t += cs.PATIENCE
         st.bad_frame = None                                            # even if the next look finds nothing: what was refused stays refused
         assert state(st, again=True) == "checking" and st.look()["state"] == "ready"
     got = wish(st).json()

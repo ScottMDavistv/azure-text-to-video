@@ -210,7 +210,9 @@ class Store:
         from azure.core.exceptions import AzureError, ResourceNotFoundError
         try:
             row = self.t.get_entity(partition_key=PARTITION, row_key=key, retry_total=0)
-        except ResourceNotFoundError:
+        except ResourceNotFoundError as gone:
+            if "TableNotFound" in f"{getattr(gone, 'error_code', '')} {gone}":
+                raise SafetyRefused("safety_unavailable") from None      # no table is no proof that there is no row
             return None, None
         except AzureError:
             raise SafetyRefused("safety_unavailable") from None
