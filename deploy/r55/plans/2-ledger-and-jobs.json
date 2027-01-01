@@ -123,6 +123,25 @@
    ]
   }
  },
+ "off_at_start": {
+  "writer": [
+   "LEDGER_KEY_VERSIONS",
+   "LEDGER_PRICE_CARDS",
+   "LEDGER_PRICE_EXACT"
+  ],
+  "reader": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "settlement": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "clip": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "render": [
+   "LEDGER_KEY_VERSIONS"
+  ]
+ },
  "stages": [
   {
    "name": "ledger writer and the jobs that do not render",
@@ -130,12 +149,19 @@
     {
      "id": "writer",
      "part": "writer",
+     "quiet_seconds": 300,
      "image": "@@WRITER_IMAGE@@",
      "revision": "r55-550"
     },
     {
      "id": "settlement",
      "part": "settlement",
+     "needs": [
+      "writer"
+     ],
+     "before": [
+      "ledger"
+     ],
      "image": "@@WORKER_IMAGE@@",
      "watch": {
       "marker": "\"job\": \"settlement\"",
@@ -157,6 +183,9 @@
     {
      "id": "reader",
      "part": "reader",
+     "needs": [
+      "writer"
+     ],
      "image": "@@WORKER_IMAGE@@",
      "watch": {
       "marker": "r184.collector_tick",
@@ -220,6 +249,9 @@
     {
      "id": "clip",
      "part": "clip",
+     "needs": [
+      "writer"
+     ],
      "image": "@@WORKER_IMAGE@@",
      "watch": {
       "marker": "\"job\": \"adopter\"",
@@ -245,6 +277,12 @@
     {
      "id": "render",
      "part": "render",
+     "needs": [
+      "writer",
+      "settlement",
+      "reader",
+      "clip"
+     ],
      "image": "@@WORKER_IMAGE@@",
      "env": {
       "LEDGER_DEPLOYMENT_IMAGE_DIGEST": "@@WORKER_DIGEST@@"

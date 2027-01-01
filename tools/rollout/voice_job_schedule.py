@@ -6,15 +6,20 @@ The rollout script reads, asks here, writes, reads back and asks here again. Not
   python tools/rollout/voice_job_schedule.py plan  job.json      the change, as a PATCH body
   python tools/rollout/voice_job_schedule.py back  job.json      the way back: every 300 seconds again, nothing else
   python tools/rollout/voice_job_schedule.py check job.json      is the new schedule in place, and only that
-  python tools/rollout/voice_job_schedule.py apart runs.json     no two of these runs overlap, and no day cost more than allowed
+  python tools/rollout/voice_job_schedule.py apart reads.json    for each whole day: no two runs overlap, and the day cost no more than allowed
 Exit 0 = yes, 2 = no; the reasons are printed.
+
+``reads.json``: every read of Azure's list of runs, kept with its time: [{"at": ..., "runs": [{"name", "start", "end"}, ...]}, ...].
+Azure's list ends after about a hundred runs, so one read may show only the last part of a day. A day counts only if the reads
+show it without a gap: the oldest run of a read is as far back as it can be trusted, and the next read must still hold a run
+that the one before it had. A day that is not whole is never said to be within the limit.
 
 Why more than one number changes: Azure's queue rule counts hidden messages too unless told otherwise. A message that waits
 (after a Stop, or for a later try) would then start the job every minute for nothing.
 """
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 BEFORE, AFTER = 300, 60
 SWITCH = "STUDIO_FINISHING_ONE_AT_A_TIME"                       # backend/finishing_turn.py
@@ -121,6 +126,44 @@ def dear(runs):
     return days
 
 
+def joined(reads):
+    """(runs, from, to): all runs of the reads, and the time that they show without a gap. Refuses what does not fit together."""
+    runs, since, until = {}, None, None
+    for read in sorted(reads, key=lambda x: datetime.fromisoformat(x["at"].replace("Z", "+00:00"))):
+        at, now = datetime.fromisoformat(read["at"].replace("Z", "+00:00")), {}
+        for r in read["runs"]:
+            if r["name"] in now:
+                raise ValueError("a run is listed twice")
+            now[r["name"]] = r
+            was = runs.get(r["name"])
+            if was and (was["start"] != r["start"] or was.get("end") not in (None, r.get("end"))):
+                raise ValueError(f"run {r['name']} changed between two reads")
+        if not now:
+            raise ValueError("a read without any run shows no time at all")
+        if not set(now) & set(runs):                              # nothing ties it to the reads before: what was between them is unknown
+            runs, since = {}, min(datetime.fromisoformat(r["start"].replace("Z", "+00:00")) for r in now.values())
+        runs.update(now)
+        until = at
+    return list(runs.values()), since, until
+
+
+def days(reads):
+    """{day in UTC: cents, or None if the reads do not show the whole day}. Two runs at once, or a run without an end, are refused."""
+    runs, since, until = joined(reads)
+    done = [r for r in runs if r.get("end") or datetime.fromisoformat(r["start"].replace("Z", "+00:00")) < until - timedelta(seconds=2 * RUN_SECONDS)]
+    bad = overlaps(done)
+    if bad:
+        raise ValueError("; ".join(f"{a} and {b} ran at the same time" for a, b in bad))
+    cost, out, day = dear(done), {}, since.astimezone(timezone.utc).date()
+    open_ = [datetime.fromisoformat(r["start"].replace("Z", "+00:00")) for r in runs if r not in done]
+    while day <= until.astimezone(timezone.utc).date():
+        begin = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        whole = since < begin and until >= begin + timedelta(days=1) and not any(begin <= s < begin + timedelta(days=1) for s in open_)
+        out[day.isoformat()] = cost.get(day.isoformat(), 0) if whole else None
+        day += timedelta(days=1)
+    return out
+
+
 def main(argv):
     if len(argv) != 2 or argv[0] not in ("plan", "back", "check", "apart"):
         print(__doc__)
@@ -129,9 +172,13 @@ def main(argv):
         doc = json.load(f)
     if argv[0] == "apart":
         try:
-            change, bad = None, [f"{a} and {b} ran at the same time" for a, b in overlaps(doc)] + [f"{day} cost {c / 100:.2f} dollars" for day, c in dear(doc).items() if c > CEILING_CENTS]
-        except ValueError as exc:
-            change, bad = None, [str(exc)]
+            seen = days(doc)
+            change, bad = None, [f"{day} cost {c / 100:.2f} dollars" for day, c in seen.items() if c is not None and c > CEILING_CENTS]
+            print(json.dumps({"days": {d: "not whole, proves nothing" if c is None else f"{c / 100:.2f} dollars" for d, c in seen.items()}}, indent=1), file=sys.stderr)
+            if all(c is None for c in seen.values()):
+                bad.append("no day is shown whole")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            change, bad = None, [str(exc) or "the reads cannot be understood"]
     else:
         change, bad = {"plan": plan, "back": back}[argv[0]](doc) if argv[0] != "check" else (None, problems(doc, AFTER))
     print(json.dumps({"ok": not bad, "problems": bad, **({"change": change} if change else {})}, indent=1))

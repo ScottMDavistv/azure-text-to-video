@@ -1,19 +1,22 @@
 <#
 Release 5.5: the rollout. What it does is only in the sealed plan; how it does it is in Rollout.psm1 next to this file.
 
+  How everything is now, to seal a plan with it (only reads; the plan is the one from plans\, not yet sealed):
+      pwsh -File .\read_start.ps1 -Plan plans\1-mp4.json -Subscription <id> -Out start-1.json
   Look only (reads, and short check runs of existing jobs; changes nothing):
       pwsh -File .\rollout.ps1 -Plan 1-mp4.sealed.json -PlanSha256 <hash> -EngineSha256 <hash> -CheckOnly
   One stage, after ADMIN approved exactly these two hashes:
       pwsh -File .\rollout.ps1 -Plan 1-mp4.sealed.json -PlanSha256 <hash> -EngineSha256 <hash> -Stage 1
   Going on after a stage or a stop, after ADMIN approved exactly the last checkpoint that was shown:
       ... -Stage 2 -Continue <hash of the last checkpoint>
+A change that never arrived is never sent a second time. What is left then needs a new plan, sealed from a new look.
 
 It needs PowerShell 7 and the Azure CLI, signed in as ADMIN. Both stops of the ledger and the Stop of the voice services must be set
 before; it proves them and never presses or lifts one. No render, no Fal request, no paid service call, no key, no right, no deletion.
 Everything it writes is in the folder "rollout-<plan>" next to the plan. Exit 0: done. Exit 2: stopped, nothing is repeated by itself.
 #>
 param([Parameter(Mandatory)][string]$Plan, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$PlanSha256, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$EngineSha256,
-    [switch]$CheckOnly, [ValidateRange(1, 9)][int]$Stage = 1, [string]$Continue = '', [string]$SendAgain = '')
+    [switch]$CheckOnly, [ValidateRange(1, 9)][int]$Stage = 1, [string]$Continue = '')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 is needed (pwsh)' }
@@ -21,4 +24,4 @@ $engine = Join-Path $PSScriptRoot 'Rollout.psm1'; $hash = (Get-FileHash -Literal
 if ($hash -cne $EngineSha256) { Write-Host 'STOP: Rollout.psm1 is not the approved file'; exit 2 }
 $file = (Resolve-Path -LiteralPath $Plan).Path
 Import-Module $engine -Force
-exit (Invoke-Rollout -PlanFile $file -PlanSha256 $PlanSha256 -ScriptSha $hash -Folder (Join-Path (Split-Path $file) "rollout-$([IO.Path]::GetFileNameWithoutExtension($file))") -CheckOnly:$CheckOnly -Stage $Stage -Continue $Continue -SendAgain $SendAgain)
+exit (Invoke-Rollout -PlanFile $file -PlanSha256 $PlanSha256 -ScriptSha $hash -Folder (Join-Path (Split-Path $file) "rollout-$([IO.Path]::GetFileNameWithoutExtension($file))") -CheckOnly:$CheckOnly -Stage $Stage -Continue $Continue)
