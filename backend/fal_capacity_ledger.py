@@ -1778,7 +1778,7 @@ class Ledger:
         if item["state"] != ADMITTED or approval["state"] != "active" or item.get("sent") is True:
             raise LedgerRefused("item_not_admitted")
         if not self._committed_in_time(item):
-            raise LedgerRefused("approval_inactive")
+            raise LedgerRefused("item_not_admitted")             # a word every older client knows
         if _utc(approval["cutoff"]) <= self.clock():
             raise LedgerRefused("cutoff_passed")
         if item.get("activeAttempt"):
