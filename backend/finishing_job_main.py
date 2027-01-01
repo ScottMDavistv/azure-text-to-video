@@ -22,6 +22,7 @@ import film_logo as fl
 import film_versions as fv
 import film_voice as voice
 import film_words
+import finishing_kept
 import finishing_media as fm
 import finishing_services as fs
 import finishing_sound as sound
@@ -261,6 +262,10 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
         if not mine():
             raise LeaseLost("lease_lost")
         return _keep(outputs, at + path.name, path, kind, go)
+
+    def hold():
+        if not mine():
+            raise LeaseLost("lease_lost")
     base, wanted = version["base"], version["settings"]
     logo, spoken, words = wanted.get("logo"), wanted.get("voice"), wanted.get("words")
     name = (spoken or words or {}).get("script")
@@ -274,6 +279,8 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
     if units and services is None:
         raise TryAgain("services_off")
     called = services(fs.Meter(ends=deadline, before=check, **units)) if units else None
+    if spoken and called is not None and fv.keeps(version):          # 5.5 (R242): a finished sentence is never paid for again
+        called = finishing_kept.Kept(called, outputs, version, hold=hold, again=TryAgain, uncertain=WriteUncertain)
     room = fv.output_room(version["kind"], base, wanted)
     with tempfile.TemporaryDirectory(prefix="film-version-") as work:
         root = Path(work)
