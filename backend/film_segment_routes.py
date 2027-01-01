@@ -98,9 +98,9 @@ async def video_segments(project_id: UUID, quote_id: UUID, request: Request):
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
-def _used(client, quote, position, clip):
+def _used(client, quote, position, clip, mark=None):
     with lv._ledger_tables() as (_, ledger):
-        return seg.uses(ledger, client, quote.project_id, quote.owner_id, quote.quote_id, position, clip, datetime.now(timezone.utc), os.environ)
+        return seg.uses(ledger, client, quote.project_id, quote.owner_id, quote.quote_id, position, clip, datetime.now(timezone.utc), os.environ, (mark or {}).get("plans"))
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/uses")
@@ -113,7 +113,7 @@ async def segment_uses(project_id: UUID, quote_id: UUID, position: int, request:
         quote = _quote(pid, authorization, qid)
         client, _ = lv._r184_deps()
         clip = _clip(client, quote, position)
-        used_by, needed = _used(client, quote, position, clip)
+        used_by, needed = _used(client, quote, position, clip, _bin().read(qid, position)[0])
         return {"quote_id": qid, "position": position, "used_by": used_by, "in_use": needed, "confirm": seg.confirmation(clip, used_by)}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
@@ -129,13 +129,14 @@ async def to_bin(project_id: UUID, quote_id: UUID, position: int, request: Reque
         quote = _quote(pid, authorization, qid)
         client, _ = lv._r184_deps()
         clip = _clip(client, quote, position)
-        used_by, needed = _used(client, quote, position, clip)
+        looked = _bin().read(qid, position)[:2]                      # first the row, then the question: an approval in between changes the row
+        used_by, needed = _used(client, quote, position, clip, looked[0])
         seg._need(not needed, "segment_in_use")
         seg._need(doc["confirm"] == seg.confirmation(clip, used_by), "confirm_mismatch")
         fvr._writes()
-        _bin().put(pid, quote.owner_id, qid, position, clip)
-        # a plan that was approved a moment before the mark still finds the file; but the owner must hear of it
-        if _used(client, quote, position, clip)[1]:
+        _bin().put(pid, quote.owner_id, qid, position, clip, looked=looked)
+        # an older API beside this one holds no clip for its approvals; the file is still there, but the owner must hear of it
+        if _used(client, quote, position, clip, looked[0])[1]:
             _bin().back(pid, quote.owner_id, qid, position, what="back_in_use")
             raise seg.SegmentRefused("segment_in_use")
         with lv._saved_videos() as container:
