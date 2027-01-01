@@ -130,13 +130,14 @@ COVERAGE_STEP_FIRST, COVERAGE_STEP_MIN, COVERAGE_STEP_MAX = 86400, 60, 8 * 86400
 COVERAGE_OVERLAP = timedelta(hours=2)        # a list is settled only so long after its time: until then it is read again
 COVERAGE_LIVE = timedelta(hours=3)           # behind by more than this: history is read in pieces
 COVERAGE_ASKABLE = timedelta(days=89)        # older than this Fal cannot be asked again
+COVERAGE_AGAIN_UNTIL = timedelta(days=89, hours=22)     # a round begins at 89 days; what failed there is asked for again until here: Fal answers for 90
 COVERAGE_SWEEP_MAX_AGE = timedelta(days=3)   # every piece Fal can still show was read again within this time
 COVERAGE_LIST_LAG = timedelta(minutes=10)    # a request just sent may not be in Fal's list yet
 COVERAGE_MOVED = ("coveredTo", "settledTo", "sweepTo", "sweptAt", "sweptTo", "roundAt", "history", "models", "need", "needRun", "round", "roundFrom", "start")      # goes back if its run did not end
 COVERAGE_ISSUE_ROWS = 5                      # rows for one part of a read: some 4,000 facts, more than any read can hold
 COVERAGE_SEND_SPREAD = timedelta(minutes=10)  # how far Fal's time of a request may be from the moment we sent it
 COVERAGE_ISSUE_TEXTS = 10                    # texts of 30,000 characters in one row of disputed facts: some 800 facts
-COVERAGE_SHOWN = 400                         # disputed facts one read in parts can settle; the next one settles more
+COVERAGE_SHOWN = 300                         # disputed facts one read in parts can settle; the next one settles more
 COVERAGE_UNDER_WAY = timedelta(seconds=90)   # longer than one run may take: a read in parts older than this did not finish
 COVERAGE_OLD_LIST = 200                      # IDs up to which one run can still read the old list of every ID as well
 COVERAGE_HISTORY_EVERY = timedelta(minutes=5)    # how often the comparison with the older record is tried until it is whole
@@ -2879,7 +2880,7 @@ class Ledger:
         except Exception:
             raise bad from None
         now = self.clock()
-        if not _utc(acct["baselineAt"]) <= start < end <= now + FUTURE_SKEW or now - start > COVERAGE_ASKABLE + timedelta(hours=1) \
+        if not _utc(acct["baselineAt"]) <= start < end <= now + FUTURE_SKEW or kind != "failed" and now - start > COVERAGE_AGAIN_UNTIL + timedelta(hours=1) \
                 or len(facts) > COVERAGE_PART[feed] or (not facts and parts != 1) or (kind in ("dense", "failed") and (facts or parts != 1)):
             raise bad
         keys = []
@@ -2961,6 +2962,12 @@ class Ledger:
 
     def _askable_from(self, acct, now):
         return _fact_time(max(_utc(acct["baselineAt"]), now - COVERAGE_ASKABLE))
+
+    def _again_from(self, acct, now):
+        """From where an open gap or dispute is still asked for. It lies nearly a day before the place where a round begins: that place
+        moves on with every minute, so without this a piece that failed right there could never be read again. A gap that is not
+        read by then stays open, also where an earlier round had read that time whole: it is never dropped or taken for read."""
+        return _fact_time(max(_utc(acct["baselineAt"]), now - COVERAGE_AGAIN_UNTIL))
 
     def _coverage_missing(self, acct, feed, start, end, every):
         """What was shown before, or what we know we made, and is not in this complete list: each with what had to be there."""
@@ -3045,6 +3052,8 @@ class Ledger:
         if not names:
             return {}
         every = self._issue_facts(acct, row, left=False) if every is None else every
+        if not every:
+            return {}                                                # its facts are gone or changed: nothing can speak for them any more
         cov, name = self._get("cov:" + row["RowKey"].split(":")[1]), row["RowKey"][len("covissue:"):]
         since = tuple(map(int, cov["doubt"].split("-")[:2])) if cov is not None and cov["doubt"] else (0, 0)
         good = {}
@@ -3064,9 +3073,18 @@ class Ledger:
 
     def _settled(self, acct, row):
         """Whether a resolved row still is: its closing run ended and every one of its receipts is there, unchanged."""
-        if row["final"]:                                             # looked at once in full; from then on: nothing of the proof is gone
-            return all(r is not None and self._piece_intact(acct, r) for r in map(self._get, json.loads(row["runs"])))
+        if row["final"]:                                             # looked at once in full; from then on: nothing of the proof is gone or changed
+            return bool(row.get("proof")) and row["proof"] == self._proof(row) and all(r is not None and self._piece_intact(acct, r) for r in map(self._get, json.loads(row["runs"])))
         return self._ended(row["closedBy"]) and not row["unrecorded"] and self._issue_facts(acct, row) == [] and self._get("covfact:" + row["RowKey"][len("covissue:"):]) is not None
+
+    def _proof(self, row):
+        """One digest over everything a settled dispute rests on: its facts, every row that says what was shown, and the receipts
+        of those reads. Stored at the one full look and compared at every check after it."""
+        name = row["RowKey"][len("covissue:"):]
+        kept, sights, pieces = self._get("covfact:" + name), self._rows(f"covsight:{name}:"), [self._get(x) for x in json.loads(row["runs"])]
+        if kept is None or not sights or None in pieces:
+            return ""
+        return self._hash("coverage_proof", dict(kept), sorted((dict(r) for r in sights), key=lambda r: r["RowKey"]), [dict(r) for r in pieces], row["sights"], row["factsDigest"], int(row["count"]))
 
     def _issue_rows(self, acct, state, feed=None):
         """Rows of this state; a resolved one is open until the run that closed it ended, and again if a part of its proof is gone."""
@@ -3075,10 +3093,10 @@ class Ledger:
 
     def _hole(self, acct, feed, problem, lo, hi, epoch, gen, claim, read_id):
         """One open row for each list and reason: the time that is not proven whole. It only grows until that time was read. A closed
-        one stays as it is and the next gets a row of its own, unless the same run opened and closed it: then nothing had failed."""
+        one stays as it is and the next gets a row of its own, unless it was a read in parts that the same run began and ended well: then nothing had failed."""
         me, name = f"{int(epoch)}-{int(gen)}-{int(claim)}", f"covhole:{feed}:{problem}:"
         rows = [r for r in (self._hole_now(x, me) for x in self._rows(name)) if r["baselineAt"] == acct["baselineAt"]]
-        row = next((r for r in rows if r["state"] == "open" or r["closedBy"] == me or r["openedBy"] == r["closedBy"]), None)
+        row = next((r for r in rows if r["state"] == "open" or r["closedBy"] == me or problem == "unfinished" and r["openedBy"] == r["closedBy"]), None)
         was, mine = row is not None and row["state"] == "open", row is not None and row["closedBy"] == me      # mine: back with the rest, should this run not end
         again = was or mine
         return self._put(row["RowKey"] if row is not None else name + me, state="open", baselineAt=acct["baselineAt"], problem=problem,
@@ -3169,7 +3187,7 @@ class Ledger:
             closed = [r for p in ("covhole:", "covissue:") for r in self._rows(f"{p}{feed}:") if r["state"] == "resolved" and not r["final"]
                       and r["RowKey"] not in {o[1]["RowKey"] for o in ops} | {x["RowKey"] for x, _ in settle}
                       and (self._ended(r["closedBy"]) if p == "covhole:" else self._settled(acct, r))]
-            ops += [self._upd(r, final=True) for r in closed[:2]]
+            ops += [self._upd(r, final=True, **({"proof": self._proof(r)} if r["RowKey"].startswith("covissue:") else {})) for r in closed[:2]]
         if kind == "recent" and base["settledTo"] < askable:         # Fal cannot be asked about this time again, and it was never read
             ops += self._aged_out(acct, feed, base["settledTo"], askable, "never_read")
             base["settledTo"] = askable
@@ -3337,6 +3355,15 @@ class Ledger:
             ops.append(self._new("covresidual:" + self.residual_accepted, at=_iso(self.clock()), baselineAt=acct["baselineAt"], days=COVERAGE_ASKABLE.days))
         return ops
 
+    @staticmethod
+    def _recorded_by(row, baseline):
+        """Whether the ledger had this row before its baseline. The writer puts its own time only on bills and runs. Every row, also
+        one of an older release, has the storage's time of its last change, and no row can have been changed before it was written."""
+        if row.get("committedAt"):
+            return _utc(row["committedAt"]) <= baseline
+        at = (getattr(row, "metadata", None) or {}).get("timestamp")
+        return isinstance(at, datetime) and at.utcoffset() is not None and at + COMMIT_CLOCK_SKEW <= baseline
+
     def _history_lost(self, acct, just_now=()):
         """R246: every fact the ledger already had since the baseline that the lasting record does not hold exactly so. Fal's first
         answer is not assumed to be whole, and a list of IDs is not enough: each source is compared with its own list.
@@ -3344,11 +3371,12 @@ class Ledger:
           ev:tag       every tagged bill: in the tagged list, with request, model, tag and time
           ev:reqterm   every request that ended: in the list of requests, with model and the same end
           attempt      every request we sent, and reqbind, every one bound to a shot: in the list of requests, and as what we sent:
-                       the same shot and attempt in both of our rows, its model, its time and, where it was billed, its tag
+                       the same shot and attempt in both of our rows, its time, its model in every list and, where it was billed,
+                       its tag. A second request of one attempt counts as ours only once Fal's list shows that attempt's own tag on it
           ev:recon     every ID an older whole read showed: a request in the list of requests; a billed ID in the list its own
                        recorded row came from. If the ledger has none, nothing says what it was: the ID alone settles nothing
-        A row that carries no time may be older than the baseline. It counts as older only if it was recorded
-        before the baseline; a time that Fal gave it is no proof of that. That a later read does not show it is the disagreement itself and excuses nothing."""
+        A row may be older than the baseline. It counts as older only if it was recorded before it, by the writer's own time
+        or the storage's (``_recorded_by``); a time that Fal gave it is no proof of that. That a later read does not show it is the disagreement itself and excuses nothing."""
         baseline, facts = _utc(acct["baselineAt"]), {f: {} for f in COVERAGE_FEEDS}
         ends = {r["RowKey"][len("seenend:"):]: (r["endedAt"], r["status"]) for r in self._rows("seenend:")}
         for feed in COVERAGE_FEEDS:
@@ -3367,7 +3395,7 @@ class Ledger:
                     recons.append((_utc(r["windowEnd"]), set(json.loads(r["requestIds"])), set(json.loads(r["billedIds"]))))
                 except (ValueError, TypeError, KeyError):
                     lost.add("unreadable:" + r["RowKey"])
-        older = lambda r: bool(r.get("committedAt")) and _utc(r["committedAt"]) <= baseline       # noqa: E731
+        older = lambda r: self._recorded_by(r, baseline)            # noqa: E731
         recorded = set()
         for r in filter(mine, self._evidence("bill")):
             f, cost = bills.get(r["RowKey"][len("ev:bill:"):]), r["cost_estimate_nano_usd"]
@@ -3398,12 +3426,16 @@ class Ledger:
         binds = {b["RowKey"][len("reqbind:"):]: b for b in self._rows("reqbind:")}
         sends = {a["requestId"]: a for a in attempts.values() if a.get("requestId")}
         sends.update({rid: attempts[b["attempt"]] for rid, b in binds.items() if b.get("attempt") in attempts})
+        models = {}                                                  # request -> every model that any of the three lists names for it
+        for f in (f for feed in facts.values() for f in feed.values()):
+            models.setdefault(f[2], set()).add(f[3])
         for rid, a in sends.items():
             f, b, item = requests.get(rid), binds.get(rid), self._get(a.get("item") or "")
             if f is None:
                 lost.add("req:" + rid)
-            elif b is None or item is None or (b.get("item"), b.get("attempt")) != (a["item"], a["RowKey"]) or a.get("requestId") not in (None, "", rid) \
-                    or f[3] != item.get("endpoint") or not -COVERAGE_SEND_SPREAD <= _fact_at(f[0]) - _utc(a["sendingAt"]) <= COVERAGE_SEND_SPREAD \
+            elif b is None or item is None or (b.get("item"), b.get("attempt")) != (a["item"], a["RowKey"]) \
+                    or a.get("requestId") not in (None, "", rid) and not any(x[1] == rid and x[0] and x[0] == a.get("tagToken") for x in tags) \
+                    or models[rid] != {item.get("endpoint")} or not -COVERAGE_SEND_SPREAD <= _fact_at(f[0]) - _utc(a["sendingAt"]) <= COVERAGE_SEND_SPREAD \
                     or any(x[0] and x[1] == rid and x[0] != a.get("tagToken") for x in tags):
                 lost.add("send:" + rid)                              # Fal knows this ID, but as something else than what we sent
         return sorted(lost)
@@ -3514,7 +3546,7 @@ class Ledger:
         if acct.get("baselineSet") is not True:
             return None
         baseline, askable, feeds, urgent, behind, again = _fact_time(_utc(acct["baselineAt"])), self._askable_from(acct, now), {}, [], [], []
-        fence, attempts = self._fence(acct), []
+        fence, attempts, again_from = self._fence(acct), [], self._again_from(acct, now)
         if fence:
             attempts = [a for a in self._rows(f"attempt:{fence['approvalId']}:") if a.get("sendingAt")]
         floor = [_fact_time(min(_utc(a["sendingAt"]) for a in attempts) - timedelta(minutes=5))] if attempts else []
@@ -3528,17 +3560,17 @@ class Ledger:
                 since = max(askable, min([since, *floor]))
             feeds[feed] = {"coveredTo": c["coveredTo"] or None, "from": since, "to": None if live else _fact_time(min(_fact_at(max(c["settledTo"], askable)) + step, now - COVERAGE_LIVE / 2)),
                            "problem": (c["problem"] or None) if cov is not None else "missing", "sweptAt": c["sweptAt"] or None}
-            waiting = [d for r in self._issue_rows(acct, "open", feed) for d in self._issue_facts(acct, r) if d["key"] >= askable and not (live and d["key"] >= since and not c["problem"])]
+            waiting = [d for r in self._issue_rows(acct, "open", feed) for d in self._issue_facts(acct, r) if d["key"] >= again_from and not (live and d["key"] >= since and not c["problem"])]
             waiting = sorted(waiting, key=lambda d: (d["key"] < c["probe"], d["key"]))[:int(c["checkMost"])]       # on from where the last look ended
             if waiting:
                 first = _fact_at(waiting[0]["key"][:30])
                 last = max((d for d in waiting if d["key"] >= waiting[0]["key"] and _fact_at(d["key"][:30]) < first + step), key=lambda d: d["key"])
                 lo, hi = first, _fact_at(last["key"][:30]) + timedelta(microseconds=1)
                 if any(d["why"] == "our_request_missing" for d in waiting):
-                    lo, hi = max(_fact_at(askable), lo - timedelta(minutes=1)), min(now, hi + COVERAGE_LIST_LAG)
+                    lo, hi = max(_fact_at(again_from), lo - timedelta(minutes=1)), min(now, hi + COVERAGE_LIST_LAG)
                 urgent.append({"feed": feed, "kind": "check", "from": _fact_time(lo), "to": self._fitting(feed, _fact_time(lo), _fact_time(hi))})
             else:
-                for r in [r for r in self._holes(acct, feed) if askable <= r["since"] < since][:1]:          # a later one is in what is read next anyway
+                for r in [r for r in self._holes(acct, feed) if again_from <= r["since"] < since][:1]:          # a later one is in what is read next anyway
                     urgent.append({"feed": feed, "kind": "check", "from": r["since"], "to": self._fitting(feed, r["since"], _fact_time(min(_fact_at(r["to"]), _fact_at(r["since"]) + step)))})
             if not live:
                 behind.append({"feed": feed, "kind": "recent", "from": since, "to": feeds[feed]["to"]})

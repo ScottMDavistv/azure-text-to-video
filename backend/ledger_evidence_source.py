@@ -59,6 +59,7 @@ SWEEP_WINDOW = timedelta(days=30)
 SWEEP_EVERY_GENERATIONS = 60
 QUIET_WINDOW = timedelta(minutes=61)
 FEED_MAX_RANGE = timedelta(days=89)
+HISTORY_MAX_RANGE = timedelta(days=89, hours=23)      # one piece of history: a gap at the 89 day edge is asked for again while Fal still answers
 RATE_LIMIT_WAIT = 6                          # seconds before the single retry of a Fal 429          # Fal caps a billing-events / requests date range at 90 days
 UNFINISHED_LOOKBACK = timedelta(hours=24)
 TAG_KEY = "vr-op"
@@ -379,12 +380,13 @@ class FalEvidenceSource:
         self.coverage = None         # 5.5 (R246): the writer's ``coverage`` read, set by the runner per tick; None: off
         self.coverage_only = False   # the writer decides by it: the list of every ID since the baseline is not read any more
         self.coverage_reads = []     # what this tick read for it: [(feed, kind, start, end, facts)]
+        self.coverage_tried = []     # every list and time this tick began to read for it, whatever became of it: [(feed, start, end)]
         self.tag_floor = None        # 5.3: the writer's ``tag_floor`` read, set by the runner per tick
 
     # ------------------------------------------------------------------ one tick
     def rows(self, epoch, next_generation, deadline=None):
         now = self.clock()
-        self.diagnostics, self.coverage_reads = {}, []
+        self.diagnostics, self.coverage_reads, self.coverage_tried = {}, [], []
         self._plan_tick(now, next_generation)
         try:
             self.reader.begin(deadline)
@@ -418,7 +420,8 @@ class FalEvidenceSource:
             self.diagnostics["fal429Retries"] = getattr(self.reader, "diagnostics_429", 0)
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
-                self.coverage_reads = []
+                # nothing of this run counts, and what it wanted to read is open: the writer is told each list and time
+                self.coverage_reads = [(feed, "failed", start, end, []) for feed, start, end in self.coverage_tried if start < end]
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             return out
         finally:
@@ -490,17 +493,35 @@ class FalEvidenceSource:
                     rows += self._ends(start, now, set(self.coverage.get("terms") or ()))
         if not self.coverage_only and not self._history_run(generation):
             return rows                                              # "both": this run's calls go to the old list
-        again = generation % COVERAGE_SWEEP_EVERY == 2 or self.coverage.get("problem") == "not_read_again"      # overdue: every run
+        again = self._again(generation)
         alone = True
         for want in self.coverage.get("next") or []:
             left = CALLS_A_RUN - getattr(self.reader, "calls", 0)
+            if self.reader.past_deadline():
+                break                                                # this run is late: nothing more is asked for
             if want["kind"] == "sweep" and not again or left < 1 and not alone:
                 continue
             alone = False                                            # one piece in any case, or a busy minute would stop the history for good
-            feed, start, end = want["feed"], max(_utc(want["from"]), now - FEED_MAX_RANGE), _utc(want["to"])
+            feed, start, end = want["feed"], max(_utc(want["from"]), now - HISTORY_MAX_RANGE), _utc(want["to"])
             if self._read_facts(feed, want["kind"], start, end, 2 if feed == "req" and left >= 2 else 1) is not None and feed != "req":
                 rows += self._bills(start, end) if feed == "bill" else self._tags(start, end)      # the same answer, read once
         return rows
+
+    def coverage_plan(self, generation):
+        """Every list and time that a run of this generation may read for the writer, from the writer's answer alone. The runner
+        notes it before the first call: whatever then happens to the run, the next one can say what was not read."""
+        if not self.coverage:
+            return []
+        now, out = self.clock(), []
+        for feed in COVERAGE_PART:
+            out += [(feed, start, now) for start in self._coverage_from(feed, now)]
+        if self.coverage_only or self._history_run(generation):
+            out += [(w["feed"], _utc(w["from"]), _utc(w["to"])) for w in self.coverage.get("next") or [] if w["kind"] != "sweep" or self._again(generation)]
+        return out
+
+    def _again(self, generation):
+        """Whether this run also reads old pieces again: every few runs, or every run once that is overdue."""
+        return generation % COVERAGE_SWEEP_EVERY == 2 or self.coverage.get("problem") == "not_read_again"
 
     def _history_waits(self):
         return any(w["kind"] != "sweep" for w in self.coverage.get("next") or []) or self.coverage.get("problem") == "not_read_again"
@@ -512,6 +533,7 @@ class FalEvidenceSource:
 
     def _read_facts(self, feed, kind, start, end, limit):
         """One read for the writer, or None. ``dense``: more than one run can carry."""
+        self.coverage_tried.append((feed, start, end))
         try:
             try:
                 facts = self._facts(feed, start, end, limit=limit, alone=kind != "recent" or end != self._tick_now)
