@@ -11,11 +11,15 @@ DEFAULT IS A DRY RUN. It reads, says what it would do, writes a plan file with i
 The way back is a plan of its own, made from the facts of that day and approved like any other:
   pwsh -File .\old_entries.ps1 -Step <same> -Undo -Receipt <receipt of that change>
 The change itself, in either direction:
-  ... -Step <same> [-Undo] -Apply -Plan <file> -Sha256 <its reviewed hash> -Stops <file>
+  ... -Step <same> [-Undo] -Apply -Plan <file> -Sha256 <its reviewed hash> -LogWorkspace <ID of the log workspace> -NobodyElse
 
--Stops: the one line that "check.py stops" printed (R55CHECK {...}), from one run of the settlement job. It is the ledger's own word
-that both stops are set and no video is open. It may be at most 30 minutes old at every single change. Only ADMIN's Resume, with
-his sign-in, lifts a stop; he gives none until this program is done.
+Right before every single change, and once more at the end, this program asks the ledger itself: it starts one short run of the
+balance reader's job with the text of check.py (next to this file, its hash is written below) in place of the job's own work, checks that
+exactly this text and the job's own image ran, and reads its one line from the log. Both stops must be set, nothing open, no key
+change under way, and the number of the stop must be the same from the first look to the last: so nobody has resumed in between.
+Before each deletion the three jobs also say when each present key last really worked.
+-NobodyElse: ADMIN has made sure that nobody starts one of the three old jobs or changes rights while this runs. A run that was
+started all the same is seen before the next change, and stops it.
 
 What holds for every change, in both directions:
   - All facts are read again right before EACH single change and must be those of the reviewed plan, except for what this run itself
@@ -29,22 +33,24 @@ What it can never touch: any other entry. The four names are written here, and t
 and readable by their own job. It never reads a value, never opens the vault's network, and never ends a key at Fal.
 
 Limits, said plainly:
-  - It sees the rights that are in force. A right that somebody could still turn on for himself (Entra's "eligible" roles), and who
-    belongs to a group, it cannot see; a group that can read a value stops it. Who may GIVE rights is listed in the plan.
+  - Rights in force are read whole, and rights that somebody could still turn on for himself ("eligible") too; one that could read a
+    value stops it. Who belongs to a group it cannot see, so any group that can read a value stops it. Who may GIVE rights is listed.
+    So "no reader is left" means: no right of any of these kinds. It is not a promise about what somebody may be given tomorrow.
   - From outside the vault's network only the present version of an entry can be switched off. Step 3 needs the vault's own address,
-    lists every version with its state, and stops if it is not reachable.
-  - Before step 3, every job that reads a present entry must have ended a run well after the old ones were switched off. That shows
-    that it started and read its key; that a video was really rendered with the present key, ADMIN has to see in Studio.
+    lists every version with its state, and stops if it is not reachable or if any older version is still on. ADMIN switches such a
+    version off himself first, with its own approval; this program names it and does not do it.
+  - Everything the ledger says needs the keys' part of 5.5 to be switched on and set up. Without it this program changes nothing.
   - The older vault kv-v43-7adb5497afca is not part of this.
 #>
-param([Parameter(Mandatory)][ValidateSet('rights', 'off', 'delete')][string]$Step, [switch]$Apply, [switch]$Undo, [string]$Plan, [string]$Sha256, [string]$Stops,
+param([Parameter(Mandatory)][ValidateSet('rights', 'off', 'delete')][string]$Step, [switch]$Apply, [switch]$Undo, [string]$Plan, [string]$Sha256, [string]$LogWorkspace, [switch]$NobodyElse,
       [string]$Receipt, [string]$RightsReceipt, [string]$OffReceipt)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($Apply -and (-not $Plan -or $Sha256 -cnotmatch '^[0-9a-f]{64}$')) { throw 'a change needs -Plan and -Sha256' }
-if ($Apply -and -not $Stops) { throw 'a change needs the ledger''s own word that it is stopped: -Stops' }
+if ($Apply -and $LogWorkspace -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'a change needs the log workspace, to read what the ledger says: -LogWorkspace' }
+if ($Apply -and -not $NobodyElse) { throw 'ADMIN must have made sure of it first: -NobodyElse' }
 if ($Apply -and ($Receipt -or $RightsReceipt -or $OffReceipt)) { throw 'the receipts belong to the dry run; the plan names them' }
-if (-not $Apply -and ($Plan -or $Sha256 -or $Stops)) { throw 'a dry run takes no plan' }
+if (-not $Apply -and ($Plan -or $Sha256 -or $LogWorkspace -or $NobodyElse)) { throw 'a dry run takes no plan' }
 if (-not $Apply -and $Undo -and (-not $Receipt -or $RightsReceipt -or $OffReceipt)) { throw 'the way back needs -Receipt' }
 if (-not $Apply -and -not $Undo) {
     if ($Receipt) { throw '-Receipt belongs to -Undo' }
@@ -62,6 +68,8 @@ $Reader = '4633458b-17de-408a-b874-0445c86b69e6'                # Azure's built-
 $Needs = [ordered]@{ 'STUDIO_FAL_RENDER_SECRET_VERSION' = 'STUDIO_FAL_RENDER_SECRET_NAME'; 'STUDIO_FAL_BILLING_SECRET_VERSION' = 'STUDIO_FAL_BILLING_SECRET_NAME'; 'STUDIO_FAL_REQUESTS_SECRET_VERSION' = 'STUDIO_FAL_REQUESTS_SECRET_NAME'
                      'STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION' = 'STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME'; 'STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION' = 'STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME' }
 $OldJobs = @('job-v501-prod-render', 'job-v501-prod-settlement', 'job-r51-api-probe')
+$CheckSha = '8d9fc558f28d77e8665467f4b2560be282753b75ad2cc1c79f2f7f5f8ef97e36'                                            # check.py, next to this file
+$Asked = [ordered]@{ 'job-r184-collector' = @('billing', 'requests'); 'job-r184-adopter' = @('clip'); 'job-r184-lane-long' = @('render') }
 $Stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
 $Guid = '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
 
@@ -109,13 +117,26 @@ function Can([string]$Role, [string]$What) {
         $p = (Get-Arm $Role '2022-04-01')['properties']['permissions']; $read = 'Microsoft.KeyVault/vaults/secrets/getSecret/action'; $give = 'Microsoft.Authorization/roleAssignments/write'
         if ($p -isnot [array]) { throw 'a role could not be read' }
         $may = @{}
+        $may['sha'] = Sha-Of (Get-Arm $Role '2022-04-01')['properties']          # the whole definition, not only what is asked here
         $may['give'] = [bool]@($p | Where-Object { $g = $_; @($g['actions'] | Where-Object { $_ -and $give -like $_ }).Count -and -not @($g['notActions'] | Where-Object { $_ -and $give -like $_ }).Count }).Count
         $may['read'] = [bool]@($p | Where-Object { $g = $_; @($g['dataActions'] | Where-Object { $_ -and $read -like $_ }).Count -and -not @($g['notDataActions'] | Where-Object { $_ -and $read -like $_ }).Count }).Count
         $script:Roles[$Role] = $may
     }
     return $script:Roles[$Role][$What]
 }
+function Sha-Of($d) { return [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject (Sorted $d) -Depth 40 -Compress)))).ToLowerInvariant() }
+function Read-Eligible {
+    # rights that somebody could turn on for himself. Without the licence for them there are none; any other failure stops
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az rest --method get --url "$Arm$VaultId/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01" --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE; $why = [string](Get-Content -Raw -LiteralPath $errFile) }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { if ($why -cmatch 'AadPremiumLicenseRequired') { return , @() }; throw 'the rights that can still be turned on could not be read; stop and report' }
+    $d = ($out | Out-String) | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($d -isnot [System.Collections.IDictionary] -or $d['value'] -isnot [array] -or (Has $d 'nextLink')) { throw 'the rights that can still be turned on are not complete' }
+    return , @($d['value'])
+}
 function Read-Facts {
+    $script:Roles = @{}; $script:JobIds = @{}                        # nothing is remembered from an earlier look
     $sub = Ask-Az @('account', 'show', '--subscription', $SubId)
     if ($sub['id'] -cne $SubId) { throw 'another subscription' }
     $v = (Get-Arm $VaultId '2023-07-01')['properties']
@@ -123,11 +144,18 @@ function Read-Facts {
     if ($days -isnot [ValueType] -or $days -lt 7) { throw 'the vault does not say how long deleted entries are kept; stop and report' }
     if ($v['enableRbacAuthorization'] -ne $true -or $v['enableSoftDelete'] -ne $true) { throw 'the vault does not use roles and soft delete; stop and report' }
 
-    $who = @{}                                                       # the identity behind each principal
+    $ids = @{}; $who = @{}                                                       # the identity behind each principal
     foreach ($r in (List @('resource', 'list', '--subscription', $SubId, '--resource-type', 'Microsoft.ManagedIdentity/userAssignedIdentities'))) {
         $i = Get-Arm $r['id'] '2023-01-31'
         if ($i['properties']['principalId'] -cnotmatch $Guid) { throw 'an identity could not be read' }
-        $who[$i['properties']['principalId']] = $r['name']
+        $who[$i['properties']['principalId']] = $r['name']; $ids[(Norm $r['id'])] = $i['properties']['principalId']
+    }
+    # each old reader is one exact resource with one exact principal, not only a name
+    $readers = [ordered]@{}
+    foreach ($w in @(@($Old.Values) + @($InUse.Values) | Sort-Object -Unique)) {
+        $m = @($ids.Keys | Where-Object { ($_ -split '/')[-1] -ceq $w })
+        if ($m.Count -ne 1) { throw "there is not exactly one identity named $w; stop and report" }
+        $readers[$w] = [ordered]@{ id = $m[0]; principalId = $ids[$m[0]] }
     }
     $entries = [ordered]@{}; $rights = [ordered]@{}; $wide = @{}
     foreach ($n in @($Old.Keys) + @($InUse.Keys)) {
@@ -139,10 +167,10 @@ function Read-Facts {
             $name = $(if ($who.ContainsKey([string]$x['principalId'])) { $who[[string]$x['principalId']] } else { 'not one of our identities' })
             $row = [ordered]@{ id = $x['id']; principalId = $x['principalId']; principalType = $x['principalType']; identity = $name; role = ([string]$x['roleDefinitionId'] -split '/')[-1]
                               roleName = $x['roleDefinitionName']; scope = $x['scope']; condition = $(if (Has $x 'condition') { [string]$x['condition'] } else { '' }) }
-            if ((Norm $x['scope']) -ceq $here) { $rights[$n] += $row }
+            if ((Norm $x['scope']) -ceq $here) { $row['roleSha'] = Can ([string]$x['roleDefinitionId']) 'sha'; $row['through'] = [string]$x['delegatedManagedIdentityResourceId']; $rights[$n] += $row }
             else {
                 # whole rows: role, scope, person or program, condition. A condition is never taken as an excuse
-                $row['reads'] = Can ([string]$x['roleDefinitionId']) 'read'; $row['gives'] = Can ([string]$x['roleDefinitionId']) 'give'
+                $row['roleSha'] = Can ([string]$x['roleDefinitionId']) 'sha'; $row['reads'] = Can ([string]$x['roleDefinitionId']) 'read'; $row['gives'] = Can ([string]$x['roleDefinitionId']) 'give'
                 if ($row['reads'] -or $row['gives']) { $wide[[string]$x['id']] = $row }
             }
         }
@@ -151,29 +179,37 @@ function Read-Facts {
     # with a right on the whole vault a program could read the old entries without a right on them. A group can hold programs
     $others = @($wide.Values | Where-Object { $_['reads'] -and $_['principalType'] -cne 'User' } | ForEach-Object { "$($_['roleName']) for $($_['principalType']) $($_['identity'])" } | Sort-Object -Unique)
     if ($others.Count) { throw "somebody else than a person can read values from a wider scope ($($others -join '; ')); stop and report" }
+    $el = Read-Eligible; $could = @($el | ForEach-Object { $_['properties'] } | Where-Object { $_ } | ForEach-Object {
+            if (-not (Has $_ 'roleDefinitionId') -or -not (Has $_ 'principalId') -or -not (Has $_ 'scope')) { throw 'an incomplete right that can still be turned on' }
+            [ordered]@{ role = [string]$_['roleDefinitionId']; principalId = $_['principalId']; principalType = [string]$_['principalType']; scope = $_['scope']; condition = [string]$_['condition']
+                        reads = (Can ([string]$_['roleDefinitionId']) 'read'); gives = (Can ([string]$_['roleDefinitionId']) 'give') } } | Sort-Object { "$($_['scope']) $($_['principalId']) $($_['role'])" })
+    if (@($could | Where-Object { $_['reads'] }).Count) { throw 'somebody could still turn on a right to read values; stop and report' }
     $wider = @($wide.Keys | Sort-Object | ForEach-Object { $wide[$_] })
     foreach ($n in $InUse.Keys) {
+        if (@($rights[$n] | Where-Object { $_['principalId'] -cne $readers[$InUse[$n]]['principalId'] -and $_['principalType'] -cne 'User' -and $_['role'] -ceq $Reader }).Count) { throw "$n has another reader than its own job; stop and report" }
         if ($entries[$n]['enabled'] -ne $true) { throw "$n is in use and not switched on; stop and report" }
         if (-not @($rights[$n] | Where-Object { $_['identity'] -ceq $InUse[$n] -and $_['role'] -ceq $Reader }).Count) { throw "$n : its own job cannot read it; stop and report" }
     }
 
     # every resource of the subscription that runs as one of the old readers must be a program that is looked at below
-    $holders = @($Old.Values | Sort-Object -Unique); $seenHere = @{}
+    $holders = @{}; foreach ($w in @($Old.Values | Sort-Object -Unique)) { $holders[$readers[$w]['id']] = $w }; $seenHere = @{}
     foreach ($r in (List @('resource', 'list', '--subscription', $SubId))) {
         if (-not (Has $r 'id') -or -not (Has $r 'type')) { throw 'an incomplete resource' }
         if (-not (Has $r 'identity') -or -not (Has $r['identity'] 'userAssignedIdentities')) { continue }
         foreach ($k in $r['identity']['userAssignedIdentities'].Keys) {
-            if ($holders -ccontains ($k -split '/')[-1]) {
+            if ($holders.ContainsKey((Norm $k))) {
                 if ($r['type'] -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw "$($r['name']), a $($r['type']), runs as an old reader; stop and report" }
-                $seenHere[(Norm $r['id'])] = ($k -split '/')[-1]
+                $seenHere[(Norm $r['id'])] = $holders[(Norm $k)]
             }
         }
     }
-    $programs = [ordered]@{}; $found = @{}; $exact = [ordered]@{}; $script:LastGood = [ordered]@{}; $looked = @{}
+    $programs = [ordered]@{}; $found = @{}; $exact = [ordered]@{}; $oldRuns = [ordered]@{}; $looked = @{}
     foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
         foreach ($r in (List @('resource', 'list', '--subscription', $SubId, '--resource-type', $type))) {
             $name = [string]$r['name']
-            $p = (Get-Arm $r['id'] '2024-03-01')['properties']
+            $whole = Get-Arm $r['id'] '2024-03-01'; $p = $whole['properties']
+            if ($script:JobIds.ContainsKey($name)) { throw "two programs are named $name; stop and report" }
+            $script:JobIds[$name] = [string]$r['id']
             if (-not (Has $p 'template') -or -not (Has $p['template'] 'containers')) { throw "$name : its definition could not be read" }
             $cfg = $p['configuration']
             if (Has $cfg 'secrets') { foreach ($s in $cfg['secrets']) { if (Has $s 'keyVaultUrl') { foreach ($n in $Old.Keys) { if (([string]$s['keyVaultUrl'] -split '/') -ccontains $n -and ([string]$s['keyVaultUrl']).Contains("//$Vault.")) { throw "$name still uses $n" } } } } }
@@ -209,22 +245,19 @@ function Read-Facts {
             if ($OldJobs -ccontains $name) {
                 $found[$name] = $true
                 if ($cfg['triggerType'] -cne 'Manual') { throw "$name can start by itself" }
+                $oldRuns[$name] = @($runs['value'] | ForEach-Object { [string]$_['name'] } | Sort-Object)          # a run more than in the plan stops everything
             }
             if ($uses.Count) { $programs[$name] = @($uses | Sort-Object -Unique) }
             if ($uses.Count -or $seenHere.ContainsKey((Norm $r['id'])) -or $OldJobs -ccontains $name) {
                 # exactly this program: its images and the fingerprint of its whole definition
-                $def = ConvertTo-Json -InputObject (Sorted ([ordered]@{ configuration = $cfg; template = $p['template'] })) -Depth 40 -Compress
-                $exact[$name] = [ordered]@{ images = @($p['template']['containers'] | ForEach-Object { [string]$_['image'] }); definition = [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($def))).ToLowerInvariant() }
-            }
-            if ($runs -and $uses.Count) {
-                $good = @($runs['value'] | Where-Object { $_['properties']['status'] -ceq 'Succeeded' -and (Has $_['properties'] 'startTime') } | ForEach-Object { When $_['properties']['startTime'] } | Sort-Object)
-                $script:LastGood[$name] = $(if ($good.Count) { $good[-1] } else { $null })
+                $def = [ordered]@{ id = (Norm $r['id']); identity = $(if (Has $whole 'identity') { @($whole['identity']['type']) + @($(if (Has $whole['identity'] 'userAssignedIdentities') { $whole['identity']['userAssignedIdentities'].Keys | ForEach-Object { Norm $_ } | Sort-Object })) } else { '' }); configuration = $cfg; template = $p['template'] }
+                $exact[$name] = [ordered]@{ images = @($p['template']['containers'] | ForEach-Object { [string]$_['image'] }); definition = (Sha-Of $def) }
             }
         }
     }
     foreach ($id in $seenHere.Keys) { if (-not $looked.ContainsKey($id)) { throw 'a program that runs as an old reader was not looked at; stop and report' } }
     foreach ($n in $InUse.Keys) { if (-not @($programs.Values | Where-Object { $_ -ccontains $n }).Count) { throw "no program names $n; stop and report" } }
-    return [ordered]@{ entries = $entries; rights = $rights; programs = $programs; exact = $exact; oldJobsThatExist = @($found.Keys | Sort-Object); wider = $wider; keptDaysAfterDeletion = [int]$days }
+    return [ordered]@{ entries = $entries; rights = $rights; readers = $readers; eligible = $could; oldRuns = $oldRuns; programs = $programs; exact = $exact; oldJobsThatExist = @($found.Keys | Sort-Object); wider = $wider; keptDaysAfterDeletion = [int]$days }
 }
 function Text($d) { return ($d | ConvertTo-Json -Depth 12 -Compress) }
 function Save($Path, $Doc) { $Doc | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding utf8NoBOM; return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -240,6 +273,8 @@ function Load([string]$File, [string]$Kind, [string]$Of, [string]$Hash) {
 # a change before this one counts only as a whole: its receipt says so at the end, and for each of the four
 function Load-Pass([string]$File, [string]$Of) {
     $d = Load $File 'receipt' $Of ''
+    $names = (@($d['todo'] | ForEach-Object { [string]$_['entry'] } | Sort-Object) -join ',')
+    if ($names -cne (@($Old.Keys | Sort-Object) -join ',')) { throw "the receipt of step $Of is not about exactly the four entries" }
     if ($d['result'] -cne 'PASS' -or @($d['todo']).Count -ne 4 -or @($d['todo'] | Where-Object { $_['state'] -cnotin @('done', 'already so') }).Count) { throw "step $Of did not end well; its receipt does not count" }
     return $d
 }
@@ -250,14 +285,57 @@ function Note-Change([string]$Path, $Doc) {
     try { $s.Write($bytes, 0, $bytes.Length); $s.Flush($true) } finally { $s.Dispose() }
     (Get-Item -LiteralPath $Path).IsReadOnly = $true
 }
-function Check-Stops {
-    $line = ([System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Stops).Path)).Trim()
-    if ($line -cnotmatch '^R55CHECK \{.*\}$') { throw 'the file of -Stops is not one line of the check' }
-    $d = $line.Substring(9) | ConvertFrom-Json -AsHashtable -DateKind String
-    if ($d['check'] -cne 'keys-stops' -or $d['pass'] -ne $true -or $d['admissionStopped'] -ne $true -or $d['dispatchStopped'] -ne $true -or $d['planOpen'] -ne $false -or -not $d['run']) { throw 'the ledger is not stopped, or a video is still open' }
-    $age = [DateTimeOffset]::UtcNow - (When $d['asOf'])
-    if ($age -gt [TimeSpan]::FromMinutes(30) -or $age -lt [TimeSpan]::FromMinutes(-2)) { throw 'the ledger''s word is more than 30 minutes old; run the check again. Nothing more was changed' }
+function Nap { Start-Sleep -Milliseconds $(if ($env:R258_TEST -ceq '1') { 10 } else { 15000 }) }
+# One short run of one of our jobs, with the text of check.py in place of its own work. Its line counts only if exactly that ran
+function Ask-Job([string]$Job, [string[]]$Words, [string]$Check) {
+    $id = $script:JobIds[$Job]; if (-not $id) { throw "$Job was not found" }
+    $c = (Get-Arm $id '2024-03-01')['properties']['template']['containers'][0]; $image = [string]$c['image']
+    $c['command'] = @('python', '-c', $script:CheckText) + $Words; foreach ($k in @('args', 'probes')) { if ($c.Contains($k)) { $c.Remove($k) } }
+    $f = [System.IO.Path]::GetTempFileName()
+    try {
+        ConvertTo-Json -InputObject ([ordered]@{ containers = @($c) }) -Depth 40 | Set-Content -LiteralPath $f -Encoding utf8NoBOM
+        $run = [string](Ask-Az @('rest', '--method', 'post', '--url', "$Arm$id/start`?api-version=2024-03-01", '--headers', 'Content-Type=application/json', '--body', "@$f"))['name']
+        if ($run -cnotmatch '^[a-z0-9-]{2,80}$') { throw 'the check was started, but Azure gave no name for it' }
+        foreach ($i in 1..40) { $x = (Get-Arm "$id/executions/$run" '2024-03-01')['properties']; if ($x['status'] -cin @('Succeeded', 'Failed', 'Stopped')) { break }; Nap }
+        if ($x['status'] -cne 'Succeeded') { throw "the check in $Job ended as $($x['status'])" }
+        $ran = $x['template']['containers'][0]
+        if ([string]$ran['image'] -cne $image -or (Text @($ran['command'])) -cne (Text @($c['command'])) -or (Has $ran 'args')) { throw "the check in $Job did not run what was asked for" }
+        $ask = "ContainerAppConsoleLogs_CL | where ContainerGroupName_s startswith '$run-' | project t=TimeGenerated, l=Log_s | order by t asc"
+        ConvertTo-Json -InputObject ([ordered]@{ query = $ask }) | Set-Content -LiteralPath $f -Encoding utf8NoBOM
+        foreach ($i in 1..40) {
+            $t = (Ask-Az @('rest', '--method', 'post', '--url', "https://api.loganalytics.io/v1/workspaces/$LogWorkspace/query", '--resource', 'https://api.loganalytics.io', '--headers', 'Content-Type=application/json', '--body', "@$f"))['tables']
+            if ($t -isnot [array] -or $t.Count -ne 1) { throw 'the log gave no whole answer' }
+            $at = [array]::IndexOf(@($t[0]['columns'] | ForEach-Object { $_['name'] }), 'l'); if ($at -lt 0) { throw 'the log gave no whole answer' }
+            $lines = @(foreach ($r in $t[0]['rows']) { $l = [string]$r[$at]; if ($l.StartsWith('R55CHECK {')) { $l.Trim() } }) | Sort-Object -Unique
+            if (@($lines).Count) { break }; Nap
+        }
+    } finally { Remove-Item $f -ErrorAction SilentlyContinue }
+    if (@($lines).Count -ne 1) { throw "the check in $Job left not exactly one report" }
+    $d = @($lines)[0].Substring(9) | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($d['check'] -cne $Check -or $d['run'] -cne $run -or $d['pass'] -ne $true) { throw "the check in $Job does not say yes; stop and report. Nothing more was changed" }
     return $d
+}
+function Check-Stops {
+    $d = Ask-Job 'job-r184-collector' @('stops') 'keys-stops'
+    if ($d['admissionStopped'] -ne $true -or $d['dispatchStopped'] -ne $true -or $d['planOpen'] -ne $false -or $d['idle'] -ne $true -or $d['keyFence'] -cne '' -or $d['stopVersion'] -isnot [long]) { throw 'the ledger is not stopped, or something is still open' }
+    if ([DateTimeOffset]::UtcNow - (When $d['asOf']) -gt [TimeSpan]::FromMinutes(30)) { throw 'the ledger''s word came too late; nothing more was changed' }
+    if ($null -eq $script:StopVersion) { $script:StopVersion = $d['stopVersion'] } elseif ($script:StopVersion -ne $d['stopVersion']) { throw 'the ledger was resumed or stopped anew meanwhile; stop and report. Nothing more was changed' }
+    return $d
+}
+# Each present key has really worked since the old entries were switched off: billing and requests in a whole run of the balance reader,
+# the clip key with a saved clip, the render key with a shot that Fal took, that was saved and that was billed
+function Check-Uses([DateTimeOffset]$Since, $Facts) {
+    $all = [ordered]@{}
+    foreach ($job in $Asked.Keys) {
+        $d = Ask-Job $job (@('used') + $Asked[$job]) 'keys-used'
+        foreach ($p in $Asked[$job]) {
+            $u = $d[$p]; $n = @{ render = 'teams-fal-happy-render'; billing = 'team-fal-billing-read'; requests = 'team-fal-requests-read'; clip = 'fal-adopter-read' }[$p]
+            if ($u -isnot [System.Collections.IDictionary] -or $u['confirmed'] -ne $true -or $u['version'] -cne $Facts['entries'][$n]['version']) { throw "the $p key in use is not confirmed by its own job; stop and report" }
+            if (-not (Has $u 'workedAt') -or (When $u['workedAt']) -le $Since) { throw "the $p key has not really worked since the old entries were switched off; stop and report" }
+            $all[$p] = $u
+        }
+    }
+    return $all
 }
 # the facts without one entry: what no change of that entry may move
 function Others($f, [string]$Name) {
@@ -275,6 +353,13 @@ function Is-Gone([string]$Name) {
     # absent is believed only when the vault itself lists the entry as deleted
     return ((List @('keyvault', 'secret', 'list-deleted', '--vault-name', $Vault, '--query', '[].name')) -ccontains $Name)
 }
+function Deleted-Row([string]$Name) {
+    # the day until which the vault can bring it back, or nothing
+    foreach ($x in (List @('keyvault', 'secret', 'list-deleted', '--vault-name', $Vault, '--query', '[].[name,recoveryId,scheduledPurgeDate]'))) {
+        if ($x -is [array] -and $x.Count -eq 3 -and $x[0] -ceq $Name -and $x[1] -and $x[2] -and (When $x[2]) -gt [DateTimeOffset]::UtcNow) { return [string]$x[2] }
+    }
+    return $null
+}
 function Only-Old([string]$Name) { if (-not $Old.Contains($Name)) { throw 'not one of the four; nothing was sent' } }
 function Set-Entry([string]$Name, [bool]$On) {
     Only-Old $Name
@@ -290,14 +375,16 @@ Write-Host "Step: $Step. Direction: $(if ($Undo) { 'back' } else { 'forward' }).
 $file = $(if ($Apply) { Load $Plan $kind $Step $Sha256 } else { $null })
 if ($Apply) {
     if ([DateTime]::UtcNow - [DateTime]::ParseExact($file['at'], 'yyyyMMddTHHmmssfffZ', [cultureinfo]::InvariantCulture, 'AssumeUniversal,AdjustToUniversal') -gt [TimeSpan]::FromHours(24)) { throw 'the plan is more than a day old; make a new one' }
-    Check-Stops | Out-Null
+    $script:CheckText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'check.py')).Replace("`r`n", "`n")
+    if ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($script:CheckText))).ToLowerInvariant() -cne $CheckSha) { throw 'check.py is not the approved one' }
 }
+$script:StopVersion = $null
 $before = [ordered]@{}                                                # the receipts this plan stands on, by hash
 $done = $null; $offAt = $null
 if (-not $Apply) {
     if ($Undo) { $done = Load $Receipt 'receipt' $Step ''; $before['undoes'] = $done['sha256'] }
     if ($RightsReceipt) { $before['rights'] = (Load-Pass $RightsReceipt 'rights')['sha256'] }
-    if ($OffReceipt) { $o = Load-Pass $OffReceipt 'off'; $before['off'] = $o['sha256']; $offAt = When $o['endedAt'] }
+    if ($OffReceipt) { $o = Load-Pass $OffReceipt 'off'; if ($o['before']['rights'] -cne $before['rights']) { throw 'the receipt of step off does not stand on this receipt of step rights' }; $before['off'] = $o['sha256']; $offAt = When $o['endedAt'] }
 } else { $before = $file['before']; if ($file['offEndedAt']) { $offAt = When $file['offEndedAt'] } }
 $facts = Read-Facts
 
@@ -325,7 +412,7 @@ if ($Undo -and -not $Apply) {
 if (-not $Undo) { foreach ($n in $Old.Keys) {
     $r = @($facts['rights'][$n])
     if ($Step -ceq 'rights') {
-        if ($r.Count -ne 1 -or $r[0]['identity'] -cne $Old[$n] -or $r[0]['role'] -cne $Reader -or $r[0]['principalType'] -cne 'ServicePrincipal' -or $r[0]['condition']) { throw "$n : its readers are not exactly the known one; stop and report" }
+        if ($r.Count -ne 1 -or $r[0]['identity'] -cne $Old[$n] -or $r[0]['role'] -cne $Reader -or $r[0]['principalType'] -cne 'ServicePrincipal' -or $r[0]['principalId'] -cne $facts['readers'][$Old[$n]]['principalId'] -or $r[0]['condition'] -or $r[0]['through']) { throw "$n : its readers are not exactly the known one; stop and report" }
         $todo += [ordered]@{ entry = $n; what = "take the read right of $($Old[$n])"; right = $r[0]; state = 'planned' }
     } else {
         if ($r.Count) { throw "$n can still be read; step rights comes first" }
@@ -339,12 +426,7 @@ if (-not $Undo) { foreach ($n in $Old.Keys) {
     }
 } }
 if ($Step -ceq 'delete' -and -not $Undo) {
-    # a day alone proves nothing: every job that reads a present entry must have ended a run that began after the switching off
-    foreach ($n in $facts['programs'].Keys) {
-        if (-not $script:LastGood.Contains($n)) { continue }           # an app, not a job
-        if ($null -eq $script:LastGood[$n] -or $script:LastGood[$n] -le $offAt) { throw "$n has not ended a run since the old entries were switched off; stop and report" }
-    }
-    foreach ($t in $todo) { foreach ($v in $t['versions']) { if ($v['enabled']) { Write-Host "  please know: $($t['entry']) has an older version that is still on; nobody has a right to read it" } } }
+    foreach ($t in $todo) { foreach ($v in $t['versions']) { if ($v['enabled']) { throw "$($t['entry']) has an older version that is still on ($($v['version'])); it must be switched off first" } } }
 }
 foreach ($n in $facts['programs'].Keys) { Write-Host "  uses: $n -> $($facts['programs'][$n] -join ', ')" }
 foreach ($x in $facts['wider']) { Write-Host "  wider right: $($x['roleName']) for $($x['principalType']) $($x['principalId']) at $($x['scope']); reads values: $($x['reads']); may give rights: $($x['gives'])" }
@@ -365,9 +447,11 @@ if ($Step -ceq 'delete') {
     foreach ($t in $todo) { if ($seen -cnotcontains $t['entry']) { throw "$($t['entry']) was not found in the vault's own list; nothing was changed" } }
 }
 
-$log = [ordered]@{ kind = $(if ($Undo) { 'undo-receipt' } else { 'receipt' }); step = $Step; vault = $VaultId; at = $Stamp; from = $Sha256; before = $before; stops = @(); facts = $facts; todo = $todo; result = 'NOT COMPLETE'; endedAt = '' }
+$log = [ordered]@{ kind = $(if ($Undo) { 'undo-receipt' } else { 'receipt' }); step = $Step; vault = $VaultId; at = $Stamp; from = $Sha256; before = $before; stops = @(); uses = @(); facts = $facts; todo = $todo; result = 'NOT COMPLETE'; endedAt = '' }
 $path = Join-Path (Get-Location) "r258-$Step-$($log['kind'])-$Stamp.json"
 $current = $facts; $last = ''; $number = 0
+# the whole right as it was: who, what role with what content, where, without a condition
+function Same-Right($a, $b) { foreach ($k in @('principalId', 'principalType', 'identity', 'role', 'roleName', 'roleSha', 'condition', 'through')) { if ([string]$a[$k] -cne [string]$b[$k]) { return $false } }; return (Norm $a['scope']) -ceq (Norm $b['scope']) }
 # everything once more, right now: only the entry that was changed last may differ, and only as its own read-back showed
 function Check-Now {
     $fresh = Read-Facts
@@ -375,9 +459,9 @@ function Check-Now {
     if ($script:last) {
         $r = @($fresh['rights'][$script:last]).Count; $e = $fresh['entries'][$script:last]; $was = $script:current['entries'][$script:last]
         $good = $(switch ($Step) {
-            'rights' { $r -eq [int][bool]$Undo -and (Text $e) -ceq (Text $was) }
+            'rights' { $r -eq [int][bool]$Undo -and (Text $e) -ceq (Text $was) -and (-not $Undo -or (Same-Right @($fresh['rights'][$script:last])[0] $script:Lasts['right'])) }
             'off' { $r -eq 0 -and $e['enabled'] -eq [bool]$Undo -and $e['version'] -ceq $was['version'] }
-            'delete' { $r -eq 0 -and $(if ($Undo) { $null -ne $e -and -not $e['enabled'] } else { $null -eq $e }) } })
+            'delete' { $r -eq 0 -and $(if ($Undo) { $null -ne $e -and -not $e['enabled'] -and $e['version'] -ceq $script:Lasts['version'] -and (Text (Versions $script:last)) -ceq (Text @($script:Lasts['versions'])) } else { $null -eq $e }) } })
         if (-not $good) { throw "$($script:last) is no longer as this run left it; stop and report. Nothing more was changed" }
     }
     $script:current = $fresh
@@ -388,8 +472,13 @@ try {
         if ($t['state'] -ceq 'already so') { continue }
         $number++
         Note-Change (Join-Path (Get-Location) "r258-$Step-change-$Stamp-$number.json") ([ordered]@{ kind = 'about to change'; number = $number; from = $Sha256; at = [DateTime]::UtcNow.ToString('o'); change = $t })
-        Check-Now
-        $log['stops'] += (Check-Stops)                             # the last look before the change
+        if ($Step -ceq 'delete' -and -not $Undo) { $log['uses'] += (Check-Uses $offAt $current) }
+        $log['stops'] += (Check-Stops)
+        Check-Now                                                      # the last look before the change
+        if ($Step -ceq 'delete') {
+            if (-not $Undo) { if ((Text (Versions $n)) -cne (Text @($t['versions']))) { throw "$n : its versions are not those of the plan; nothing more was changed" } }
+            elseif ($null -eq (Deleted-Row $n)) { throw "$n cannot be recovered any more, as the vault says; stop and report" }
+        }
         $t['state'] = 'sent, end not known'; Save $path $log | Out-Null
         $good = $false
         switch ($Step) {
@@ -411,12 +500,9 @@ try {
                     if ($Undo) { $good = (List @('keyvault', 'secret', 'list', '--vault-name', $Vault, '--query', '[].name')) -ccontains $n }
                     else {
                         # deleted, and really recoverable: the vault names the way back and the day until which it works
-                        $good = $false
-                        foreach ($x in (List @('keyvault', 'secret', 'list-deleted', '--vault-name', $Vault, '--query', '[].[name,recoveryId,scheduledPurgeDate]'))) {
-                            if ($x -isnot [array] -or $x.Count -ne 3 -or $x[0] -cne $n) { continue }
-                            $good = $x[1] -and $x[2] -and (When $x[2]) -gt [DateTimeOffset]::UtcNow.AddDays($facts['keptDaysAfterDeletion'] - 1)
-                            if ($good) { $t['recoverableUntil'] = $x[2] }
-                        }
+                        $until = Deleted-Row $n
+                        $good = $null -ne $until -and (When $until) -gt [DateTimeOffset]::UtcNow.AddDays($facts['keptDaysAfterDeletion'] - 1)
+                        if ($good) { $t['recoverableUntil'] = $until }
                     }
                     if ($good) { break }
                     Start-Sleep -Seconds $(if ($env:R258_TEST -ceq '1') { 0 } else { 5 })
@@ -427,9 +513,13 @@ try {
             }
         }
         if (-not $good) { $t['state'] = 'different after the change'; throw "$n : the read-back does not match; stop and report, do not repeat" }
-        $t['state'] = 'done'; $last = $n; Write-Host "  $n : done and read back"
+        $t['state'] = 'done'; $last = $n; $script:Lasts = $t; Write-Host "  $n : done and read back"
     }
     Check-Now                                                          # the whole picture at the end
+    $log['stops'] += (Check-Stops)                                     # and the ledger is still stopped, by the same stop
+    if ($Undo) { $end = Read-Facts; foreach ($t in $todo) { if ($t['state'] -cne 'done') { continue }; $n = $t['entry']
+            if ($Step -ceq 'rights' -and (@($end['rights'][$n]).Count -ne 1 -or -not (Same-Right @($end['rights'][$n])[0] $t['right']))) { throw "$n : the right is not the whole one that was taken" }
+            if ($Step -ceq 'delete' -and (Text (Versions $n)) -cne (Text @($t['versions']))) { throw "$n : not every version came back as it was" } } }
     $log['result'] = 'PASS'
 } finally { $log['endedAt'] = [DateTime]::UtcNow.ToString('o'); Write-Host "Receipt: $path"; Write-Host "SHA-256: $(Save $path $log)" }
 Write-Host 'DONE'

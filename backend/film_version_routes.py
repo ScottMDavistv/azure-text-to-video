@@ -649,6 +649,8 @@ async def check_film(project_id: UUID, request: Request):
                 continue
             if last is not None and last["state"] != fv.READY and store.clock() < datetime.fromisoformat(last["endedAt"] or last["intentEndsAt"]) + NOT_AT_ONCE:
                 return answer("unchecked")                           # what stopped it, a limit for example, is probably still there
+            if last is not None and last["state"] == fv.READY and store.clock() < datetime.fromisoformat(last["endedAt"]) + safety.PATIENCE:
+                return answer("unchecked")                           # a part without an answer is not asked again so soon; no look is used up for it
             if (n > 1 or unsure) and not doc["again"]:                # a second look only when somebody asks for it
                 return answer("unchecked")
             if safety.settings(os.environ) is None:                  # switched off later: held back stays held back

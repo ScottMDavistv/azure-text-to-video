@@ -2,7 +2,9 @@
 an existing job with this text instead of its own work. It only reads, never sees a key, and sends nothing to Fal.
   service <address>   from inside the private network: alive, and every address refuses a caller without its own identity
   recorded <purpose>… with the job's own identity: the version the ledger names is the one this job is set to today
-  stops               in the settlement job: the ledger's own word that both stops are set and no video is open (for old_entries.ps1)"""
+  used <purpose>…     with the job's own identity: this very job really loaded each key lately, and when the key last really worked
+  service-used        in the balance reader: the key service takes this job's own identity and answers from the ledger; switches off nothing
+  stops               in the balance reader: the ledger's own word that it is stopped and nothing is open (for old_entries.ps1)"""
 import json
 import os
 import sys
@@ -18,9 +20,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def status(method, url):
+def status(method, url, more=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
-    request = urllib.request.Request(url, method=method, data=b"{}" if method == "POST" else None, headers={"Content-Type": "application/json"} if method == "POST" else {})
+    request = urllib.request.Request(url, method=method, data=b"{}" if method == "POST" else None, headers={**({"Content-Type": "application/json"} if method == "POST" else {}), **(more or {})})
     try:
         with opener.open(request, timeout=90) as r:
             return r.status
@@ -46,12 +48,29 @@ try:
             got = client.read("key_version", {"purpose": purpose, "use": "work"})
             out[purpose] = "the same" if got.kind == "committed" and got.result["version"] == os.environ.get(NAMES[purpose]) else "another" if got.kind == "committed" else str(got.code or got.kind)
         out["pass"] = bool(rest) and all(out[p] == "the same" for p in rest)
+    elif mode == "used":
+        from ledger_identity import connect
+        client = connect(os.environ)
+        for purpose in rest:
+            got = client.read("key_worked", {"purpose": purpose})
+            out[purpose] = {k: got.result[k] for k in ("version", "confirmed", "execution", "workedAt")} if got.kind == "committed" else {"confirmed": False, "why": str(got.code or got.kind)}
+            out[purpose + "Confirmed"] = out[purpose]["confirmed"]
+        out["pass"] = bool(rest) and all(out[p]["confirmed"] is True for p in rest)
+    elif mode == "service-used":
+        from fal_key_callers import bearer
+        from ledger_identity import connect
+        got = connect(os.environ).read("key_switch_off")
+        out["nothingToDo"] = got.kind == "committed" and got.result["versions"] == []
+        if out["nothingToDo"]:                                        # otherwise the question itself would switch something off
+            out["asked"] = status("POST", os.environ["FAL_KEY_SERVICE_URL"] + "/v1/tidy", {"Authorization": bearer(os.environ)})
+        out["pass"] = out.get("asked") == 200
     elif mode == "stops":
         from ledger_identity import connect
-        got = connect(os.environ).read("account", {})
+        got = connect(os.environ).read("key_stop_state")
         if got.kind == "committed":
-            out |= {k: got.result[k] for k in ("asOf", "admissionStopped", "dispatchStopped", "planOpen")}
-        out["pass"] = got.kind == "committed" and out["admissionStopped"] is True and out["dispatchStopped"] is True and out["planOpen"] is False
+            out |= {k: got.result[k] for k in ("asOf", "admissionStopped", "dispatchStopped", "stopVersion", "planOpen", "idle", "keyFence")}
+        out["pass"] = (got.kind == "committed" and out["admissionStopped"] is True and out["dispatchStopped"] is True and out["planOpen"] is False
+                       and out["idle"] is True and out["keyFence"] == "")
     else:
         out["pass"] = False
 except Exception as exc:                                              # its kind only

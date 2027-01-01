@@ -87,16 +87,16 @@ def _sent(steps, done):
 
 
 def render(client, quote, now, env):
-    """The chain of one render, or None without an approval. It takes several reads; if the amounts moved in between, it is read
-    again, so that the amounts, the state and the shots belong together."""
+    """The chain of one render, or None without an approval. It takes many reads, and the ledger can move in between. So the whole
+    chain is read until two readings, one after the other, are the same: amounts, state, attempts, sendings and requests. If that
+    never happens, nothing is claimed about how often something was sent."""
+    before = _render(client, quote, now, env)
     for _ in range(3):
         doc = _render(client, quote, now, env)
-        after = long_video_money.money(client, quote, now)
-        if doc is None or after is None:
-            return None
-        if [{k: s[k] for k in after["shots"][0]} for s in doc["steps"]] == after["shots"]:
+        if doc == before:
             return doc
-    raise StudioHeld("ledger_unavailable")
+        before = doc
+    return None if before is None else {**before, "once": "unknown"}
 
 
 def _render(client, quote, now, env):
@@ -109,7 +109,7 @@ def _render(client, quote, now, env):
     steps = [_step(client, quote.quote_id, s) for s in cost["shots"]]
     return {**_render_row(b), "plan": quote.quote_digest, "held_nano": cost["held_nano"], "booked_nano": cost["booked_nano"],
             "billed_nano": cost["billed_nano"], "tries": sum(s["tries"] for s in steps), "results": int(b["phase"] == "ready"), "steps": steps,
-            "once": _sent(steps, b["phase"] == "ready")}
+            "once": _sent(steps, b["phase"] == "ready"), "counted": "sendings", "calls": sum(s["sendings"] for s in steps)}
 
 
 # ------------------------------------------------------------------ versions, from their own table
@@ -119,12 +119,13 @@ def _version_row(v):
 
 
 def version(v):
-    """Each run is paid once, before it starts. While one works, its price is still reserved as well; that is said once here."""
+    """What is counted here are the runs of our own job, as they were booked. How often a run asked Azure, and what Azure billed for
+    it, is not known here and is said as unknown. Each run is paid once, before it starts. While one works, its price is still reserved as well; that is said once here."""
     if v["state"] not in _VERSION or not v["approvedAt"]:
         return None
     held = v["reserved"] - (v["runPrice"] if v["charging"] else 0)
     return {**_version_row(v), "plan": v["digest"], "held_nano": _nano(held), "booked_nano": _nano(v["runs"] * v["runPrice"]), "billed_nano": None,
-            "tries": v["runs"], "results": int(v["state"] == fv.READY), "steps": [], "once": ONCE[min(v["runs"], 2)]}
+            "tries": v["runs"], "results": int(v["state"] == fv.READY), "steps": [], "once": "unknown" if v["runs"] else "none", "counted": "runs", "calls": None if v["runs"] else 0}
 
 
 def _versions(project):

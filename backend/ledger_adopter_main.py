@@ -196,12 +196,21 @@ def main(argv=None, *, env=None, connect=None, deps=None, out=sys.stdout):
         except fal_key_jobs.KeyVersionUnknown as no:
             out.write(json.dumps({"job": "adopter", "refused": "key not confirmed" if isinstance(no, fal_key_jobs.KeyNotTold) else "not the recorded key"}) + "\n")
             return 5
+        plain, client = client, fal_key_jobs.clip_client(client, use_id)
+    try:
+        return _work(client, d, args, out, None if not versions else lambda report: fal_key_jobs.clip_after(client, env, use_id, report, d["fal"], proof))
+    finally:
+        if versions:
+            fal_key_jobs.end_uses(plain, [use_id])
+
+
+def _work(client, d, args, out, after):
     if args[:1] == ["assemble"] and len(args) == 2:
         code, report = assemble_only(client, d["container"], d["load"], args[1])
     elif not args:
         code, report = tick(client, d["fal"], d["container"], d["load"], validate=d["validate"])
-        if versions:
-            report["falKeys"] = fal_key_jobs.clip_after(client, env, use_id, report, d["fal"])
+        if after is not None:
+            report["falKeys"] = after(report)
     else:
         out.write(json.dumps({"job": "adopter", "refused": "usage: ledger_adopter_main.py [assemble <approval_id>]"}) + "\n")
         return 64

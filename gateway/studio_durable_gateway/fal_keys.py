@@ -35,7 +35,7 @@ REASONS = frozenset({
     "key_unreadable", "key_not_the_checked_one", "vault_refused", "key_service_unavailable", "key_outcome_unknown",
     "sign_in_used", "sign_in_wrong_account", "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable",
     "sign_in_not_new", "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing"})
-STATES = ("in_use", "not_confirmed", "can_return", "recorded", "ended", "wrong_key", "proving", "waiting_for_activation", "waiting_for_first_run")
+STATES = ("in_use", "not_confirmed", "activated", "can_return", "recorded", "ended", "wrong_key", "proving", "waiting_for_activation", "waiting_for_first_run")
 _KEY = {"purpose", "version", "program", "expiresAt", "usableUntil", "daysLeft", "warn", "state", "failedRuns", "oldStillOn", "candidateVersion", "endOldInFalSince",
         "replacedAt", "savedBy", "seenAt", "checkedAt", "checksItself", "refusedWhy"}
 
