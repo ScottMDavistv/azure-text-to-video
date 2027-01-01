@@ -29,7 +29,7 @@ class PublishedVideo:
     size_bytes: int
     sha256: str
     etag: str
-    path: str | None = None                  # 5.4: a version's own file, from its receipt; None is the original film
+    path: str | None = None                  # 5.4: a version's own file, or (5.5) a saved clip, from its receipt; None is the original film
 
 
 class DeliveryAborted(RuntimeError):
@@ -91,7 +91,8 @@ def _exact_blob(container, receipt):
             raise _error(503, "private_delivery_unverified")
         path = f"long-videos/{receipt.project_id}/{receipt.video_id}/final.mp4"
         if receipt.path is not None:
-            if not receipt.path.startswith(f"film-versions/{receipt.project_id}/{receipt.video_id}/"):
+            clip = re.fullmatch(rf"long-videos/{receipt.project_id}/{receipt.video_id}/shots/[0-9]{{3}}/[0-9a-f]{{64}}\.mp4", receipt.path)      # 5.5 (R220)
+            if not receipt.path.startswith(f"film-versions/{receipt.project_id}/{receipt.video_id}/") and clip is None:
                 raise _error(409, "export_publication_unverified")
             path = receipt.path
         blob = container.get_blob_client(path)

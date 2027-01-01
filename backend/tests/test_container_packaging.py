@@ -94,7 +94,7 @@ def test_runtime_imports_are_in_copy_payload(recipe):
     missing = {(path.name, mod) for path in packaged.values() if path.suffix == ".py"
                for mod in imports(path) if mod in local_modules and mod + ".py" not in packaged}
     # 5.4: the patterns also bring the API's own two entry files, which no job starts (see the closure test below)
-    api_only = {("main.py", "film_version_routes"), ("main.py", "film_override_routes"), ("long_video_routes.py", "film_version_routes"),
+    api_only = {("main.py", "film_version_routes"), ("main.py", "film_override_routes"), ("main.py", "film_segment_routes"), ("long_video_routes.py", "film_version_routes"),
                 ("ledger_key_versions.py", "fresh_sign_in")}            # R210: the ledger writer's part, which no job starts
     assert missing == (api_only if recipe == "Dockerfile.worker" else set()), sorted(missing)
 

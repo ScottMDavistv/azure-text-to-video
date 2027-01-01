@@ -30,7 +30,7 @@ COPY long_video_plan.py long_video_reservations.py long_video_routes.py long_vid
 # 5.4: reference images (Pillow decodes and re-encodes them here; the sender only reads their records).
 COPY reference_images.py .
 # 5.4 part 2: versions of a finished video. The finishing job itself is another image.
-COPY azure_post.py content_safety.py film_logo.py film_override_routes.py film_versions.py film_version_routes.py film_voice.py film_words.py .
+COPY azure_post.py content_safety.py film_logo.py film_override_routes.py film_segment_routes.py film_segments.py film_versions.py film_version_routes.py film_voice.py film_words.py .
 # R208, R259: the check of ADMIN's new sign-in
 COPY fresh_sign_in.py .
 COPY ledger_studio.py ledger_builds.py ledger_identity.py ledger_payload_rows.py ledger_client.py ledger_wire_schema.py ledger_inventory.py ledger_setup.py ledger_writer_protocol.json .

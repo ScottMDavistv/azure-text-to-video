@@ -1,3 +1,4 @@
+import { segmentsApi } from './filmSegments.mjs'
 import { readFilmCheck } from './contentSafety.mjs'
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
@@ -605,6 +606,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const press = what => async signal => readServices(await request(root + what, { method: 'POST', signal, interactive: false }), readMoney)
       return { read: async signal => readServices(await request(root, { signal, interactive: false }), readMoney), stop: press('/stop'), start: press('/start') }
     },
+    /** 5.5 (R220): the private list of saved clips and the bin. Asked only when the server says that it is on. */
+    segments: projectId => segmentsApi(request, validateProjectId(projectId), { videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000 }),
     films(projectId) {
       const root = '/projects/' + validateProjectId(projectId) + '/'
       const get = (path, signal) => request(root + path, { signal, interactive: false })

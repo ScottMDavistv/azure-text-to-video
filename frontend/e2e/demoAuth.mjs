@@ -18,8 +18,12 @@ export async function initializeAuth() { return {} }
 export async function getSignedInAccount() { return current }
 export async function signIn() { await followClock(); current = account }
 export async function signOut() { current = null }
-export async function acquireApiToken() {
+export async function acquireApiToken(interactive = true) {
   if (!current) throw new Error('Sign in first')
+  // 5.5 (R161): a very first visit, as r55-first-visit.browser.py sets it: Microsoft wants one press, or stumbles twice
+  if (globalThis.demoFirst === 'ask' && !interactive) throw Object.assign(new Error('consent_required'), { name: 'InteractionRequiredAuthError' })
+  if (globalThis.demoFirst === 'ask') globalThis.demoFirst = ''
+  if (globalThis.demoFirst > 0) { globalThis.demoFirst--; throw Object.assign(new Error('monitor_window_timeout'), { name: 'BrowserAuthError' }) }
   return { accessToken: 'fixture-owner' }
 }
 export async function acquireLedgerOwnerToken() {

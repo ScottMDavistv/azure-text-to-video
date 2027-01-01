@@ -7,6 +7,7 @@ way the existing fakes do, and record every call for the assertions.
 """
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -224,6 +225,10 @@ class MemContainer:
         self.objects[name] = {"path": Path(path), "etag": f'"v{self._n}"', "metadata": dict(metadata),
                               "content_type": content_type}
         return self.objects[name]["etag"]
+
+    def list_blobs(self, *, name_starts_with):
+        """5.5: names, sizes and times only, as Azure lists them."""
+        return [{"name": k, "size": v["path"].stat().st_size, "last_modified": datetime.now(timezone.utc)} for k, v in sorted(self.objects.items()) if k.startswith(name_starts_with)]
 
     def get_container_properties(self, **_):
         return {"public_access": self.public_access}
