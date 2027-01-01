@@ -563,6 +563,14 @@ class Store:
             if state != PASSED and not (state == REFUSED and released and self.released(project, sha)):
                 raise SafetyRefused("content_held" if state == REFUSED else "content_not_checked")
 
+    def picture_may_be_seen(self, project, sha):
+        """One picture that was checked as an item of its own: whole and passed, or released by ADMIN."""
+        have = self._decision(project, "image", sha)[0]
+        if have is None or not have[1]:
+            raise SafetyRefused("content_not_checked")
+        if judged(have[0])[0] == REFUSED and not self.item_released(project, "image", sha, have[0]):
+            raise SafetyRefused("content_held")
+
     def spent(self):
         return self._day()[0]["spent"]
 

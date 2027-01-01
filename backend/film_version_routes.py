@@ -554,11 +554,21 @@ def _copied(checks, project, v):
 
 
 def _made(project, v):
-    """When the content of ``v`` was finished. The one file made later from a finished voice-over holds only copies, so its date
-    is the one of that voice-over."""
-    if v["kind"] == "one":
-        v = fv.Store(_versions_table()).owned(project, v["owner"], v["settings"]["one"]["from"])
+    """When the files of ``v`` were finished. The one file made later from a finished voice-over has its own date too: it holds
+    only copies, but it is a new file, and what it copies is checked first when that was never done (V10, round 3)."""
     return datetime.fromisoformat(v["endedAt"])
+
+
+def _stills_may_be_seen(project, v):
+    """Each of these pictures was checked by itself, by its exact bytes, unless they are from before the check began."""
+    began = lv.check_began()
+    if began is None:
+        return
+    store = cs.Store(_versions_table())
+    if lv.from_before(store, began, _made(project, v)):
+        return
+    for f in v["receipt"]["files"]:
+        store.picture_may_be_seen(project, f["sha256"])
 
 
 def _version_may_be_seen(project, v, name=None):
@@ -752,6 +762,7 @@ async def version_stills(project_id: UUID, version_id: UUID, request: Request):
         import base64
         v = _finished(pid, authorization, vid, "stills")
         _base(pid, authorization, v["base"]["quote_id"])             # pictures of a film that is held back are held back too
+        _stills_may_be_seen(pid, v)
         with _versions_container() as container:
             return {"version_id": vid, "stills": [{"name": f["name"], "jpeg": base64.b64encode(_whole(container, f)).decode()} for f in v["receipt"]["files"]]}
     return JSONResponse(await _run(read), headers=_NO_STORE)

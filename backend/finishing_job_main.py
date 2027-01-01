@@ -330,6 +330,9 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
         paths, notes = fm.make_stills(root / "film.mp4", logo, base["seconds"], root=root, deadline=deadline)
         if sum(p.stat().st_size for p in paths) > fv.MAX_OUTPUT["stills"]:
             raise fm.MediaRefused("version_unexpected", step="size")
+        if safety is not None:                                      # 5.5 (R199): a new picture needs a check of its own before anybody sees it
+            import content_safety as cs
+            safety(version["project"], [cs.Item("frame", n, p.read_bytes()) for n, p in enumerate(paths, 1)])
         return {"files": [keep(p, "image/jpeg") for p in paths]}, notes
 
 

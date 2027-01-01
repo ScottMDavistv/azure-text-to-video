@@ -630,3 +630,34 @@ def test_listening_follows_the_same_rule(world):  # noqa: F811
     assert cs.look_at("d" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lambda *a: asked.append(a) or "a kite", **clients(world, Azure())) == cs.PASSED
     assert cs.look_at("e" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lost, **clients(world, Azure())) == cs.PASSED      # heard already
     assert len(asked) == 3
+
+
+def test_a_still_is_checked_by_itself_before_anybody_sees_it(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"], kind="stills")
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
+    got = st.get(f"film-versions/{vid(1)}/stills")
+    assert got.status_code == 200 and got.json()["stills"]
+    for f in fv.Store(st.table, clock=st.s.clock).get(vid(1))["receipt"]["files"]:
+        assert st.store.known(project_of(st), NS(kind="image", sha=f["sha256"]))[1] is True
+    monkeypatch.setattr(cs.Store, "_decision", lambda *a: (None, None))
+    assert code(st.get(f"film-versions/{vid(1)}/stills")) == (409, "content_not_checked")
+
+
+def test_a_still_that_azure_refuses_is_never_stored(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"], kind="stills")
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202
+    monkeypatch.setattr(cs.Client, "image", lambda me, data: {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 6})
+    report = st.look()
+    assert report["state"] != "ready" and code(st.get(f"film-versions/{vid(1)}/stills"))[0] in (404, 409)
+
+
+def test_the_one_file_made_after_the_check_began_is_not_from_before(on, monkeypatch):  # noqa: F811
+    made = {"kind": "one", "endedAt": NOW.isoformat(), "owner": "o", "settings": {"one": {"from": vid(3)}}}
+    monkeypatch.setattr(fv.Store, "owned", lambda *a: pytest.fail("its own date counts, not that of the voice-over"))
+    assert fvr._made("p", made) == NOW
