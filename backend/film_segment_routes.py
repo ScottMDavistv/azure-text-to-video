@@ -29,6 +29,7 @@ def _on(project_id, position=None):
 
 
 def _bin():
+    seg.right_table(os.environ)
     return seg.Bin(fvr._versions_table())
 
 
