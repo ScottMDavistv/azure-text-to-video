@@ -178,13 +178,17 @@ def test_1_the_note_survives_the_real_state_row():
 
 
 # ================================================================== 2: a piece at the edge of what Fal can be asked
-def edge(w, monkeypatch, feed="bill"):
+def edge(w, monkeypatch, feed="bill", rounds=0):
     w.accept()
     w.minutes(2)
     w.days(91, every=24)
     w.minutes(2)
     w.caught_up()
     assert usable(w) == (True, True)
+    for _ in range(600):
+        if len(rows(w, f"covround:{feed}:")) >= 2 + rounds:             # the two of the start, and so many since
+            break
+        w.minutes()
     real, hit = w.run.source._facts, []
 
     def facts(f, start, end, **kw):
@@ -221,13 +225,49 @@ def test_2_it_is_asked_for_as_long_as_fal_answers_and_then_it_stays_open(w, monk
     assert not gaps(w)
 
 
-def test_2_after_that_it_is_neither_asked_for_nor_dropped(w, monkeypatch, often):
-    """Also where an earlier round had read this time whole. Nothing says so by itself; that is a decision, not a rule of the code."""
-    since = edge(w, monkeypatch)
+@pytest.mark.parametrize("longer", [False, True])
+def test_2_after_that_a_piece_read_whole_twice_is_a_residual_that_admin_has_to_accept(w, monkeypatch, often, longer):
+    """WorkSpace's rule (January 1, 2027). ``longer``: the gap goes on into a time that Fal still shows; that rest is read."""
+    since = edge(w, monkeypatch, rounds=2)
+    w.clock.step(hours=23)
+    accepted = w.ledger.residual_accepted
+    if longer:
+        assert max(b for _, a, b in gaps(w) if a == since) > w.ledger._again_from(w.acct(), w.clock())
+    else:
+        for r in w.ledger._rows("covhole:bill:read_failed:"):
+            w.table.rows[(PK, r["RowKey"])]["to"] = L._fact_time(L._fact_at(since) + timedelta(minutes=5))
+    w.minutes(40)
+    (row,) = [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    assert row["since"] == since and row["why"] == "read_twice_not_again" and not gaps(w)
+    assert w.problem() == "residual_undecided" and usable(w) == (False, False)
+    assert w.ledger.read_coverage(w.collector)["residual"] != accepted                     # what ADMIN accepted before does not cover it
+    w.accept()
+    w.minutes()
+    assert w.problem() is None and usable(w) == (True, True) and w.ledger._rows("covaged:")      # accepted, and still on record
+
+
+@pytest.mark.parametrize("how", ["one round", "no claim of its own", "a changed receipt"])
+def test_2_a_piece_that_was_not_read_whole_twice_blocks_for_good(w, monkeypatch, often, how):
+    since = edge(w, monkeypatch, rounds=2)
+    at = L._fact_time(L._fact_at(since) + timedelta(minutes=1))
+    there = [k for k in rows(w, "covpiece:bill:r") if w.table.rows[k]["since"] <= at < w.table.rows[k]["to"]]
+    assert len(there) > 1
+    monkeypatch.setattr(w.ledger, "_start_proven", lambda *a, **k: True)                  # only this one question is asked here
+    for k in there[1:] if how != "no claim of its own" else ():
+        if how == "one round":
+            del w.table.rows[k]
+        else:
+            w.table.rows[k]["count"] += 1
+    if how == "no claim of its own":
+        real = w.ledger._read_twice
+        monkeypatch.setattr(w.ledger, "_piece_good", lambda acct, r: r.update(run="2-1-1") or True)
+        assert real(w.acct(), "bill", since, at) is False
+        return
     w.clock.step(hours=23)
     w.minutes(30)
+    w.accept()
     assert since in [a for _, a, _ in gaps(w)] and w.problem() == "read_failed" and usable(w) == (False, False)
-    assert all(n["from"] >= w.ledger._again_from(w.acct(), w.clock()) for n in w.ledger.read_coverage(w.collector)["next"])
+    assert not [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
 
 
 # ================================================================== 3: the proof of a dispute after its final look
@@ -307,17 +347,23 @@ def test_4_a_tag_and_an_end_are_excused_by_the_storages_own_time(w, before):
         assert w.ledger._history_lost(w.acct()) == ["ended:" + rid, "tag:" + rid + ":vr-x"] and w.problem() == "history_missing"
 
 
-@pytest.mark.parametrize("at", [None, "naive", "same second"])
-def test_4_without_a_clear_time_of_the_storage_nothing_is_excused(w, at):
+def test_4_only_a_row_that_was_never_changed_and_is_strictly_older(w):
     baseline = L._utc(w.acct()["baselineAt"])
-    when = {"naive": (baseline - DAY).replace(tzinfo=None), "same second": baseline - timedelta(seconds=4)}.get(at)
+    rid = older_rows(w, baseline - HOUR)
+    (key,) = rows(w, "ev:tag:")
 
-    class Row(dict):
-        metadata = {"timestamp": when}
-    assert L.Ledger._recorded_by(Row(), baseline) is False and L.Ledger._recorded_by({}, baseline) is False
-    Row.metadata = {"timestamp": baseline - timedelta(seconds=6)}
-    assert L.Ledger._recorded_by(Row(), baseline) is True
-    assert L.Ledger._recorded_by(Row(committedAt=(baseline + HOUR).isoformat()), baseline) is False      # the writer's own time comes first
+    def old_enough(at, kind="tag", **over):
+        row = w.ledger._get(key[1])
+        row.update(over)
+        row.metadata["timestamp"] = at
+        return w.ledger._recorded_by(row, baseline, kind)
+    good = baseline - timedelta(seconds=6)
+    assert rid in key[1] and old_enough(good) is True
+    for at in (None, good.replace(tzinfo=None), baseline, baseline - L.COMMIT_CLOCK_SKEW, baseline + HOUR):
+        assert old_enough(at) is False
+    assert old_enough(good, "") is False                                   # a kind that the writer may change, or that has its own time
+    assert old_enough(good, token="vr-y") is False and old_enough(good, key="vr-y:" + rid) is False and old_enough(good, endpoint_id="x/y") is False
+    assert old_enough(good, committedAt=(baseline + HOUR).isoformat()) is False      # the writer's own time comes first
 
 
 # ================================================================== 5: a known send in all three lists, and a second request of one attempt
@@ -340,16 +386,21 @@ def test_5_a_bill_or_a_tag_of_our_request_for_another_model_is_a_difference(w, f
     assert lost(f(feed, rid, value=value), f(feed, rid, "x/y", value, "b")) == ["send:" + rid]
 
 
-def test_5_a_second_request_of_one_attempt_counts_once_fal_shows_our_tag_on_it(w):
-    """It happens when one send made two requests: the ledger bound the second by its tag. Without that tag nothing says it is ours."""
+@pytest.mark.parametrize("known", [True, False])
+def test_5_a_second_request_of_one_attempt_holds_whatever_fal_shows(w, known):
+    """WorkSpace's rule (January 1, 2027): only ADMIN's own resolution of what it cost clears it. Both requests stay on record."""
     rid, at, f = sent(w)
     two = own(w, w.fal.request(at))
-    both = [f("req", rid), f("req", two)]
+    if not known:                                                          # the ledger has not noted which of them was the answer
+        w.table.rows[(PK, "attempt:old:000:01")]["requestId"] = ""
+    both, want = [f("req", rid), f("req", two)], ["second:" + x for x in sorted([two] if known else [rid, two])]
     lost = lambda *more: w.ledger._history_lost(w.acct(), [*both, *more])      # noqa: E731
-    assert lost() == ["send:" + two]
-    assert lost(f("tag", two, value="vr-other")) == ["send:" + two] and lost(f("tag", rid, value="vr-mine")) == ["send:" + two]
-    assert lost(f("tag", two, value="vr-mine")) == []
-    assert lost(f("tag", two, value="vr-mine"), f("bill", two, "x/y", "5")) == ["send:" + two]
+    assert lost() == want
+    assert lost(f("tag", two, value="vr-mine"), f("tag", rid, value="vr-mine", n="b"), f("bill", two, value="5"), f("bill", rid, value="5", n="b")) == want
+    w.table.rows.pop((PK, "covhistory"))                                   # as at the start: the older record is compared for the first time
+    w.minutes(30)
+    assert w.problem() == "history_missing" and usable(w) == (False, False)
+    assert {r["rid"] for r in w.facts("req")} == {rid, two} and w.row("attempt:old:000:01")
 
 
 # ================================================================== 6: Azure's limit for one text

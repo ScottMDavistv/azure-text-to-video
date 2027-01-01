@@ -30,6 +30,7 @@ signature checks, the 20 s client TTL, outbound headers and bytes) are step 2-3 
 All money is integer nano-USD stored as decimal strings (Azure Tables Int32 limit).
 """
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
@@ -131,6 +132,7 @@ COVERAGE_OVERLAP = timedelta(hours=2)        # a list is settled only so long af
 COVERAGE_LIVE = timedelta(hours=3)           # behind by more than this: history is read in pieces
 COVERAGE_ASKABLE = timedelta(days=89)        # older than this Fal cannot be asked again
 COVERAGE_AGAIN_UNTIL = timedelta(days=89, hours=22)     # a round begins at 89 days; what failed there is asked for again until here: Fal answers for 90
+COVERAGE_LAST_ASKED = COVERAGE_AGAIN_UNTIL + timedelta(minutes=45)      # the rest of a gap whose beginning is out of reach still has time to be read
 COVERAGE_SWEEP_MAX_AGE = timedelta(days=3)   # every piece Fal can still show was read again within this time
 COVERAGE_LIST_LAG = timedelta(minutes=10)    # a request just sent may not be in Fal's list yet
 COVERAGE_MOVED = ("coveredTo", "settledTo", "sweepTo", "sweptAt", "sweptTo", "roundAt", "history", "models", "need", "needRun", "round", "roundFrom", "start")      # goes back if its run did not end
@@ -2965,9 +2967,33 @@ class Ledger:
 
     def _again_from(self, acct, now):
         """From where an open gap or dispute is still asked for. It lies nearly a day before the place where a round begins: that place
-        moves on with every minute, so without this a piece that failed right there could never be read again. A gap that is not
-        read by then stays open, also where an earlier round had read that time whole: it is never dropped or taken for read."""
-        return _fact_time(max(_utc(acct["baselineAt"]), now - COVERAGE_AGAIN_UNTIL))
+        moves on with every minute, so without this a piece that failed right there could never be read again. What becomes of a gap
+        that is not read by then: ``_out_of_reach``."""
+        return _fact_time(max(_utc(acct["baselineAt"]), now - COVERAGE_LAST_ASKED))
+
+    def _out_of_reach(self, acct, feed, me, now):
+        """WorkSpace's rule of January 1, 2027: a failed piece that Fal cannot be asked about any more blocks for good if it was not read
+        whole twice before. If it was, by two rounds with lasting receipts and no claim in both, it stays on record as a part of the
+        residual (``covaged:``, ``residual``) and blocks until ADMIN accepts exactly that: ``_residual_terms`` names it. Only reads that
+        failed or did not finish; a doubt about a fact never becomes a residual."""
+        cut, last = _fact_time(now - COVERAGE_AGAIN_UNTIL), _fact_time(now - COVERAGE_LAST_ASKED)
+        for r in self._holes(acct, feed, me):
+            if r["problem"] in ("read_failed", "unfinished") and r["since"] < last and r["closedBy"] != me and self._read_twice(acct, feed, r["since"], min(cut, r["to"])):
+                end = min(cut, r["to"])
+                return [*self._aged_out(acct, feed, r["since"], end, "read_twice_not_again", hole=r["RowKey"]),
+                        self._upd(r, closedBy=me, before=r["since"], beforeTo=r["to"], **({"since": end, "readId": ""} if end < r["to"] else {"state": "resolved", "resolvedAt": _iso(now)}))]
+        return []
+
+    def _read_twice(self, acct, feed, lo, hi):
+        """Whether two different rounds each read all of [lo, hi), by receipts that are there, unchanged, and of runs that ended."""
+        rounds = {}
+        for r in self._between(f"covpiece:{feed}:r", f"covpiece:{feed}:s"):       # by round, and in the order of their time
+            if r["to"] > lo and r["since"] < hi and self._piece_good(acct, r) and (feed != "req" or set(self._coverage_models()) <= set(json.loads(r["models"]))):
+                at, claims = rounds.get(r["RowKey"].split(":")[2], (lo, frozenset()))
+                if r["since"] <= at < r["to"]:
+                    rounds[r["RowKey"].split(":")[2]] = (r["to"], claims | {r["run"].split("-")[2]})
+        whole = [claims for at, claims in rounds.values() if at >= hi]
+        return any(not a & b for i, a in enumerate(whole) for b in whole[i + 1:])
 
     def _coverage_missing(self, acct, feed, start, end, every):
         """What was shown before, or what we know we made, and is not in this complete list: each with what had to be there."""
@@ -3187,6 +3213,8 @@ class Ledger:
             closed = [r for p in ("covhole:", "covissue:") for r in self._rows(f"{p}{feed}:") if r["state"] == "resolved" and not r["final"]
                       and r["RowKey"] not in {o[1]["RowKey"] for o in ops} | {x["RowKey"] for x, _ in settle}
                       and (self._ended(r["closedBy"]) if p == "covhole:" else self._settled(acct, r))]
+            if not ops:
+                ops += self._out_of_reach(acct, feed, me, now)       # in a transaction that closes nothing else
             ops += [self._upd(r, final=True, **({"proof": self._proof(r)} if r["RowKey"].startswith("covissue:") else {})) for r in closed[:2]]
         if kind == "recent" and base["settledTo"] < askable:         # Fal cannot be asked about this time again, and it was never read
             ops += self._aged_out(acct, feed, base["settledTo"], askable, "never_read")
@@ -3318,11 +3346,12 @@ class Ledger:
         """Fal can no longer be asked about this time: kept on record, never assumed to be empty.
           never_read      open, and no read closes it: Fal cannot prove anything about it any more
           new_model       the time before a model was added: open. That nothing was billed does not show that nothing was asked for
+          read_twice_not_again   a last read of it failed, and two rounds had read it whole: part of the residual that ADMIN has to accept
           not_read_again  it was read whole once, only not a last time: the late bill that ADMIN's accepted risk is about"""
-        key = f"covaged:{feed}:{why}:{since}:{to}" + (":" + self._hash(more["models"])[:16] if more else "")      # each time and each model has its own row
+        key = f"covaged:{feed}:{why}:{since}:{to}" + (":" + self._hash(more["models"])[:16] if "models" in more else "")      # each time and each model has its own row
         if since >= to or self._get(key) is not None:
             return []
-        return [self._new(key, state="read_before" if why == "not_read_again" else "open", baselineAt=acct["baselineAt"],
+        return [self._new(key, state={"not_read_again": "read_before", "read_twice_not_again": "residual"}.get(why, "open"), baselineAt=acct["baselineAt"],
                           problem="aged_out", since=since, to=to, why=why, at=_iso(self.clock()), **more)]
 
     def _aged(self, acct):
@@ -3355,14 +3384,15 @@ class Ledger:
             ops.append(self._new("covresidual:" + self.residual_accepted, at=_iso(self.clock()), baselineAt=acct["baselineAt"], days=COVERAGE_ASKABLE.days))
         return ops
 
-    @staticmethod
-    def _recorded_by(row, baseline):
-        """Whether the ledger had this row before its baseline. The writer puts its own time only on bills and runs. Every row, also
-        one of an older release, has the storage's time of its last change, and no row can have been changed before it was written."""
+    def _recorded_by(self, row, baseline, kind=""):
+        """Whether the ledger had this row before its baseline. The writer puts its own time only on bills and runs. A tag and an ended
+        request (``kind``) are only ever created, never changed: for them the storage's own time of the row counts, strictly before the
+        baseline, if the row still has exactly the content it was written with. Azure changes that time with every later write."""
         if row.get("committedAt"):
             return _utc(row["committedAt"]) <= baseline
         at = (getattr(row, "metadata", None) or {}).get("timestamp")
-        return isinstance(at, datetime) and at.utcoffset() is not None and at + COMMIT_CLOCK_SKEW <= baseline
+        return bool(kind) and row["RowKey"] == f"ev:{kind}:{row.get('key')}" and row.get("canon") == self._canon(kind, row) \
+            and isinstance(at, datetime) and at.utcoffset() is not None and at + COMMIT_CLOCK_SKEW < baseline
 
     def _history_lost(self, acct, just_now=()):
         """R246: every fact the ledger already had since the baseline that the lasting record does not hold exactly so. Fal's first
@@ -3372,7 +3402,8 @@ class Ledger:
           ev:reqterm   every request that ended: in the list of requests, with model and the same end
           attempt      every request we sent, and reqbind, every one bound to a shot: in the list of requests, and as what we sent:
                        the same shot and attempt in both of our rows, its time, its model in every list and, where it was billed,
-                       its tag. A second request of one attempt counts as ours only once Fal's list shows that attempt's own tag on it
+                       its tag. A second request of one attempt always holds (``second:``): both stay on record, and no read clears it, only
+                       ADMIN's own resolution of what it cost
           ev:recon     every ID an older whole read showed: a request in the list of requests; a billed ID in the list its own
                        recorded row came from. If the ledger has none, nothing says what it was: the ID alone settles nothing
         A row may be older than the baseline. It counts as older only if it was recorded before it, by the writer's own time
@@ -3395,7 +3426,7 @@ class Ledger:
                     recons.append((_utc(r["windowEnd"]), set(json.loads(r["requestIds"])), set(json.loads(r["billedIds"]))))
                 except (ValueError, TypeError, KeyError):
                     lost.add("unreadable:" + r["RowKey"])
-        older = lambda r: self._recorded_by(r, baseline)            # noqa: E731
+        older = lambda r, kind="": self._recorded_by(r, baseline, kind)      # noqa: E731
         recorded = set()
         for r in filter(mine, self._evidence("bill")):
             f, cost = bills.get(r["RowKey"][len("ev:bill:"):]), r["cost_estimate_nano_usd"]
@@ -3407,13 +3438,13 @@ class Ledger:
         tagged = set()
         for r in filter(mine, self._evidence("tag")):
             tagged.add(r["request_id"])
-            if older(r) and r["request_id"] not in ids["tag"]:
+            if older(r, "tag") and r["request_id"] not in ids["tag"]:
                 continue
             if (r["token"], r["request_id"], r["endpoint_id"], _utc(r["timestamp"])) not in tags:
                 lost.add("tag:" + r["request_id"] + ":" + r["token"])
         for r in filter(mine, self._evidence("reqterm")):
             f = requests.get(r["request_id"])
-            if f is None and older(r):
+            if f is None and older(r, "reqterm"):
                 continue
             if f is None or f[3] != r["endpoint_id"] or not f[4] or _fact_at(f[4]) != _utc(r["ended_at"]) or f[5] != str(r["status_code"]):
                 lost.add("ended:" + r["request_id"])
@@ -3426,15 +3457,17 @@ class Ledger:
         binds = {b["RowKey"][len("reqbind:"):]: b for b in self._rows("reqbind:")}
         sends = {a["requestId"]: a for a in attempts.values() if a.get("requestId")}
         sends.update({rid: attempts[b["attempt"]] for rid, b in binds.items() if b.get("attempt") in attempts})
+        each = Counter(a["RowKey"] for a in sends.values())
         models = {}                                                  # request -> every model that any of the three lists names for it
         for f in (f for feed in facts.values() for f in feed.values()):
             models.setdefault(f[2], set()).add(f[3])
         for rid, a in sends.items():
+            if a.get("requestId") not in (None, "", rid) or not a.get("requestId") and each[a["RowKey"]] > 1:
+                lost.add("second:" + rid)
             f, b, item = requests.get(rid), binds.get(rid), self._get(a.get("item") or "")
             if f is None:
                 lost.add("req:" + rid)
             elif b is None or item is None or (b.get("item"), b.get("attempt")) != (a["item"], a["RowKey"]) \
-                    or a.get("requestId") not in (None, "", rid) and not any(x[1] == rid and x[0] and x[0] == a.get("tagToken") for x in tags) \
                     or models[rid] != {item.get("endpoint")} or not -COVERAGE_SEND_SPREAD <= _fact_at(f[0]) - _utc(a["sendingAt"]) <= COVERAGE_SEND_SPREAD \
                     or any(x[0] and x[1] == rid and x[0] != a.get("tagToken") for x in tags):
                 lost.add("send:" + rid)                              # Fal knows this ID, but as something else than what we sent
@@ -3468,8 +3501,10 @@ class Ledger:
         return False
 
     def _residual_terms(self, acct):
-        """What ADMIN accepts when he accepts that Fal cannot be asked about older bills: this account, baseline and limit."""
-        return self._hash("coverage_residual", self.account, self.env, acct.get("baselineAt"), COVERAGE_ASKABLE.days)
+        """What ADMIN accepts when he accepts that Fal cannot be asked about older bills: this account, baseline and limit, and each piece
+        whose last read failed (``_out_of_reach``). Another such piece is another value: what was accepted before does not cover it."""
+        pieces = sorted(r["RowKey"] for r in self._rows("covaged:") if r["state"] == "residual" and r["baselineAt"] == acct.get("baselineAt"))
+        return self._hash("coverage_residual", self.account, self.env, acct.get("baselineAt"), COVERAGE_ASKABLE.days, *pieces)
 
     def _coverage_problem(self, acct):
         """None while all three lists are covered from the baseline to now without a gap or a doubt; else one fixed word."""
