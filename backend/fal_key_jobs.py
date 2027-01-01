@@ -253,6 +253,12 @@ def say_notices(client, out):
         client.command("record_key_notice", {"notice": n["notice"]})
 
 
+def _list_read(source):
+    """Did this run read the newest request list for the lasting record (R246)? That record replaces the run's own list."""
+    now = getattr(source, "_tick_now", None)
+    return now is not None and any(r[0] == "req" and r[1] == "recent" and r[3] == now for r in getattr(source, "coverage_reads", ()))
+
+
 def _watch(source, client, env, proof):
     """Notes what the run's own rows say about its reads: the balance (billing key) and the request list (requests key), and
     tells the ledger which keys were loaded, before the first of them is used."""
@@ -288,12 +294,15 @@ def _watch(source, client, env, proof):
 
     @functools.wraps(plain)                                          # the job looks whether it takes a deadline
     def rows(*args, **kw):
+        listed = False
         for row in plain(*args, **kw):
             if row.get("kind") == "obs":
                 seen["billing"] = row.get("ok") is True
             if row.get("kind") == "recon":
-                seen["requests"] = row.get("readStatus") == "read"
+                listed = row.get("readStatus") == "read"
+            seen["requests"] = listed or _list_read(source)
             yield row
+        seen["requests"] = listed or _list_read(source)
     source.rows = rows
     return seen
 

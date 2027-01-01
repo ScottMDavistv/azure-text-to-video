@@ -58,7 +58,7 @@
     "versionsOther": "404 versions_off",
     "versionsMine": "401 identity_required",
     "start": "401 identity_required",
-    "segments": "404 segments_off",
+    "segments": "@@CLIPS_ANSWER@@",
     "keys": "401 identity_required",
     "writer.ok": true,
     "writer.protocol": 3,
@@ -134,7 +134,9 @@
    "equals": {
     "pass": true,
     "billingConfirmed": true,
-    "requestsConfirmed": true
+    "requestsConfirmed": true,
+    "billingWorked": true,
+    "requestsWorked": true
    },
    "keep": []
   },
@@ -190,6 +192,28 @@
    "keep": []
   }
  },
+ "off_at_start": {
+  "writer": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "api": [
+   "STUDIO_FAL_KEYS",
+   "STUDIO_FAL_KEYS_ADMIN",
+   "STUDIO_FAL_KEYS_START"
+  ],
+  "studio": [
+   "STUDIO_ENABLE_FAL_KEYS"
+  ],
+  "reader": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "clip": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "render": [
+   "LEDGER_KEY_VERSIONS"
+  ]
+ },
  "stages": [
   {
    "name": "Fal keys: the ledger writer, the API and Studio know the page. No job uses it yet. Ends with ADMIN's first set-up in Studio",
@@ -197,18 +221,21 @@
     {
      "id": "keys-writer",
      "part": "writer",
+     "before": [
+      "keys-service"
+     ],
      "env": {
       "LEDGER_KEY_VERSIONS": "1",
       "LEDGER_ROLE_OIDS": "@@WRITER_ROLES@@"
      },
-     "revision": "r55-550-keys",
-     "probes": [
-      "keys-service"
-     ]
+     "revision": "r55-550-keys"
     },
     {
      "id": "keys-api",
      "part": "api",
+     "needs": [
+      "keys-writer"
+     ],
      "revision": "r55-550-keys",
      "no_visitors": true,
      "probes": [
@@ -225,17 +252,27 @@
     {
      "id": "keys-api-visitors",
      "part": "api",
+     "needs": [
+      "keys-api"
+     ],
      "traffic": "ca-textvideo-api-v44-pilot--r55-550-keys"
     },
     {
      "id": "keys-api-old-off",
      "part": "api",
+     "needs": [
+      "keys-api-visitors"
+     ],
      "stop_revision": "@@API_REVISION_IS@@",
      "quiet_seconds": 300
     },
     {
      "id": "keys-studio",
      "part": "studio",
+     "needs": [
+      "keys-api-old-off"
+     ],
+     "quiet_seconds": 0,
      "env": {
       "STUDIO_ENABLE_FAL_KEYS": "true"
      },
@@ -268,24 +305,27 @@
     {
      "id": "keys-reader",
      "part": "reader",
+     "needs": [
+      "keys-writer",
+      "keys-api-old-off"
+     ],
+     "before": [
+      "keys-recorded-reader",
+      "keys-caller"
+     ],
      "env": {
       "LEDGER_KEY_VERSIONS": "1",
       "FAL_KEY_SERVICE_URL": "@@KEYS_APP_URL@@",
       "FAL_KEY_SERVICE_AUDIENCE": "@@KEYS_APP_AUDIENCE@@"
      },
      "probes": [
-      "keys-recorded-reader",
-      "keys-used-reader",
-      "keys-caller"
+      "keys-used-reader"
      ],
      "watch": {
       "marker": "r184.collector_tick",
       "lines": {
        "seen": {
         "stage": "observation"
-       },
-       "matched": {
-        "stage": "reconciliation"
        },
        "over": {
         "stage": "completed_tick"
@@ -295,42 +335,31 @@
        "seen.observation_ok": true,
        "over.tick_committed": true,
        "over.tags_read": true,
-       "matched.read_status": "read",
        "seen.account_fp": "@@ACCOUNT@@",
        "seen.environment": "prod",
-       "matched.account_fp": "@@ACCOUNT@@",
-       "matched.environment": "prod",
        "over.account_fp": "@@ACCOUNT@@",
        "over.environment": "prod"
       },
       "same": [
        [
         "seen.epoch",
-        "matched.epoch",
         "over.epoch"
        ],
        [
         "seen.generation",
-        "matched.generation",
         "over.generation"
        ],
        [
         "seen.claim",
-        "matched.claim",
         "over.claim"
-       ],
-       [
-        "matched.requests",
-        "matched.bills"
        ]
       ],
       "least": {
-       "over.recorded": 4
+       "over.recorded": 3
       },
       "keep": [
        "over.epoch",
-       "over.generation",
-       "matched.requests"
+       "over.generation"
       ],
       "in_order": "over.generation",
       "runs": 4,
@@ -340,11 +369,16 @@
     {
      "id": "keys-clip",
      "part": "clip",
+     "needs": [
+      "keys-reader"
+     ],
+     "before": [
+      "keys-recorded-clip"
+     ],
      "env": {
       "LEDGER_KEY_VERSIONS": "1"
      },
      "probes": [
-      "keys-recorded-clip",
       "keys-used-clip"
      ],
      "watch": {
@@ -366,11 +400,16 @@
     {
      "id": "keys-render",
      "part": "render",
+     "needs": [
+      "keys-clip"
+     ],
+     "before": [
+      "keys-recorded-render"
+     ],
      "env": {
       "LEDGER_KEY_VERSIONS": "1"
      },
      "probes": [
-      "keys-recorded-render",
       "keys-used-render"
      ],
      "watch": {

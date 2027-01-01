@@ -48,6 +48,7 @@ from ledger_key_names import ENTRIES, PERMIT_RE, PURPOSES, ROLE_KEYS, VERSION_RE
 _SCOPE_ROLE = {"billing": "billing", "requests": "requests", "clip": "adopter"}
 _USER = {"render": ROLE_DISPATCH["long-video"], "billing": ROLE_COLLECT, "requests": ROLE_COLLECT, "clip": ROLE_ADOPT_LONG}
 _ONE_RUN = ("billing", "requests")                # both are used by one run, so only one of them may be new at a time
+_LOOK_BACK = 10          # so many runs back: with the lasting record (R246) some runs read history instead of the whole list
 
 CHECK_LIFE = timedelta(minutes=10)                # from Fal's answer to the permit
 CHECK_WAIT = timedelta(minutes=30)                # how long an unanswered check stays open
@@ -762,14 +763,23 @@ class KeyVersions:
         epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
         if (str(acct.get("collectorClaim", "0")), epoch) != (use["claim"], int(use["epoch"])):
             return ""                                    # another run has taken over since this one loaded the key
-        tick = self.l._get(f"ev:tick:d-{epoch}-g{gen}")
-        obs, rec = self.l._get(f"ev:obs:e{epoch:010d}-g{gen:012d}"), self.l._get(f"ev:recon:r-{epoch}-g{gen}")
-        whole = (tick is not None and obs is not None and rec is not None and obs.get("ok") is True and rec.get("readStatus") == "read"
-                 and tick.get("tagsRead") is True and tick.get("accountFp") == self.l.account and tick.get("env") == self.l.env
-                 and tick.get("claim") == str(acct.get("collectorClaim", "0")) and bool(tick.get("committedAt")) and _utc(tick["committedAt"]) >= after)
         mine = {"use": use["RowKey"][7:], "version": use["version"], "keyIdFp": use["keyIdFp"], "execution": use["execution"]}
-        whole = whole and all(json.loads(r.get("keyUses") or "{}").get(use["purpose"]) == mine for r in (tick, obs, rec))      # written by this very use
+        tick = self._whole_run(acct, epoch, gen, use["purpose"], mine)                                       # written by this very use
+        whole = tick is not None and tick.get("claim") == str(acct.get("collectorClaim", "0")) and bool(tick.get("committedAt")) and _utc(tick["committedAt"]) >= after
         return tick["RowKey"] if whole else ""
+
+    def _whole_run(self, acct, epoch, gen, purpose, mine):
+        """The last row of one run of the balance reader that read everything with this key, or None. The request list counts as read by
+        the run's own list, or by the lasting record's receipt of that run (R246), which is written only after a whole read."""
+        tick, obs = self.l._get(f"ev:tick:d-{epoch}-g{gen}"), self.l._get(f"ev:obs:e{epoch:010d}-g{gen:012d}")
+        if None in (tick, obs) or obs.get("ok") is not True or tick.get("tagsRead") is not True or (tick.get("accountFp"), tick.get("env")) != (self.l.account, self.l.env):
+            return None
+        rec, receipt = self.l._get(f"ev:recon:r-{epoch}-g{gen}"), getattr(self.l, "_receipt", None)
+        rows = [tick, obs, rec] if rec is not None and rec.get("readStatus") == "read" else [tick, obs]
+        if len(rows) == 2 and (receipt is None or not tick.get("claim") or (receipt(acct, obs, epoch, gen) or {}).get("claim") != tick["claim"]):
+            return None                                      # a claim belongs to one run alone, so the receipt is this run's own
+        used = [json.loads(r.get("keyUses") or "{}").get(purpose) or {} for r in rows]
+        return tick if all({k: u.get(k) for k in mine} == mine for u in used) else None
 
     def _promote(self, slot):
         return self._put(slot, active=self._part(slot, "candidate"), candidate=None, retiring=self._part(slot, "active"), failed=0, proofId="")
@@ -832,7 +842,7 @@ class KeyVersions:
 
     def read_worked(self, caller, *, purpose):
         """For the rollout and for R258: does the job that asks really use this key, and when did the key last really work? Only from the
-        ledger's own rows: billing and requests from the last whole run, the clip key from a saved clip, the render key from a shot that
+        ledger's own rows: billing and requests from the last whole run (of the newest ten), the clip key from a saved clip, the render key from a shot that
         Fal took, that was saved and billed. None: no such row, so it is not known."""
         _purpose(purpose)
         self.l._role(caller, _USER[purpose])
@@ -842,10 +852,8 @@ class KeyVersions:
         mine = {"version": part["version"], "keyIdFp": part["keyIdFp"]}
         if purpose in _ONE_RUN:
             epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
-            tick, obs, rec = (self.l._get(k) for k in (f"ev:tick:d-{epoch}-g{gen}", f"ev:obs:e{epoch:010d}-g{gen:012d}", f"ev:recon:r-{epoch}-g{gen}"))
-            with_it = lambda r: {k: v for k, v in (json.loads(r.get("keyUses") or "{}").get(purpose) or {}).items() if k in mine} == mine             # noqa: E731
-            good = None not in (tick, obs, rec) and obs.get("ok") is True and rec.get("readStatus") == "read" and tick.get("tagsRead") is True and all(map(with_it, (tick, obs, rec)))
-            at = [tick["committedAt"]] if good else []
+            runs = (self._whole_run(acct, epoch, g, purpose, mine) for g in range(gen, max(0, gen - _LOOK_BACK), -1))
+            at = [t["committedAt"] for t in [next((r for r in runs if r is not None), None)] if t]
         elif purpose == "clip":
             at = [r["committedAt"] for r in self.l._rows("archive:") if (r.get("keyVersion"), r.get("keyIdFp")) == (part["version"], part["keyIdFp"])]
         else:

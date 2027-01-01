@@ -1000,8 +1000,12 @@ def test_when_a_key_last_really_worked_comes_from_the_ledgers_rows_only(w):
         w.use(p, version=V[p], fp=FP[p], proof=False)
     w.full_run(claimed=True)
     assert all(worked(w.collector, p)["workedAt"] for p in ("billing", "requests"))
-    w.full_run()                                                                  # a run that did not say which keys it holds
-    assert worked(w.collector, "billing")["workedAt"] is None
+    last = worked(w.collector, "billing")["workedAt"]
+    w.full_run()                                                                  # a run that did not say which keys it holds: the last good one counts
+    assert worked(w.collector, "billing")["workedAt"] == last
+    for _ in range(9):
+        w.full_run()
+    assert worked(w.collector, "billing")["workedAt"] is None                     # only the newest ten runs are looked at
     refused("role_denied", worked, w.adopter, "billing")
     assert worked(w.adopter, "clip")["workedAt"] is None
     w.archived("item:x:000", w.use("clip", version=V["clip"], fp=FP["clip"], proof=False))

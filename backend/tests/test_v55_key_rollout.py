@@ -23,7 +23,7 @@ PWSH = os.environ.get("PWSH")
 def whole():
     """One release plan as Lane 1 makes it: the frame of his second plan, with these parts, probes and stages."""
     frame, mine = json.loads((ROOT / "deploy/r55/plans/2-ledger-and-jobs.json").read_text()), json.loads((KEYS / "steps.json").read_text())
-    return {**frame, "parts": {**frame["parts"], **mine["parts"]}, "probes": {**frame["probes"], **mine["probes"]}, "stages": mine["stages"]}
+    return {**frame, "parts": {**frame["parts"], **mine["parts"]}, "probes": {**frame["probes"], **mine["probes"]}, "off_at_start": mine["off_at_start"], "stages": mine["stages"]}
 
 
 def steps():
@@ -197,6 +197,29 @@ def test_the_key_service_is_asked_with_the_jobs_own_identity_and_never_when_it_w
 
 
 def test_each_job_has_to_show_its_own_real_use_before_the_rollout_goes_on():
-    by = {s["id"]: s for s in steps()}
-    assert set(by["keys-reader"]["probes"]) >= {"keys-used-reader", "keys-caller"} and by["keys-reader"]["watch"]["runs"] == 4     # one key a run is confirmed by Fal
-    assert "keys-used-clip" in by["keys-clip"]["probes"] and "keys-used-render" in by["keys-render"]["probes"]
+    by, probes = {s["id"]: s for s in steps()}, whole()["probes"]
+    assert by["keys-reader"]["before"] == ["keys-recorded-reader", "keys-caller"] and by["keys-reader"]["watch"]["runs"] == 4     # one key a run is confirmed by Fal
+    for job in ("reader", "clip", "render"):
+        assert by["keys-" + job]["probes"] == ["keys-used-" + job] and "keys-recorded-" + job in by["keys-" + job]["before"]
+    assert {k: v for k, v in probes["keys-used-reader"]["equals"].items() if k != "pass"} == {f"{p}{w}": True for p in ("billing", "requests") for w in ("Confirmed", "Worked")}
+
+
+def test_the_keys_come_in_whatever_was_switched_on_before():
+    """After Lane 1's plan 3 the saved clips answer otherwise, and with the lasting Fal record (R246) the reader has no list of its own."""
+    assert whole()["probes"]["keys-api"]["equals"]["segments"] == "@@CLIPS_ANSWER@@"
+    watch = next(s for s in steps() if s["id"] == "keys-reader")["watch"]
+    assert "reconciliation" not in json.dumps(watch) and watch["least"] == {"over.recorded": 3}       # balance, rate and the last row
+    off = whole()["off_at_start"]
+    for s in steps():
+        if "env" in s:
+            assert set(off[s["part"]]) & set(s["env"]), s["id"]
+
+
+def test_every_step_names_what_has_to_come_first(tmp_path):
+    plan = whole()
+    seen = set()
+    for s in steps():
+        assert set(s.get("needs", [])) <= seen and (s.get("needs") or s["id"] == "keys-writer")
+        seen.add(s["id"])
+    with pytest.raises(sp.NotWhole):
+        sp.seal(plan, values(plan), root=ROOT / "deploy/r55", job=JOB, leave_out=["keys-writer"])
