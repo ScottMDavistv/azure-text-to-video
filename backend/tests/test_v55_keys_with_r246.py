@@ -36,6 +36,7 @@ class Both(World):
 
     def __init__(self, patch, coverage, mode, *, started=True, keys=True):
         super().__init__(started=started)
+        patch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", RUN["billing"])      # Azure always names a run; without the name it gets no key
         import jwt.api_jwt
         outer = self
         patch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", RUN["billing"])          # Azure's own name of this run
