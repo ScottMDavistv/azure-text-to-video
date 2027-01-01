@@ -31,7 +31,7 @@ def ask(s, tail="", headers=OWNER_H):
 def once(s, quote_id, shots=2):
     """A finished render, seen by its ID alone: one sending, one request and one bill for each shot, and one video."""
     w = ask(s, "/" + quote_id)
-    assert (w["work_id"], w["kind"], w["state"], w["results"], w["once"]) == (quote_id, "render", "done", 1, True)
+    assert (w["work_id"], w["kind"], w["state"], w["results"], w["once"]) == (quote_id, "render", "done", 1, "once")
     assert [(x["sendings"], len(x["requests"]), x["state"]) for x in w["steps"]] == [(1, 1, "settled")] * shots
     assert int(w["billed_nano"]) == shots * SHOT == sum(s.fal.cost(r) for r in s.fal.requests) and s.fal.posts == len(s.fal.requests) == shots
     assert w["held_nano"] == "0" and w["booked_nano"] == w["max_nano"]
@@ -209,6 +209,53 @@ def test_without_versions_the_renders_are_still_there(make):                    
 def test_the_words_agree():
     from pathlib import Path
     assert set(work.KINDS) == {"render"} | fv.KINDS and set(find_work._RENDER.values()) | set(find_work._VERSION.values()) == set(work.STATES)
+    import fal_capacity_ledger
+    assert find_work.ONCE == work.ONCE and find_work.BUILDS_PAGE == fal_capacity_ledger.BUILDS_PAGE
     assert work.SHOT_STATES == gateway.money.STATES
     studio = (Path(__file__).resolve().parents[2] / "frontend/src/workIds.mjs").read_text()
     assert all(f"{w}: '" in studio for w in (*work.KINDS, *work.STATES))
+
+
+def test_how_often_is_said_only_when_it_was_seen_whole():
+    step = lambda **over: {"tries": 1, "sendings": 1, "requests": ["a"], "state": "settled", **over}       # noqa: E731
+    quiet = step(tries=0, sendings=0, requests=[], state="held")
+    for steps, done, want in [([quiet], False, "none"), ([step(), quiet], False, "once"), ([step()], True, "once"), ([step(), quiet], True, "unknown"),
+                              ([step(sendings=2)], True, "more"), ([step(requests=["a", "b"])], False, "more"), ([step(state="review")], False, "unknown"),
+                              ([step(sendings=0)], False, "unknown"), ([step(tries=find_work.MAX_TRIES)], False, "unknown")]:
+        assert find_work._sent(steps, done) == want, steps
+
+
+def test_the_list_says_when_older_jobs_are_left_out(make, monkeypatch):                     # noqa: F811
+    s = make(shots=1)
+    start(s)
+    assert ask(s)["complete"] is True
+    monkeypatch.setattr(find_work, "BUILDS_PAGE", 1)
+    assert ask(s)["complete"] is False
+
+
+def test_amounts_state_and_shots_come_from_one_moment(make, monkeypatch):                   # noqa: F811
+    s = make(shots=2)
+    quote_id, _ = start(s)
+    real, calls = find_work.long_video_money.money, []
+
+    def moving(client, quote, now):
+        calls.append(1)
+        doc = real(client, quote, now)
+        if len(calls) == 1 or always:                                                       # the ledger moved right after the first read
+            doc["shots"][0]["state"] = ("held", "pending")[len(calls) % 2]
+        return doc
+    monkeypatch.setattr(find_work.long_video_money, "money", moving)
+    always = False
+    assert ask(s, "/" + quote_id)["steps"][0]["state"] == "held" and len(calls) == 4
+    always = True
+    assert ask(s, "/" + quote_id) == 503
+
+
+def test_the_gateway_takes_only_the_job_that_was_asked_for(make):                            # noqa: F811
+    s = make(shots=1)
+    quote_id, _ = start(s)
+    doc = ask(s, "/" + quote_id)
+    work.read(work.ONE.name, doc, PROJECT, quote_id)
+    for bad, asked in [(doc, vid(1)), ({**doc, "held_nano": "1"}, quote_id), ({**doc, "tries": 3}, quote_id)]:
+        with pytest.raises(ValueError):
+            work.read(work.ONE.name, bad, PROJECT, asked)

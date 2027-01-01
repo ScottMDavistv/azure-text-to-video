@@ -18,6 +18,10 @@ import long_video_routes as lv
 from ledger_client import COMMITTED, REFUSED
 from ledger_studio import StudioHeld
 
+# the ledger's own words for a shot (fal_capacity_ledger); a test holds them equal
+FINAL, UNRESOLVED, RELEASED = "final", "unresolved", "released"
+OVER = (FINAL, UNRESOLVED, RELEASED)
+
 router = APIRouter(prefix="/projects", tags=["long-video-money"])
 
 
@@ -32,7 +36,9 @@ def word(shot):
         return "review"
     if held:
         return "pending" if shot["sent"] else "held"
-    if billed:
+    if shot["state"] not in OVER:                         # nothing held is not yet an end: the ledger has not closed this shot
+        return "pending" if shot["sent"] else "review"
+    if shot["state"] == FINAL and billed:                 # only a shot that the ledger itself closed, with its own bill
         return "settled"
     return "booked" if booked else "none"
 

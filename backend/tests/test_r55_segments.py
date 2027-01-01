@@ -361,22 +361,18 @@ def test_a_clip_that_our_check_refused_shows_as_not_saved_with_the_last_day_of_f
     assert code(get(st, f"/{q['quote_id']}/1/file")) == (404, "segment_missing")
 
 
-def test_a_clip_of_a_video_that_is_held_back_or_not_checked_is_not_given(lib, monkeypatch):
+def test_no_single_clip_goes_out_while_the_content_check_is_on(lib, monkeypatch):
+    """ADMIN, January 1, 2027. Also not when its finished video passed or is from before; the list, the bin and the way back stay."""
     import content_safety as cs
-    st, answers = lib, []
-    monkeypatch.setenv("STUDIO_SAFETY_SINCE", (st.s.clock() - timedelta(days=1)).isoformat())
-    monkeypatch.setattr(fvr, "_versions_table", lambda: st.table)
-
-    def may(self, project, shas, *, released):
-        assert released is False                                   # a release of the whole video lets no clip go
-        answers.append(list(shas))
-        raise cs.SafetyRefused("content_held")
-    final = json.loads(json.dumps(syn.st.delivery_receipt(st.s.client(syn.ROLE_API), {}, PROJECT, st.quote_id)))
-    with monkeypatch.context() as m:
-        m.setattr(cs.Store, "may_be_seen", may)
-        assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "content_held") and answers == [[final["sha256"]]]
-    assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "content_not_checked")
-    monkeypatch.setattr(cs.Store, "may_be_seen", lambda self, project, shas, *, released: None)
+    st, monkey = lib, monkeypatch
+    monkey.setattr(fvr, "_versions_table", lambda: st.table)
+    assert get(st, f"/{st.quote_id}/1/file").status_code == 200 and "no_files" not in get(st).json()
+    monkey.setattr(cs.Store, "may_be_seen", lambda *a, **k: None)
+    for since in (st.s.clock() - timedelta(days=1), st.s.clock() + timedelta(days=300)):
+        with monkey.context() as m:
+            m.setenv("STUDIO_SAFETY_SINCE", since.isoformat())
+            assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "segment_not_checked") and get(st).json()["no_files"] is True
+            assert get(st, f"/{st.quote_id}").json()["clips"] and get(st, f"/{st.quote_id}/1/uses").status_code == 200
     assert get(st, f"/{st.quote_id}/1/file").status_code == 200
 
 

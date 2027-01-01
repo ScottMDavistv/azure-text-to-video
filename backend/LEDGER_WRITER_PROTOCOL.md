@@ -695,7 +695,12 @@ checked and its end, at most 30 days later. No exact estimate, no valid card, or
 shot's maximum, the card's digest, rate, source and dates, and Fal's rate and estimate. Each item keeps the card's digest and the estimate with its time.
 
 **An item with a card's digest needs exactly that card until it is closed.** Without it (missing, expired, or cards switched
-off) no attempt and no send is possible; the item and its hold stay as approved. Another card: `price_changed`.
+off) no attempt and no send is possible; the item and its hold stay as approved. That card has to qualify
+by itself: valid, at least Fal's price, and newer than any stop of its shape. Another card that does is no evidence for it; a send
+then answers `price_changed`.
+
+**One selection.** `approve` chooses Fal's price and one card for each shape once. The confirmation, the shots, their maximum and
+the row `basis:` all come from that choice. Right before the write the same choice has to come out again, or nothing is held.
 
 **Nothing outlasts its price basis.** Right before its write, `approve` needs the card, Fal's estimate (10 minutes) and the quote
 to be valid for 10 seconds more. Right before its write, `mark_sending` needs the card, the estimate (2 minutes) and the
@@ -705,7 +710,7 @@ answers `price_stale` or `cutoff_passed` and gives no right. The quote's own end
 **One maximum.** Studio's API prepares a build only if the ledger's maximum is exactly the quote's own price, which it checked
 against today's spending limit. `approve` holds only the maximum that was prepared and shown; any other is `confirm_mismatch`.
 
-**The real commit decides.** `approve` writes a row `basis:` with the end of its price basis in the same transaction, and never
+**The real commit decides** (the log says `approval_stored_late` or `approval_time_unknown`). `approve` writes a row `basis:` with the end of its price basis in the same transaction, and never
 changes it. Before every attempt and every send the ledger compares that end with the storage's own time of the row. Later, or
 unknown: `item_not_admitted` for an attempt, `approval_inactive` for a send; never sent, also when the answer to the approval was lost. The hold stays until ADMIN stops the
 video or its cutoff ends it.

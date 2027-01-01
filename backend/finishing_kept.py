@@ -1,4 +1,5 @@
-"""5.5 (R242, 5.5-V9 HIGH 1): what was spoken or translated for a voice-over is paid for once, also when its run is started again.
+"""5.5 (R242, 5.5-V9 HIGH 1, 5.5-V16 HIGH 1): what a service spoke, translated or wrote is paid for once, also when its run is
+started again. For a voice-over and for every language task: a translation, a shorter line, a name and sentence, a logo's wishes.
 
 ADMIN, Dec 31, 2026: "Keep finished sentences". Each finished sentence is saved privately under its version, before the next one
 is asked for; a later run of the same version takes it from there. Only the one sentence whose answer was lost may be asked for
@@ -8,7 +9,7 @@ Two private files for each paid call, both create-only, below ``film-versions/<p
     <name>.asked-1, -2   written right BEFORE the call. Without its confirmed write nothing is asked for and nothing is paid
     <name>.pcm | .json   the answer, written right after it
 The name is a digest of the version and of exactly what was asked for: language, voice, tone and words, or the texts and both
-languages, and, where a script says the same twice, of which time it is. Another word, voice or tone is another name.
+languages, or the model's whole task, and, where a script says the same twice, of which time it is. Another word, voice or tone is another name.
 
 What a run finds:
     an answer               it is used; nothing is paid
@@ -110,6 +111,12 @@ class Kept:
                 raise fm.MediaRefused("version_unexpected", step="kept")
             out += got
         return out
+
+    def ask(self, rules, given, schema, *, most):
+        """One answer of the language model, kept as it was read from the service."""
+        data = self._once(["ask", rules, given, schema, most], "application/json", ".json",
+                          lambda: json.dumps(self.services.ask(rules, given, schema, most=most), ensure_ascii=False).encode())
+        return json.loads(data)
 
 
 def _unchanged():

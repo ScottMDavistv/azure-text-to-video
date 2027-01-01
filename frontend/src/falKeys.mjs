@@ -20,6 +20,7 @@ export const WORDS = {
   key_checks_itself: 'The billing key in use has ended or was refused by Fal. Give the end date that Fal shows for the new one, and paste it again.',
   key_rights_unknown: 'The approved rights for this key could not be read. Nothing was saved.',
   keys_not_started: 'The Fal keys page is not set up yet.',
+  keys_not_adopted: 'The first set-up is not finished yet. Every job must have loaded its key, and Fal must have confirmed all four. Studio does this by itself; look at the list below.',
   keys_started: 'The Fal keys page is already set up.',
   activation_missing: 'No render key is turned on. Turn one on in the ledger setup first.',
   activation_mismatch: 'The render key in use is another one than the install wrote down. Nothing was changed.',
@@ -80,12 +81,12 @@ export async function seal(key, publicKey, permit) {
 const HEX32 = /^[0-9a-f]{32}$/, HEX64 = /^[0-9a-f]{64}$/
 const time = v => typeof v === 'string' && Number.isFinite(Date.parse(v))
 const need = ok => { if (!ok) throw new Error('The Fal keys could not be read.') }
-const STATES = ['in_use', 'can_return', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
+const STATES = ['in_use', 'not_confirmed', 'can_return', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
 
 export function readKeys(data) {
   need(data && typeof data.started === 'boolean' && Array.isArray(data.keys) && data.keys.length === (data.started ? 4 : 0))
   for (const [i, k] of data.keys.entries()) {
-    need(k.purpose === PURPOSES[i] && HEX32.test(k.version) && time(k.expiresAt) && Number.isInteger(k.daysLeft) && STATES.includes(k.state)
+    need(k.purpose === PURPOSES[i] && HEX32.test(k.version) && time(k.expiresAt) && time(k.usableUntil) && Number.isInteger(k.daysLeft) && STATES.includes(k.state)
       && typeof k.warn === 'boolean' && typeof k.oldStillOn === 'boolean' && (k.candidateVersion === null || HEX32.test(k.candidateVersion))
       && (k.seenAt === null || time(k.seenAt)) && (k.savedBy === null || typeof k.savedBy === 'string')
       && typeof k.checksItself === 'boolean' && (k.refusedWhy === null || typeof k.refusedWhy === 'string'))
@@ -217,10 +218,11 @@ export function stateWords(k) {
   if (k.state === 'waiting_for_activation') return 'New key saved, not in use yet'
   if (k.state === 'waiting_for_first_run') return k.failedRuns ? 'New key saved. Its first run did not work; one more try follows' : 'New key saved. Waiting for its first good run'
   if (k.state === 'wrong_key') return 'STOP: the vault holds another key than the recorded one. The job does not use it'
+  if (k.state === 'not_confirmed') return 'Fal’s own list does not confirm this key. Check it in Fal'
   if (k.state === 'can_return') return 'Off since the last key change. That change came to nothing, so you can turn this key on again'
   if (k.checksItself && !['waiting_for_first_run', 'wrong_key'].includes(k.state)) return 'Ended, or refused by Fal. Replace it now'
   if (k.state === 'ended') return 'Ended. It cannot be used any more'
-  if (k.state === 'recorded') return 'Written down. No job has confirmed it in the last 24 hours'
+  if (k.state === 'recorded') return 'Written down. Not confirmed yet, or not seen at work in the last 24 hours'
   if (k.state === 'proving') return 'In use. The old version goes after the first finished paid shot'
   return 'In use'
 }

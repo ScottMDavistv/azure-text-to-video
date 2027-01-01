@@ -1,6 +1,6 @@
 export type Clip = { position: number; seconds: number; state: 'saved' | 'binned' | 'gone' | 'missing' | 'not_saved'; bytes: number | null; savedAt: string | null; until: string | null }
 export type SegmentVideo = { id: string; at: string | null; clips: number; binned: number; bytes: number }
-export type SegmentList = { bytes: number; leftOut: number; videos: SegmentVideo[] }
+export type SegmentList = { bytes: number; leftOut: number; noFiles: boolean; videos: SegmentVideo[] }
 export type Uses = { inUse: boolean; confirm: string; usedBy: { id: string; at: string | null }[] }
 export type SegmentsApi = {
   list(signal?: AbortSignal): Promise<SegmentList>

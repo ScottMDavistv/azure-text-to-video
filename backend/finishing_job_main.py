@@ -286,7 +286,7 @@ def make(version, *, films, uploads, outputs, deadline, source=None, safety=None
     if units and services is None:
         raise TryAgain("services_off")
     called = services(fs.Meter(ends=deadline, before=check, **units)) if units else None
-    if spoken and called is not None and fv.keeps(version):          # 5.5 (R242): a finished sentence is never paid for again
+    if called is not None and fv.keeps(version):                     # 5.5 (R242): a finished sentence or answer is never paid for again
         called = finishing_kept.Kept(called, outputs, version, hold=hold, again=TryAgain, uncertain=WriteUncertain)
     room = fv.output_room(version["kind"], base, wanted)
     with tempfile.TemporaryDirectory(prefix="film-version-") as work:

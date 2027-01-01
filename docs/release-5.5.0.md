@@ -38,7 +38,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - **The price is proven twice (R248).** With price cards on, a shot is approved and sent only with Fal's own estimate and our price card for exactly this model and resolution. A bill above the maximum stops that kind of shot until a newer card covers it. Studio says what the maximum rests on.
 - **Logs say what really happened (R249), and "Fal refused" is said only when Fal said so (R252).** Everything else stays "not confirmed" and is never sent again.
 - **Held, booked and billed amounts are shown apart (R188, R168.08),** and every approved job keeps one lasting ID (R242). A voice-over that is started again never pays twice for a finished sentence.
-- **Saved clips (R220).** Every rendered shot can be listed, downloaded, put into a bin and taken back at any time. **Nothing is deleted in 5.5** (ADMIN, Jan 1, 2027); clips in the bin go on using storage.
+- **Saved clips (R220).** Every rendered shot can be listed, downloaded, put into a bin and taken back at any time. **Nothing is deleted in 5.5** (ADMIN, Jan 1, 2027); clips in the bin go on using storage. While the content check is on, a single clip cannot be downloaded, because it has no check of its own (ADMIN, January 1, 2027); finished videos can.
 - **A list of leftover shot texts (R251).** It only reads; nothing is deleted.
 - **The project list comes on the first visit (R161).**
 - **The voice job (R221)** works through its queue one start at a time. It looks for work every minute instead of every five (ADMIN, Jan 1, 2027). In a fault it is expected to cost at most about $10 a day; ADMIN's limit is $11. Azure has no technical limit for this, and the worst case is $77.76 a day.
@@ -57,7 +57,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 | Setting | Where | Part |
 |---|---|---|
 | `STUDIO_FILM_ONE_FILE=1` | API | R243 |
-| `STUDIO_KEEP_SENTENCES=1` | API, after the new voice job | R242: a voice-over that is started again never pays again for a finished sentence |
+| `STUDIO_KEEP_SENTENCES=1` | API, after the new voice job | R242: a voice-over or a language task that is started again never pays again for an answer that was saved |
 | `STUDIO_SPEECH_HD_MICRO_PER_MILLION` | API and voice job, the same value | R256 |
 | `STUDIO_VOICE_TONES` | API | Tones that were accepted |
 | `STUDIO_FILM_PRICES=1` | API | Estimate on the logo page |
@@ -71,7 +71,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 | `LEDGER_KEY_VERSIONS`, `STUDIO_FAL_KEYS`, `STUDIO_FAL_KEYS_ADMIN`, `FAL_KEY_SERVICE…`, `STUDIO_ENABLE_FAL_KEYS`, `VITE_ENABLE_FAL_KEYS` | Order and values: `deploy/r55/keys/README.md` | R205 to R212, R244 |
 | `STUDIO_CONTENT_SAFETY=1`, `STUDIO_SAFETY_HOST`, four prices, the daily limit ($3.00 for the whole installation, `STUDIO_SAFETY_DAILY_MICRO=3000000`), the date the prices were read | API and voice job | Content check |
 | `STUDIO_SAFETY_SINCE` | API and voice job. Set once, at the first switch-on, and never removed or changed: it is what keeps held-back videos held back. The first date is also kept in the table and counts from then on; a damaged one releases nothing | R199 |
-| `STUDIO_SAFETY_OVERRIDE=1` | API, only after the fresh sign-in is proven live | R259 |
+| `STUDIO_SAFETY_OVERRIDE=1`, `STUDIO_SAFETY_ADMIN` | API, only after the fresh sign-in is proven live. The second is ADMIN's account ID in Entra; without it nobody can release anything | R259 |
 
 **One small difference with every switch off (R160, R233):** the early warning that a line is probably too long now counts the silence around sentences, so it can name a line that 5.4.4 did not. No price, digest or approval changes.
 

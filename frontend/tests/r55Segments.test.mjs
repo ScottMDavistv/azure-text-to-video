@@ -9,7 +9,8 @@ const LIST = { project_id: P, as_of: T, bytes: 5e6, left_out: 0, videos: [{ quot
 
 test('odd answers are never shown as clips', () => {
   assert.equal(s.readSegmentList(LIST, P).videos[0].id, Q)
-  for (const bad of [null, { ...LIST, project_id: Q }, { ...LIST, videos: [{ ...LIST.videos[0], clips: -1 }] }, { ...LIST, bytes: '5' }, { ...LIST, left_out: null }]) assert.throws(() => s.readSegmentList(bad, P))
+  assert.deepEqual([s.readSegmentList(LIST, P).noFiles, s.readSegmentList({ ...LIST, no_files: true }, P).noFiles], [false, true])
+  for (const bad of [null, { ...LIST, no_files: 'no' }, { ...LIST, project_id: Q }, { ...LIST, videos: [{ ...LIST.videos[0], clips: -1 }] }, { ...LIST, bytes: '5' }, { ...LIST, left_out: null }]) assert.throws(() => s.readSegmentList(bad, P))
   for (const bad of [{ state: 'x' }, { position: 0 }, { sha256: 'x' }, { state: 'binned', until: T }, { size_bytes: null }, { until: 'soon' }]) assert.throws(() => s.readClip(clip(bad)))
   assert.throws(() => s.readVideoSegments({ quote_id: P, clips: [] }, Q))
   assert.throws(() => s.readUses({ quote_id: Q, position: 1, in_use: false, confirm: SHA, used_by: [] }, Q, 2))
@@ -26,7 +27,7 @@ test('a person reads what became of a clip and how long there still is', () => {
 })
 
 test('a refusal has words of its own, and an unknown one never looks like success', () => {
-  for (const code of ['segment_missing', 'segment_gone', 'segment_in_use', 'segment_in_bin', 'segment_not_in_bin', 'segment_unproven', 'confirm_mismatch'])
+  for (const code of ['segment_missing', 'segment_gone', 'segment_in_use', 'segment_in_bin', 'segment_not_in_bin', 'segment_unproven', 'segment_not_checked', 'confirm_mismatch'])
     assert.ok(!s.segmentProblem(Object.assign(new VideoApiError(409, 'x'), { code })).includes('_'))
   assert.match(s.segmentProblem(new VideoApiError(503, 'x')), /starting or busy/)
 })

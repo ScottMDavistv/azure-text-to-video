@@ -882,10 +882,7 @@ class Ledger:
                 return None
             # R248: a shape stopped by a bill above its maximum stays stopped also when the cards are taken away
             return None if shape in json.loads(cur.get("stoppedShapes", "{}")) else p
-        # its own card; if that one is gone, another may price the shape, and then the send says ``price_changed``
-        if self._card_for(cur, shape, p, card) is None and (not card or self._card_for(cur, shape, p) is None):
-            return None
-        return p
+        return p if self._card_for(cur, shape, p, card) is not None else None      # with ``card``: that one by itself, no other
 
     def _basis_ends(self, cur, shape, max_age, card=None):
         """R248: when the card or Fal's estimate behind this shape's price runs out, whichever is first."""
@@ -1400,7 +1397,7 @@ class Ledger:
         fence = acct.get("keyFence") or ""
         if fence.startswith("activate:"):                # the new render key must be the activated one, and no other
             act = self._activation(acct)
-            if act is not None and act.get("state") == "active" and act["vaultVersion"] == fence[9:]:
+            if act is not None and act.get("state") == "active" and f"{act['vaultVersion']}:{act['keyIdFp']}" == fence[9:]:
                 return
         if fence:
             from ledger_key_names import RESUME_HELD             # this refusal belongs to the keys' own part of the protocol
@@ -1496,12 +1493,10 @@ class Ledger:
                     raise LedgerRefused("activation_mismatch")
         elif quote_digest is not None or endpoint is not None or any("endpoint" in s for s in shots):
             raise LedgerRefused("invalid_request")
-        bounds = []
-        for s in shots:
-            p = self._price(cur, s["shape"], PRICE_FRESH_INTENT)
-            if p is None:
-                raise LedgerRefused("price_unavailable")
-            bounds.append(self._bound(s["shape"], p))
+        picks = {shape: self._pick(cur, shape) for shape in sorted({s["shape"] for s in shots})}
+        if None in picks.values():
+            raise LedgerRefused("price_unavailable")
+        bounds = [picks[s["shape"]]["bound"] for s in shots]
         if any(type(b) is not int or b <= 0 for b in bounds):
             raise LedgerRefused("price_invalid")  # step-1f High: never a zero or negative hold
         total = sum(bounds)
@@ -1513,25 +1508,34 @@ class Ledger:
             values.update(quoteDigest=quote_digest, endpoint=sorted(set(named)) if per_shot else endpoint,
                           quoteExpiresAt=quote_expires_at)
             if self.cards is not None:       # R248: what the maximum rests on is confirmed with it
-                values["prices"] = {shape: self._price_basis(cur, shape, bound)
-                                    for shape, bound in sorted({s["shape"]: b for s, b in zip(shots, bounds)}.items())}
+                values["prices"] = {shape: self._price_basis(shape, pick) for shape, pick in picks.items()}
         objects = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
-        return bounds, total, values, objects
+        return bounds, total, values, objects, picks
 
-    def _bound(self, shape, p):
-        """The most one shot may cost: list price, Fal's estimate and, with cards, the card, whichever is largest."""
+    def _pick(self, cur, shape):
+        """R248: the one selection an approval's price rests on, made once: Fal's price, the card, and from both the most one
+        shot may cost (list price, Fal's estimate and, with cards, the card, whichever is largest) and when it runs out. The
+        confirmation, the shot, its maximum and the approval's witness all take it from here; nobody looks for a card again."""
+        p = self._price(cur, shape, PRICE_FRESH_INTENT)
+        if p is None:
+            return None
         bound = shot_bound_nano(self.shapes[shape]["units"], p["unitPrice"], p["estimateNano"])
-        return bound if self.cards is None else max(bound, self._card_total(self._valid_card(shape), shape))
+        if self.cards is None:
+            return {"price": p, "card": None, "bound": bound, "ends": None}
+        card = self._card_for(cur, shape, p)
+        if card is None:                     # it ran out between two lines
+            return None
+        return {"price": p, "card": card, "bound": max(bound, self._card_total(card, shape)),
+                "ends": min(_utc(card["expiresAt"]), _utc(p["receivedAt"]) + PRICE_FRESH_INTENT)}
 
-    def _valid_card(self, shape):
-        card = self._card(shape)
-        if card is None:                     # it ran out while this command was being worked on
-            raise LedgerRefused("price_unavailable")
-        return card
+    def _still_picked(self, cur, shape, pick):
+        """Whether the same selection would be made right now. Another card, or the same one no longer valid: no."""
+        now = self._pick(cur, shape)
+        return now is not None and now["card"] is not None and (now["card"]["digest"], now["price"], now["bound"]) == (pick["card"]["digest"], pick["price"], pick["bound"])
 
-    def _price_basis(self, cur, shape, bound):
+    def _price_basis(self, shape, pick):
         """What ADMIN reads before confirming: model, resolution, length, the card, Fal's estimate and one shot's maximum."""
-        p, card = json.loads(cur["prices"])[shape], self._valid_card(shape)
+        p, card, bound = pick["price"], pick["card"], pick["bound"]
         return {"endpoint": card["endpoint"], "resolution": card["resolution"], "unit": card["unit"],
                 "units": self.shapes[shape]["units"], "shotMaxNano": str(bound), "card": card["digest"], "cardUsdPerUnit": card["usdPerUnit"], "cardSource": card["source"], "cardCheckedAt": card["checkedAt"],
                 "cardExpiresAt": card["expiresAt"], "unitPrice": p["unitPrice"], "estimateNano": p["estimateNano"]}
@@ -1541,7 +1545,7 @@ class Ledger:
         """v3 read (Api): exactly what ``approve`` will ask the owner to confirm. Never commits."""
         self._role(caller, ROLE_API)
         cur, _ = self._state(self._begin())
-        _, _, values, objects = self._approve_terms(
+        _, _, values, objects, _ = self._approve_terms(
             cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
             fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
             quote_expires_at=quote_expires_at)
@@ -1562,7 +1566,7 @@ class Ledger:
         if replay is not None:
             return replay["result"]
         cur, folded = self._state(acct)
-        bounds, total, values, objects = self._approve_terms(
+        bounds, total, values, objects, picks = self._approve_terms(
             cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
             fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
             quote_expires_at=quote_expires_at)
@@ -1598,7 +1602,6 @@ class Ledger:
                 gens[sid] = max(taken, default=0) + 1
             else:
                 gens[sid] = 0
-        prices = json.loads(cur["prices"])
         extra = {}
         if pilot:
             extra = dict(quoteDigest=quote_digest, **({"endpoint": endpoint} if endpoint is not None else
@@ -1608,7 +1611,7 @@ class Ledger:
                                approvedAt=_iso(self.clock()), **extra)]
         ops += [self._new(f"gen:{sid}:{g}", approval=approval_id) for sid, g in gens.items() if g > 0]
         for i, (s, bound) in enumerate(zip(shots, bounds)):
-            p = prices[s["shape"]]
+            p, picked = picks[s["shape"]]["price"], picks[s["shape"]]["card"]
             ops.append(self._new(
                 f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane, logicalShotId=s["logicalShotId"],
                 digest=s["digest"], shape=s["shape"], endpoint=self.shapes[s["shape"]]["endpoint"],
@@ -1616,8 +1619,8 @@ class Ledger:
                 unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
                 appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
                 requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]],
-                **({} if self.cards is None else {          # R248: what this approval's price rested on
-                    "priceCard": self._valid_card(s["shape"])["digest"], "estimateNano": p["estimateNano"], "estimateAt": p["receivedAt"]})))
+                **({} if picked is None else {          # R248: what this approval's price rested on
+                    "priceCard": picked["digest"], "estimateNano": p["estimateNano"], "estimateAt": p["receivedAt"]})))
         ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti))
         result = {"approvalId": approval_id, "maxChargeNano": total}
         ops += self._op_new(operation_id, "approve", args, result)
@@ -1635,24 +1638,37 @@ class Ledger:
             changes["priceCardsUsed"] = True
             if pilot and _utc(quote_expires_at) <= now + COMMIT_MARGIN:
                 raise LedgerRefused("quote_expired")
-            ends = min(self._basis_ends(cur, shape, PRICE_FRESH_INTENT) for shape in {s["shape"] for s in shots})
+            if not all(pick["card"] is not None and self._still_picked(cur, shape, pick) for shape, pick in picks.items()):
+                raise LedgerRefused("price_unavailable")     # what was confirmed is not what holds now: nothing is held
+            ends = min(pick["ends"] for pick in picks.values())
             if ends <= now + COMMIT_MARGIN:
                 raise LedgerRefused("price_unavailable")
             # The margin makes a late write rare; this row makes it harmless. It is written in the same transaction and never
             # again, so the storage's own time of it is when the approval really happened (``_committed_in_time``).
-            ops.append(self._new("basis:" + approval_id, validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends)))
+            ops.append(self._new("basis:" + approval_id, validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends),
+                                 selection=json.dumps({shape: [pick["card"]["digest"], str(pick["bound"])] for shape, pick in picks.items()}, sort_keys=True)))
         self._finish(acct, ops, **changes)
         return result                                    # R249: the writer service logs the one event of an approval
 
     def _committed_in_time(self, item):
         """R248: whether the approval of this shot was durably written while its price, card and quote were still valid, by the
-        storage's own clock. Unknown counts as late. A late approval is never sent: its hold stays, as for any open plan, until
-        ADMIN stops it or its cutoff ends it."""
+        storage's own clock, and for exactly this shot's card and maximum. A late approval is never sent: its hold stays, as for
+        any open plan, until ADMIN stops it or its cutoff ends it. Whatever is missing or malformed counts as late, and the log
+        says which of the two it was."""
         if not item.get("priceCard"):
             return True
-        row = self._get("basis:" + item["approval"])
+        row, why = self._get("basis:" + item["approval"]), "approval_time_unknown"
         at = row.metadata.get("timestamp") if row is not None else None
-        return at is not None and at <= _utc(row["validUntil"])
+        try:
+            if isinstance(at, datetime) and at.tzinfo is not None and at.utcoffset() is not None \
+                    and json.loads(row["selection"]).get(item["shape"]) == [item["priceCard"], item["maxChargeNano"]]:
+                if at <= _utc(row["validUntil"]):
+                    return True
+                why = "approval_stored_late"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            pass
+        _diag("writer_command", command="approve", stage="commit_time", outcome="held", reason=why, approval_id=item["approval"])
+        return False
 
     def cancel(self, caller, *, approval_id):
         """Safety-increasing; serialized with every send through the account ETag. v3: on a missing
@@ -1933,15 +1949,16 @@ class Ledger:
             reason = bad
         elif not self._ready(cur):
             reason = "not_ready"
-        elif price is None:
-            reason = "price_stale"
+        elif price is None:                  # with a card of its own: another one that is good now only says that the terms changed
+            reason = "price_changed" if self.cards is not None and item.get("priceCard") and self._price(cur, item["shape"], PRICE_FRESH_SEND, spec=item.get("specDigest")) is not None else "price_stale"
         elif (price["unit"] != item["unit"] or price["unitPrice"] != item["unitPrice"]
-              # approved without a card: Fal's own figures against the approved maximum, as ever. With one: that card, no other
-              or shot_bound_nano(self.shapes[item["shape"]]["units"], price["unitPrice"], price["estimateNano"]) > _n(item["maxChargeNano"])
-              or (item.get("priceCard") and self._card(item["shape"], item["priceCard"]) is None)):
+              # Fal's own figures against the approved maximum, as ever
+              or shot_bound_nano(self.shapes[item["shape"]]["units"], price["unitPrice"], price["estimateNano"]) > _n(item["maxChargeNano"])):
             reason = "price_changed"
         elif self._capacity(cur) < 0:
             reason = "insufficient_capacity"
+        if reason is None and self.cards is not None and self._price(cur, item["shape"], PRICE_FRESH_SEND, spec=item.get("specDigest"), card=item.get("priceCard")) is None:
+            reason = "price_stale"                   # its card stopped qualifying while the rest was being read
         if reason is None and self.cards is not None:
             # R248: after the last read, right before the write. The worker counts its AUTH_TTL_SECONDS from before this
             # command, so a right that would outlast the card, the estimate or the approval is not given at all. (Its

@@ -4,6 +4,7 @@ from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
 
+import json
 import sys
 from datetime import timedelta
 from types import ModuleType, SimpleNamespace
@@ -11,13 +12,15 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 import content_safety as cs
+import film_override_routes as routes
+import r53_synthetic
 from studio_durable_gateway import app as gw, versions as gwv
 from test_r54_part2 import OTHER_H, OWNER_H
 from test_r54_part3 import make, studio  # noqa: F401
 from test_r55_content_safety import BAD, Azure, refused, run, world  # noqa: F401
 from test_r55_finished_safety import code, on, state, wish  # noqa: F401
 
-WHY = "A kite, not a weapon."
+WHY, ws = "A kite, not a weapon.", r53_synthetic.ws
 
 
 @pytest.fixture
@@ -34,6 +37,7 @@ def signed(monkeypatch):
     mod.proven_sign_in = proven_sign_in
     monkeypatch.setitem(sys.modules, "fresh_sign_in", mod)
     monkeypatch.setenv("STUDIO_SAFETY_OVERRIDE", "1")
+    monkeypatch.setenv("STUDIO_SAFETY_ADMIN", ws.OWNER_OID)
     return mod
 
 
@@ -96,15 +100,15 @@ def test_two_steps_release_exactly_the_file_that_was_looked_at(held):
 def test_a_session_ends_by_itself_and_belongs_to_one_person(held):
     st = held
     st.signed.who = st.owner
-    one = view(st).json()["viewing_id"]
+    one, bearer = view(st).json()["viewing_id"], routes._bearer(OWNER_H["Authorization"])
     with pytest.raises(cs.SafetyRefused, match="viewing_over"):
-        st.store.look(st.url("").split("/")[2], one, who="somebody else")
+        st.store.look(st.url("").split("/")[2], one, who="somebody else", bearer=bearer)
     with pytest.raises(cs.SafetyRefused, match="viewing_over"):
-        st.store.look("another project", one, who=st.owner)
+        st.store.look("another project", one, who=st.owner, bearer=bearer)
     clock = st.store.clock
     st.store.clock = lambda: clock() + cs.VIEWING
     with pytest.raises(cs.SafetyRefused, match="viewing_over"):
-        st.store.look(st.url("").split("/")[2], one, who=st.owner)
+        st.store.look(st.url("").split("/")[2], one, who=st.owner, bearer=bearer)
     st.signed.who = "another owner"
     assert code(view(st)) == (422, "sign_in_again")                                                      # a fresh sign-in of somebody else
 
@@ -149,9 +153,9 @@ def test_no_override_above_a_fixed_limit(world, found, may):  # noqa: F811
     rows = [{"field": "frame", "number": 1, "language": None, "category": cs.SHOWN[c], "level": v} for c, v in found.items()]
     s.keep_verdict("p", "a" * 64, cs.REFUSED, rows)
     if may:
-        assert s.begin_viewing("p", "a" * 64, who="admin", quote="q", version=None)["ends"]
+        assert s.begin_viewing("p", "a" * 64, who="admin", quote="q", version=None, bearer="b")["ends"]
     else:
-        assert refused(lambda: s.begin_viewing("p", "a" * 64, who="admin", quote="q", version=None))[0] == "override_not_allowed"
+        assert refused(lambda: s.begin_viewing("p", "a" * 64, who="admin", quote="q", version=None, bearer="b"))[0] == "override_not_allowed"
 
 
 def test_a_finding_that_is_too_many_to_list_still_counts(world):  # noqa: F811
@@ -165,7 +169,7 @@ def test_what_could_not_be_checked_has_no_override(world):  # noqa: F811
     _, where = refused(lambda: cs.check([cs.Item("look", None, "a kite")], project="p", store=world.store, client=cs.Client(conf, lambda: "t", Azure(broken=(503, b""))), conf=conf))
     assert "item" not in where[0]
     world.store.keep_verdict("p", "c" * 64, cs.UNCHECKED)
-    assert refused(lambda: world.store.begin_viewing("p", "c" * 64, who="admin", quote="q", version=None))[0] == "override_not_allowed"
+    assert refused(lambda: world.store.begin_viewing("p", "c" * 64, who="admin", quote="q", version=None, bearer="b"))[0] == "override_not_allowed"
 
 
 def test_the_gateway_refuses_anything_else():
@@ -204,3 +208,45 @@ def test_a_finding_beside_a_part_that_could_not_be_checked_is_not_releasable_unt
         assert state(st, again=True) == "checking" and st.look()["state"] == "ready"
     got = wish(st).json()
     assert got["state"] == "refused" and len(got["may_release"]) == 1 and got["incomplete"] is False and got["findings"]
+
+
+# ------------------------------------------------------------------ 5.5-V10, round 2 (January 1, 2027)
+def test_only_the_named_admin_looks_and_releases_at_every_step(held, monkeypatch):
+    st = held
+    st.signed.who = st.owner
+    one = view(st).json()["viewing_id"]
+    for other in ("", "x", ws.OWNER_OID.upper() + " ", "00000000-0000-0000-0000-0000000000aa"):           # an owner who is not ADMIN, or nobody is named
+        monkeypatch.setenv("STUDIO_SAFETY_ADMIN", other)
+        assert code(view(st)) == code(st.get(f"film-viewings/{one}/video")) == code(let_go(st, one)) == (422, "override_not_allowed")
+    monkeypatch.setenv("STUDIO_SAFETY_ADMIN", ws.OWNER_OID)
+    assert st.get(f"film-viewings/{one}/video").status_code == 200 == let_go(st, one).status_code
+
+
+def test_another_token_of_the_same_admin_sees_and_releases_nothing(held):
+    st, newer = held, {"Authorization": "Bearer a-newer-token"}
+    st.s.bearers[newer["Authorization"]] = st.signed.who = st.owner
+    one = view(st).json()["viewing_id"]
+    assert code(st.get(f"film-viewings/{one}/video", headers=newer)) == (409, "viewing_over") == code(let_go(st, one, headers=newer))
+    row = next(json.loads(r["doc"]) for k, r in st.store.t.rows.items() if k[1].startswith("viewing:"))
+    assert OWNER_H["Authorization"].split()[1] not in json.dumps(row) and row["bearer"] == routes._bearer(OWNER_H["Authorization"])
+
+
+def test_the_look_breaks_off_when_its_time_is_over(monkeypatch):
+    import asyncio
+    told, went = [], []
+
+    async def parts():
+        for n in range(4):
+            yield n
+
+    def open_():
+        if len(went) >= 2:
+            raise cs.SafetyRefused("viewing_over")
+
+    async def run_it(arrived):
+        async for p in routes._told(parts(), open_, arrived):
+            went.append(p)
+    monkeypatch.setattr(routes, "ASK_AGAIN", 0)
+    with pytest.raises(cs.SafetyRefused):
+        asyncio.run(run_it(lambda: told.append(1)))
+    assert went == [0, 1] and told == []
