@@ -473,3 +473,23 @@ def test_a_report_of_several_lines_that_is_not_right_does_not_count(w, over, why
     w.pace = 0.003
     w.plan["stages"][1]["steps"][0]["watch"]["minutes"] = 200 if None in over.values() else 60      # a missing line is asked for twelve times first
     assert w.run() == 2 and why in w.said and "were not seen" in w.receipt["why"], w.said[-1500:]
+
+
+def test_names_that_powershell_has_a_meaning_of_its_own_for_are_ordinary_names(w):
+    """``keys``, ``values`` and ``count`` may be the name of a part, and may stand in what Azure answers."""
+    w.plan["parts"] = {"keys": w.plan["parts"].pop("voice"), "values": w.plan["parts"].pop("reader"), **w.plan["parts"]}
+    for g in w.plan["stages"]:
+        for s in g["steps"]:
+            s["part"] = {"voice": "keys", "reader": "values"}.get(s["part"], s["part"])
+    for q in w.plan["probes"].values():
+        q["part"] = {"voice": "keys", "reader": "values"}[q["part"]]
+    w.edit(lambda x: x["parts"]["job-voice"]["properties"]["template"]["containers"][0].update(probes=[{"keys": "a", "values": "b", "count": 1}]))
+    assert w.run() == 0 and w.changes == ALL, w.said
+    assert w.load()["parts"]["job-voice"]["properties"]["template"]["containers"][0]["probes"] == [{"keys": "a", "values": "b", "count": 1}]
+
+
+def test_a_change_beside_such_a_name_is_noticed(w):
+    w.edit(lambda x: x["parts"]["job-reader"]["properties"]["template"]["containers"][0].update(odd={"keys": ["same"], "other": 1}))
+    assert w.run("-Stage", "1") == 0
+    w.edit(lambda x: x["parts"]["job-reader"]["properties"]["template"]["containers"][0]["odd"].update(other=2))
+    assert w.go_on() == 2 and "reader is not as" in w.receipt["why"]
