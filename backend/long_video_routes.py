@@ -842,7 +842,7 @@ def _r184_call(fn):
     try:
         return fn()
     except SafetyRefused as refused:
-        raise HTTPException(409 if str(refused) in ("content_held", "content_not_checked") else 422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
+        raise HTTPException(409 if str(refused) in ("content_held", "content_not_checked", "viewing_over") else 422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
     except StudioHeld as error:
         code = str(error)
         raise _problem({"confirm_mismatch": 409, "approval_exists": 409, "lane_fenced": 409,
@@ -966,8 +966,8 @@ async def _r184_cancel(project_id, quote_id, request):
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
-def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes):
-    """R184 owner download: (owner id, verified receipt). The owner is proved from the stored quote's
+def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes, held=False):
+    """R184 owner download: (owner id, verified receipt). ``held``: for the private look of R259 alone. The owner is proved from the stored quote's
     project before any ledger or Blob read, and again after the bytes were verified."""
     import ledger_studio
     from ledger_identity import LedgerConfigError
@@ -979,7 +979,8 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
         try:
             client, _ = _r184_deps()
             final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
-            may_be_seen(project_id, lambda: [final["sha256"]], quote.issued_at)
+            if not held:
+                may_be_seen(project_id, lambda: [final["sha256"]], quote.issued_at)
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None

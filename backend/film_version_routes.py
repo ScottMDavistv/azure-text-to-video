@@ -553,7 +553,10 @@ async def check_film(project_id: UUID, request: Request):
             made, files, source = datetime.fromisoformat(v["endedAt"]), _films_of(v), v["settings"]["one"]["from"] if v["kind"] == "one" else v["id"]
 
         def answer(state, findings=()):
-            return {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+            out = {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
+            if state == "refused" and os.environ.get("STUDIO_SAFETY_OVERRIDE") == "1":          # R259: what ADMIN may look at and release
+                out["may_release"] = [{"item": f[2], "language": f[3]} for f in files if checks.may_be_released(pid, f[2])]
+            return out
         if made < safety.since(os.environ):
             return answer("before")
         seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
