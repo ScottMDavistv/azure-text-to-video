@@ -56,7 +56,7 @@ class MemTable:
     def query_entities(self, query_filter=None, **_):
         partition = query_filter.split("'")[1]
         with self.lock:
-            return [Row(v, self.versions[k]) for k, v in self.rows.items() if k[0] == partition]
+            return [Row(v, self.versions[k], self.times.get(k)) for k, v in self.rows.items() if k[0] == partition]
 
     # -- single writes -------------------------------------------------
     def create_entity(self, entity=None, **options):
