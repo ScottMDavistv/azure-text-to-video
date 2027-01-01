@@ -849,11 +849,14 @@ def smaller_picture(data):
 
 def check_began():
     """Since when finished videos need a check, or None: never. The setting, and without it the date that was kept with the first
-    use: taking all settings away again shows nothing that was held back."""
+    use: taking all settings away again shows nothing that was held back. "Never" needs the table's own answer that no date was
+    kept. Without the table nobody knows, so nothing is shown (V10, round 3)."""
     import content_safety as cs
     began = cs.since(os.environ)
-    if began is not None or not os.environ.get("STUDIO_VERSIONS_TABLE"):
+    if began is not None:
         return began
+    if not os.environ.get("STUDIO_VERSIONS_TABLE"):
+        raise cs.SafetyRefused("safety_unavailable")
     from film_version_routes import _versions_table
     return cs.Store(_versions_table()).kept_date()
 
@@ -875,15 +878,14 @@ def finished_at(quote, committed):
 
 
 def set_aside(key, project_id, seconds, shots, *, films=1, scene=False, write=True):
-    """5.5: before paid work is approved, the most that checking its result can cost is set aside, or the work is refused.
-    Returns what to call when the work is refused for certain: then it counts no longer."""
+    """5.5: before paid work is approved, the most that checking its result can cost is set aside, or the work is refused. It is
+    never given back: no single read proves that another approval of the same work is not still on its way (V10, round 3). The
+    same work uses what was set aside for it when it is approved again."""
     import content_safety as cs
     on = _safety(project_id)
     if on is not None:
         store, _, conf = on
-        if store.set_aside(key, project_id, cs.cost_of_result(conf, seconds, shots, films=films, scene=scene), conf, write=write):
-            return lambda: store.put_back(key, project_id)
-    return lambda: None
+        store.set_aside(key, project_id, cs.cost_of_result(conf, seconds, shots, films=films, scene=scene), conf, write=write)
 
 
 def closed_while_checked():
@@ -1026,7 +1028,7 @@ async def _r184_approve(project_id, quote_id, request):
                 raise
             return before
         _safe_quote(project_id, quote)
-        put_back = set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
+        set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
         import reference_images
         import film_segments
@@ -1038,12 +1040,6 @@ async def _r184_approve(project_id, quote_id, request):
                   _reference_container() if pictures else nullcontext() as images):
                 return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
                                              owner_token=token, container=container, images=images)
-        except ledger_studio.StudioHeld as held:
-            if str(held) in ("confirm_mismatch", "lane_fenced", "quote_expired"):      # this press approved nothing, for certain;
-                there = client.read("approval", {"key": "approval:" + quote.quote_id})      # and another one that ran beside it did not either
-                if (there.kind, there.code) == ("refused", "not_found"):
-                    put_back()
-            raise
         except reference_images.ReferenceRefused as refused:                 # not set up: nothing was asked for
             raise _image_problem(refused) from None
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)

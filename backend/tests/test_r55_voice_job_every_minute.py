@@ -7,7 +7,7 @@ there, the fixture puts them in.
 import json
 import sys
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -314,21 +314,75 @@ def test_the_ceiling_is_the_one_that_was_allowed(monkeypatch):
     assert vs.SWITCH == ft.SETTING and vs.RUN_SECONDS == fv.RUN_SECONDS
 
 
-def test_real_runs_are_compared_and_one_without_an_end_proves_nothing(tmp_path, capsys, monkeypatch):
-    def r(name, a, b):
-        return {"name": name, "start": f"2027-01-13T10:{a:02d}:00+00:00", "end": b and f"2027-01-13T10:{b:02d}:00Z"}
-    assert vs.overlaps([r("b", 5, 9), r("a", 0, 5)]) == []
-    assert vs.overlaps([r("a", 0, 30), r("b", 5, 6), r("c", 20, 21)]) == [("a", "b"), ("a", "c")]
-    for odd in ([r("a", 0, None)], [r("a", 5, 1)], [r("a", 0, 1), r("a", 2, 3)], [{"name": "a"}]):
-        with pytest.raises(ValueError):
-            vs.overlaps(odd)
-    busy = [{"name": f"r{n}", "start": f"2027-01-13T{n // 4:02d}:{n % 4 * 15:02d}:00Z", "end": f"2027-01-13T{n // 4:02d}:{n % 4 * 15 + 14:02d}:59Z"} for n in range(96)]
-    assert vs.overlaps(busy) == [] and 517 < vs.dear(busy)["2027-01-13"] < 519                       # a whole day without a pause
-    with monkeypatch.context() as m:
-        m.setattr(vs, "CEILING_CENTS", 500)
-        (tmp_path / "busy.json").write_text(json.dumps(busy))
-        assert vs.main(["apart", str(tmp_path / "busy.json")]) == 2 and "cost 5.1" in capsys.readouterr().out
-    for name, doc, code in (("apart", [r("a", 0, 30), r("b", 5, 6)], 2), ("apart", [r("a", 0, None)], 2), ("plan", live(), 0), ("check", live(), 2), ("back", live(), 2)):
-        path = tmp_path / "in.json"
-        path.write_text(json.dumps(doc))
-        assert vs.main([name, str(path)]) == code and json.loads(capsys.readouterr().out)["ok"] is (code == 0)
+def r(name, start, minutes=1.0):
+    return {"name": name, "status": "Succeeded" if minutes is not None else "Running", "start": start.isoformat(), "end": (start + timedelta(minutes=minutes)).isoformat() if minutes is not None else None}
+
+
+def look(at, runs, logged=None):
+    return {"at": at.isoformat(), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
+
+
+DAY = datetime(2027, 1, 13, tzinfo=timezone.utc)
+EARLY, END = r("early", DAY - timedelta(hours=1)), DAY + timedelta(days=1, minutes=1)
+
+
+def test_one_run_at_a_time_known_whole_and_within_the_limit_is_ok(tmp_path, capsys):
+    busy = [r(f"r{n:02d}", DAY + timedelta(minutes=15 * n), 14.9) for n in range(96)]
+    got = vs.verdict([look(END, [EARLY, *busy])], END)
+    assert got["verdict"] == "OK" and 510 < got["last24h"] < 519 and 510 < got["days"]["2027-01-13"] < 519 and got["days"]["2027-01-12"] is None
+    (tmp_path / "look-1.json").write_text(json.dumps(look(END, [EARLY, *busy])))
+    assert vs.main(["watch", str(tmp_path)], END) == 0 and json.loads(capsys.readouterr().out)["verdict"] == "OK"
+    for name, doc, code in (("plan", live(), 0), ("check", live(), 2), ("back", live(), 2)):
+        (tmp_path / "in.json").write_text(json.dumps(doc))
+        assert vs.main([name, str(tmp_path / "in.json")]) == code and json.loads(capsys.readouterr().out)["ok"] is (code == 0)
+
+
+@pytest.mark.parametrize("looks,why", [
+    ([], "no look"), ([look(END, [])], "without any run"), ([look(END, [EARLY, EARLY])], "listed twice"), ([look(END, [EARLY, r("a", DAY, None)])], "no proven end"),
+    ([look(END - timedelta(hours=2), [EARLY])], "last look"), ([look(END, [EARLY], ["early-abc12", "hidden-abc12"])], "in no list"), ([look(END, [r("a", DAY + timedelta(hours=3))])], "only since"),
+    ([look(DAY, [EARLY]), look(END, [r("z", DAY + timedelta(hours=20))])], "only since"), ([{"at": "x"}], "")])
+def test_what_is_not_known_is_hold_and_never_ok(looks, why):
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == "HOLD" and got["last24h"] is None and why in " ".join(got["why"]), got
+
+
+def test_files_that_are_missing_or_broken_are_hold(tmp_path, capsys):
+    assert vs.main(["watch", str(tmp_path)], END) == 2
+    (tmp_path / "look-1.json").write_text("{")
+    assert vs.main(["watch", str(tmp_path)], END) == 2 and "OK" not in capsys.readouterr().out
+
+
+def test_a_list_that_azure_cut_off_never_counts_as_a_whole_day():
+    """101 runs in one day, and Azure's list holds the last hundred."""
+    runs = [EARLY] + [r(f"r{n:03d}", DAY + timedelta(minutes=14 * n)) for n in range(101)]
+    whole, cut = vs.verdict([look(END, runs)], END), vs.verdict([look(END, runs[-100:])], END)
+    assert whole["verdict"] == "OK" and whole["days"]["2027-01-13"] > 0
+    assert cut["days"]["2027-01-13"] is None                                                             # one is missing, and so is the day
+    early = look(DAY + timedelta(hours=12), [x for x in runs if x["start"] < (DAY + timedelta(hours=12)).isoformat()])
+    assert vs.verdict([early, look(END, runs[-100:])], END) == whole                                      # two looks that hold on to each other show it whole
+    gap = vs.verdict([look(DAY, runs[:1]), look(END, runs[-50:])], END)
+    assert gap["verdict"] == "HOLD" and gap["days"].get("2027-01-13") is None                             # a gap stays a gap
+    with pytest.raises(ValueError, match="changed between"):
+        vs.joined([early, look(END, [{**x, "end": END.isoformat()} if x["name"] == "r010" else x for x in runs])])
+
+
+def test_a_run_across_midnight_counts_on_each_day_with_its_own_part():
+    one = [EARLY, r("a", DAY + timedelta(hours=23, minutes=50), 30)]
+    first = vs.cost(one[1:], DAY, DAY + timedelta(days=1)), vs.cost(one[1:], DAY + timedelta(days=1), DAY + timedelta(days=2))
+    assert first == (pytest.approx(600 * vs.second() / 10_000), pytest.approx(1200 * vs.second() / 10_000))
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_too_dear_or_two_at_once_is_back_even_when_not_everything_is_known(gap):
+    base = [] if gap else [EARLY]
+    two = vs.verdict([look(END, [*base, r("a", DAY + timedelta(hours=1), 30), r("b", DAY + timedelta(hours=1, minutes=5))])], END)
+    assert two["verdict"] == "BACK" and "a and b ran at the same time" in two["why"]
+    both = vs.verdict([look(END, [*base, r("a", END - timedelta(minutes=3), None), r("b", END - timedelta(minutes=1), None)])], END)
+    assert both["verdict"] == "BACK"
+    dear = vs.verdict([look(END, [*base, r("long", DAY + timedelta(minutes=1), 24 * 60 - 2)])], END)
+    assert dear["verdict"] in ("OK", "HOLD") and dear["verdict"] == ("HOLD" if gap else "OK")              # $5.18 is within the limit
+    keep, vs.CEILING_CENTS = vs.CEILING_CENTS, 500
+    try:
+        assert vs.verdict([look(END, [*base, r("long", DAY + timedelta(minutes=1), 24 * 60 - 2)])], END)["verdict"] == "BACK"
+    finally:
+        vs.CEILING_CENTS = keep

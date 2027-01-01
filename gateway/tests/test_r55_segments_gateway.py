@@ -12,7 +12,7 @@ CLIP = {"position": 2, "duration_s": 10, "state": "saved", "size_bytes": 9, "sha
 BINNED, LOST = {**CLIP, "state": "binned"}, {**CLIP, "state": "not_saved", "size_bytes": None, "sha256": None, "saved_at": None}
 LIST = {"left_out": 0, "project_id": PROJECT, "as_of": AT, "bytes": 9, "videos": [{"quote_id": QUOTE, "approved_at": AT, "clips": 2, "binned": 0, "bytes": 9, "newest_at": None}]}
 USES = {"quote_id": QUOTE, "position": 2, "used_by": [{"quote_id": QUOTE, "finished_at": AT}], "in_use": False, "confirm": "a" * 64}
-READS = [("", LIST), ("", {**LIST, "no_files": True}), (f"/{QUOTE}", {"quote_id": QUOTE, "as_of": AT, "clips": [{**LOST, "position": 1}, CLIP]}), (f"/{QUOTE}/2/uses", USES)]
+READS = [("", LIST), ("", {**LIST, "no_files": True}), ("", {**LIST, "ledger_cut": True}), (f"/{QUOTE}", {"quote_id": QUOTE, "as_of": AT, "clips": [{**LOST, "position": 1}, CLIP]}), (f"/{QUOTE}/2/uses", USES)]
 WRITES = [(f"/{QUOTE}/2/bin", {"confirm": "a" * 64}, {"quote_id": QUOTE, "clip": BINNED}), (f"/{QUOTE}/2/back", None, {"quote_id": QUOTE, "clip": CLIP})]
 
 

@@ -6,15 +6,26 @@ The rollout script reads, asks here, writes, reads back and asks here again. Not
   python tools/rollout/voice_job_schedule.py plan  job.json      the change, as a PATCH body
   python tools/rollout/voice_job_schedule.py back  job.json      the way back: every 300 seconds again, nothing else
   python tools/rollout/voice_job_schedule.py check job.json      is the new schedule in place, and only that
-  python tools/rollout/voice_job_schedule.py apart runs.json     no two of these runs overlap, and no day cost more than allowed
-Exit 0 = yes, 2 = no; the reasons are printed.
+  python tools/rollout/voice_job_schedule.py watch <folder>      what the real runs say: OK, HOLD or BACK
+Exit 0 = yes or OK, 2 = no or HOLD, 3 = BACK; the reasons are printed.
+
+``watch`` reads the files that ``deploy/r55/voice_job.ps1 -Look`` writes, one every half hour while the job looks every minute.
+  BACK   two runs at once, or a UTC day or the last 24 hours cost more than ADMIN allowed, even if only a part of them is known.
+         Then the job goes back to 300 seconds: ``voice_job.ps1 -Back``.
+  HOLD   the last 24 hours are not known without a gap: no list, an empty or a cut-off one, a gap between two lists, a run without an
+         end, a run that only the lasting log names, or no fresh look. Nothing is called within the limit then. If the next look does
+         not clear it, the job goes back to 300 seconds as well.
+  OK     the last 24 hours are known whole, one run at a time, within the limit.
+Azure's list ends after about a hundred runs and has hidden new ones before. So each look also asks the lasting log which runs wrote
+there, and a look reaches back only to its oldest run. The sum is our own count at the list price, not Azure's bill.
 
 Why more than one number changes: Azure's queue rule counts hidden messages too unless told otherwise. A message that waits
 (after a Stop, or for a later try) would then start the job every minute for nothing.
 """
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 BEFORE, AFTER = 300, 60
 SWITCH = "STUDIO_FINISHING_ONE_AT_A_TIME"                       # backend/finishing_turn.py
@@ -22,6 +33,7 @@ RUN_SECONDS, CPU, MEMORY = 900, 2, "4Gi"
 # Azure's list price for Container Apps, East US, active use: as in the design, section 3 C. Micro-dollars.
 CPU_SECOND, GIB_SECOND = 24, 3
 CEILING_CENTS = 1100                                            # ADMIN, Jan 1, 2027: $11 a day for a fault, in place of $5.18
+FRESH = timedelta(hours=1)                                      # a look is made every half hour
 USELESS_SECONDS = 60                                            # a start that finds the turn taken; measured at the install
 
 
@@ -33,7 +45,7 @@ def second():
 def cents_a_day(seconds=AFTER):
     """The likely fault: one run without a pause, and at every look one more start that ends at once. It is an estimate and no
     bound: Azure promises nowhere that there are no more starts. If every start hung until its limit, 60 s could cost $77.76 a
-    day, 300 s $15.55. ADMIN knew this when he decided. So the real runs are added up after the install (``apart``)."""
+    day, 300 s $15.55. ADMIN knew this when he decided. So the real runs are added up, always (``watch``)."""
     return 86_400 * second() * (1 + USELESS_SECONDS / seconds) / 10_000
 
 
@@ -92,11 +104,15 @@ def back(job):
     return (None, bad) if bad else (_patch(job, BEFORE), [])
 
 
+def _at(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
 def overlaps(runs):
     """Pairs of runs that were there at the same time. A run without an end is refused: nothing is known about it."""
     spans = []
     for r in runs:
-        begin, end = (datetime.fromisoformat(r[k].replace("Z", "+00:00")) if isinstance(r.get(k), str) and r[k] else None for k in ("start", "end"))
+        begin, end = (_at(r[k]) if isinstance(r.get(k), str) and r[k] else None for k in ("start", "end"))
         if not r.get("name") or begin is None or end is None or end < begin:
             raise ValueError(f"run {r.get('name')!r} has no proven time")
         spans.append((begin, end, r["name"]))
@@ -111,29 +127,86 @@ def overlaps(runs):
     return bad
 
 
-def dear(runs):
-    """{day in UTC: cents} of the runs of each day, every start from its beginning to its end. Call ``overlaps`` first."""
-    days = {}
-    for r in runs:
-        begin, end = (datetime.fromisoformat(r[k].replace("Z", "+00:00")) for k in ("start", "end"))
-        day = begin.astimezone(timezone.utc).date().isoformat()
-        days[day] = days.get(day, 0) + (end - begin).total_seconds() * second() / 10_000
-    return days
+def cost(runs, since, until):
+    """Cents of what ran between the two moments. A run across a border counts on each side with its own part."""
+    return sum(max(0.0, (min(_at(r["end"]), until) - max(_at(r["start"]), since)).total_seconds()) for r in runs) * second() / 10_000
 
 
-def main(argv):
-    if len(argv) != 2 or argv[0] not in ("plan", "back", "check", "apart"):
+def joined(looks):
+    """(runs, since): all runs of the looks, and from when on they are known without a gap. Refuses what does not fit together."""
+    runs, since = {}, None
+    for look in sorted(looks, key=lambda x: _at(x["at"])):
+        now = {}
+        for r in look["runs"]:
+            if r["name"] in now:
+                raise ValueError("a run is listed twice")
+            now[r["name"]] = r
+            was = runs.get(r["name"])
+            if was and (_at(was["start"]) != _at(r["start"]) or was.get("end") and was["end"] != r.get("end")):
+                raise ValueError(f"run {r['name']} changed between two looks")
+        if not now:
+            raise ValueError("a look without any run shows no time at all")
+        if since is None or not set(now) & set(runs):              # nothing ties it to the looks before: what was between them is unknown
+            since = min(_at(r["start"]) for r in now.values())
+        runs.update(now)
+    return list(runs.values()), since
+
+
+def verdict(looks, now):
+    """{"verdict", "why", "last24h", "days"}; amounts in cents, None: not known whole."""
+    hold, back, out = [], [], {"last24h": None, "days": {}}
+    try:
+        if not looks:
+            raise ValueError("there is no look at the runs")
+        runs, since = joined(looks)
+        until = max(_at(x["at"]) for x in looks)
+        if not timedelta(0) <= now - until <= FRESH:
+            hold.append(f"the last look is from {until.isoformat()}")
+        names = {r["name"] for r in runs}
+        unseen = sorted({g for x in looks for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
+        if unseen:
+            hold.append(f"{len(unseen)} runs are in the lasting log and in no list, the first {unseen[0]}")
+        done = [r for r in runs if r.get("end")]
+        begun = [r for r in runs if not r.get("end")]
+        if any(_at(r["start"]) < until - timedelta(seconds=2 * RUN_SECONDS) for r in begun):
+            hold.append("a run has no proven end")
+        back += [f"{a} and {b} ran at the same time" for a, b in overlaps(done)]
+        if len(begun) > 1:
+            back.append("two runs are at work at the same time")
+        day = datetime(since.year, since.month, since.day, tzinfo=timezone.utc)
+        while day <= until:
+            end, cents = day + timedelta(days=1), cost(done, day, day + timedelta(days=1))
+            out["days"][day.date().isoformat()] = cents if since < day and end <= until and not unseen and not any(_at(r["start"]) < end for r in begun) else None
+            if cents > CEILING_CENTS:
+                back.append(f"{day.date()} cost {cents / 100:.2f} dollars")
+            day = end
+        cents = cost(done, until - timedelta(days=1), until)
+        if cents > CEILING_CENTS:
+            back.append(f"the last 24 hours cost {cents / 100:.2f} dollars")
+        if since >= until - timedelta(days=1):
+            hold.append(f"the runs are known without a gap only since {since.isoformat()}")
+        elif not hold:
+            out["last24h"] = cents
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        hold.append(str(exc) or "the looks cannot be understood")
+    return {"verdict": "BACK" if back else "HOLD" if hold else "OK", "why": back + hold, **out}
+
+
+def main(argv, now=None):
+    if len(argv) != 2 or argv[0] not in ("plan", "back", "check", "watch"):
         print(__doc__)
         return 2
+    if argv[0] == "watch":
+        try:
+            looks = [json.loads(p.read_text(encoding="utf-8-sig")) for p in sorted(Path(argv[1]).glob("look-*.json"))]
+        except (OSError, ValueError):
+            looks = [None]
+        got = verdict(looks, now or datetime.now(timezone.utc))
+        print(json.dumps(got, indent=1))
+        return {"OK": 0, "HOLD": 2, "BACK": 3}[got["verdict"]]
     with open(argv[1], encoding="utf-8-sig") as f:
         doc = json.load(f)
-    if argv[0] == "apart":
-        try:
-            change, bad = None, [f"{a} and {b} ran at the same time" for a, b in overlaps(doc)] + [f"{day} cost {c / 100:.2f} dollars" for day, c in dear(doc).items() if c > CEILING_CENTS]
-        except ValueError as exc:
-            change, bad = None, [str(exc)]
-    else:
-        change, bad = {"plan": plan, "back": back}[argv[0]](doc) if argv[0] != "check" else (None, problems(doc, AFTER))
+    change, bad = {"plan": plan, "back": back}[argv[0]](doc) if argv[0] != "check" else (None, problems(doc, AFTER))
     print(json.dumps({"ok": not bad, "problems": bad, **({"change": change} if change else {})}, indent=1))
     return 2 if bad else 0
 

@@ -68,6 +68,7 @@ def main():
             picture(page, "31-being-checked")
             expect(player.get_by_role("button", name="Play")).to_be_visible(timeout=120000)
             expect(player).to_contain_text("Something that shows only in between can be missed.")                # ADMIN, Jan 1, 2027: Studio says how it looks
+            expect(player).to_contain_text("quiet or unclear speech can be missed too.")                          # and how it listens
             expect(page.get_by_role("button", name="Download video")).to_be_enabled()
             player.get_by_role("button", name="Play").click()
             page.wait_for_function("document.querySelector('video')?.readyState >= 1", timeout=30000)

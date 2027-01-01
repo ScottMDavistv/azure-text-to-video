@@ -33,9 +33,7 @@ class Real(World):
             v["STUDIO_URL"] = url
         if "PAGE_SHA256" in v:
             v["PAGE_SHA256"] = base.sha256(b"page").hexdigest()
-        if "API_REVISION_IS" in v:
-            v["API_REVISION_IS"] = "ca-textvideo-api-v44-pilot--old"
-        self.sealed = sp.seal(raw, v, root=ROOT / "deploy/r55", job=JOB, leave_out=leave_out)
+        self.sealed = sp.seal(raw, v, root=ROOT / "deploy/r55", leave_out=leave_out)
         self.plan = json.loads(self.sealed)
         parts = {}
         for k, p in self.plan["parts"].items():
@@ -47,12 +45,14 @@ class Real(World):
                 doc["properties"]["configuration"]["activeRevisionsMode"] = "Single"
             if k == "voice":
                 doc["properties"]["configuration"] = json.loads(json.dumps(JOB["properties"]["configuration"]))
+                box["env"] = [dict(e) for e in p["start"]["properties"]["template"]["containers"][0]["env"]] + box["env"]
             if k in SCHEDULED:
                 doc.update(every=40, report=SCHEDULED[k])
             if k == "reader":
                 doc.update(every=40, report={"generation": 0})
             parts[p["name"]] = doc
-        reports = {}
+            p["start"] = base.as_it_is(doc)
+        reports = {"'check': 'starts'": {"pass": True}}
         for name, q in self.plan["probes"].items():
             said = {**nested(q["equals"]), **{k: 5 for k in q["keep"]}}
             reports[q["command"][3] if name.startswith("api") else f"rehearsal-{name}"] = said
