@@ -25,13 +25,13 @@ function row(w) {
 }
 
 export function readWork(v, projectId) {
-  need(keys(v, ['project_id', 'as_of', 'work']) && v.project_id === projectId && time(v.as_of) && Array.isArray(v.work) && v.work.length <= 200)
-  return v.work.map(w => { need(keys(w, ROW)); return row(w) })
+  need(keys(v, ['project_id', 'as_of', 'work', 'complete']) && typeof v.complete === 'boolean' && v.project_id === projectId && time(v.as_of) && Array.isArray(v.work) && v.work.length <= 200)
+  return { complete: v.complete, work: v.work.map(w => { need(keys(w, ROW)); return row(w) }) }
 }
 
 export function readOneWork(v, projectId, workId) {
   need(keys(v, ['project_id', 'as_of', 'plan', 'tries', 'results', 'steps', 'once', ...ROW, ...MONEY]) && v.project_id === projectId && v.work_id === workId && time(v.as_of)
-    && typeof v.plan === 'string' && /^[0-9a-f]{64}$/.test(v.plan) && count(v.tries) && [0, 1].includes(v.results) && typeof v.once === 'boolean'
+    && typeof v.plan === 'string' && /^[0-9a-f]{64}$/.test(v.plan) && count(v.tries) && [0, 1].includes(v.results) && ['none', 'once', 'more', 'unknown'].includes(v.once)
     && nano(v.held_nano) && nano(v.booked_nano) && (v.kind === 'render' ? nano(v.billed_nano) : v.billed_nano === null) && Array.isArray(v.steps) && v.steps.length <= 256
     && v.steps.every((s, i) => keys(s, ['position', 'tries', 'sendings', 'requests', 'state', ...MONEY]) && s.position === i + 1 && count(s.tries) && count(s.sendings)
       && has(MONEY_WORDS, s.state) && MONEY.every(k => nano(s[k])) && Array.isArray(s.requests) && s.requests.every(r => typeof r === 'string' && /^[A-Za-z0-9_-]{6}$/.test(r))))
@@ -42,7 +42,9 @@ export function readOneWork(v, projectId, workId) {
 
 /** What may be said about doing it only once. Said only from what was read. */
 export function onceText(w) {
-  if (!w.once) return 'A shot has more than one sending or request. Look at it before you build again.'
+  if (w.once === 'unknown') return 'The records do not show how often each shot was sent. Look at it before you build again.'
+  if (w.kind === 'render' && w.once === 'more') return 'A shot has more than one sending or request. Look at it before you build again.'
+  if (w.kind === 'render' && w.once === 'none') return 'Nothing was sent to Fal.'
   if (w.kind === 'render') return w.results ? 'Each shot was sent to Fal once, and there is one finished video.' : 'No shot was sent to Fal more than once.'
   return w.tries > 1 ? `It was started ${w.tries} times, and each start counts. ${w.results ? 'There is one result.' : 'There is no result yet.'}`
     : w.results ? 'It was started once, and there is one result.' : w.tries ? 'It was started once.' : 'It has not been started yet.'

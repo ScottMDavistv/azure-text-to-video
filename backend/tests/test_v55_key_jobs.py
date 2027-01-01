@@ -92,8 +92,7 @@ def test_a_job_reads_exactly_the_version_the_ledger_names(w):           # noqa: 
     assert _config(proof, "collector")[2] == ((ENTRIES["billing"], NEW), (ENTRIES["requests"], V["requests"]))
     with pytest.raises(jobs.KeyVersionUnknown):                         # the vault holds another key than the recorded one
         jobs.begin_use(client, "billing", NEW, "other:x", proof=True)
-    uid = w.use("billing")
-    w.full_run()
+    uid = w.full_run(proof="billing")
     assert jobs.tell_proof(client, uid, True) == "active"
     assert jobs.key_env(client, ids, ("billing",))["STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION"] == NEW
 

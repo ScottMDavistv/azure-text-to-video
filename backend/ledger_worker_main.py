@@ -411,6 +411,12 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
         result = attest_render_main(client, lane, env["LEDGER_ATTEST_CHALLENGE"], read_fal_key, env)
         out.write(json.dumps({"lane": lane, "attest": result}, sort_keys=True) + "\n")
         return 0 if result == "attested" else 2
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0" and may_send:
+        try:
+            fal_key_jobs.lane_loaded(client, env, read_fal_key)
+        except Exception as no:                                    # the vault, the ledger, or another key: nothing is sent
+            out.write(json.dumps({"lane": lane, "refused": "not the recorded key" if type(no) is fal_key_jobs.KeyVersionUnknown else "key not confirmed"}) + "\n")
+            return 5
     if source is None and may_send:
         source = _production_source(env, lane)
     attested = attest_open_check(client, lane, read_fal_key, env)

@@ -1351,7 +1351,7 @@ class Ledger:
         fence = acct.get("keyFence") or ""
         if fence.startswith("activate:"):                # the new render key must be the activated one, and no other
             act = self._activation(acct)
-            if act is not None and act.get("state") == "active" and act["vaultVersion"] == fence[9:]:
+            if act is not None and act.get("state") == "active" and f"{act['vaultVersion']}:{act['keyIdFp']}" == fence[9:]:
                 return
         if fence:
             from ledger_key_names import RESUME_HELD             # this refusal belongs to the keys' own part of the protocol

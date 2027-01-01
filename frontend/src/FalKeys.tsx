@@ -198,7 +198,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
           <tbody>{PURPOSES.map(p => keys.get(p)).filter((k): k is FalKey => !!k).map(k => <tr key={k.purpose}>
             <th scope="row"><strong>{KEYS[k.purpose].name}</strong><span className="muted">{KEYS[k.purpose].about}</span></th>
             <td className="fal-keys-state">{stateWords(k)}{k.purpose === 'render' && k.program && !k.program.rulesInForce && <span className="muted">The approved rules have changed since it was turned on.</span>}</td>
-            <td data-label="Ends in Fal: ">{day(k.expiresAt)}<span className="muted">{k.warn ? <strong>{k.daysLeft === 0 ? 'Ends today or has ended' : `${k.daysLeft} days left. Replace it now.`}</strong> : `${k.daysLeft} days left`}</span></td>
+            <td data-label="Ends in Fal: ">{day(k.expiresAt)}<span className="muted">{k.warn ? <strong>{k.daysLeft === 0 ? 'Ends today or has ended' : `${k.daysLeft} days left. Replace it now.`}</strong> : `${k.daysLeft} days left`}{day(k.usableUntil) !== day(k.expiresAt) && <> Usable here until {day(k.usableUntil)}.</>}</span></td>
             <td data-label="Last change: ">{k.replacedAt ? <>{at(k.replacedAt)}<span className="muted">by {k.savedBy}</span></> : 'Before this page'}{k.checkedAt && <span className="muted">Checked in Fal’s list {at(k.checkedAt)}</span>}{k.seenAt && <span className="muted">Seen at work {at(k.seenAt)}</span>}</td>
             <td><span className="studio-actions">
               {k.state === 'waiting_for_activation' && <button type="button" className="primary" disabled={working} onClick={() => { begin(); void turnOn() }}>Continue</button>}

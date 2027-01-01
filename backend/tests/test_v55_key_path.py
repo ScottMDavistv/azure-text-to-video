@@ -24,6 +24,7 @@ from ledger_client import COMMITTED, REFUSED, LedgerClient
 from ledger_key_names import ENTRIES, KEY_COMMANDS, KEY_READS, ROLE_KEYS
 from ledger_key_writer import switched_on
 from ledger_writer_service import WriterConfig, create_app
+from provider_errors import classify_http_status
 from test_r184_protocol_v3 import H
 from test_v55_key_service import KEY, FP, URL, Secrets, packet
 from test_v55_key_versions import OWNER, V, World
@@ -206,10 +207,11 @@ def reader_run(p, source, *, said=None, code=0, post=None, listing=None, keys=No
         real = jobs.begin_use
         p.monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof: _as_recorded(real, client, purpose, version, held[version], proof))
     if source.ok and source.read == "read" and not said:
-        source.publish = p.w.full_run
+        source.publish = lambda: p.w.full_run(claimed=True)
 
     def run(*, env, connect, out, source, state):
         used.update(env)
+        p.w.take_over()                                                       # the real job takes its claim before it reads any key
         try:
             list(source.rows())
         except RuntimeError:
@@ -408,9 +410,18 @@ def test_a_conflict_in_the_ledger_is_not_called_a_wrong_key(p, monkeypatch):
 
 
 # ---------------------------------------------------------------- the clip-saving job
-def clips(p, shots, monkeypatch, key=None, work=lambda: None):
+def clips(p, shots, monkeypatch, key=None, work=lambda: None, fal_says=None):
     monkeypatch.setattr(ledger_adopter_main, "validate_settings", lambda env: None)
-    monkeypatch.setattr(ledger_adopter_main, "tick", lambda *a, **k: work() or (0, {"approval": "a1", "shots": shots} if shots else {"idle": True}))
+
+    def fal_status(url):
+        raise classify_http_status(fal_says)
+
+    def tick(client, fal, *a, **k):
+        if fal_says:
+            with pytest.raises(Exception):
+                fal.client.status("x")
+        return work() or (0, {"approval": "a1", "shots": shots} if shots else {"idle": True})
+    monkeypatch.setattr(ledger_adopter_main, "tick", tick)
     monkeypatch.setattr(jobs, "after_work", lambda client, env, listing=None: None)
     seen, out = {}, io.StringIO()
 
@@ -418,7 +429,7 @@ def clips(p, shots, monkeypatch, key=None, work=lambda: None):
         seen.update(env)
         slot = p.w.slot("clip")
         kid = key or next(part["keyIdFp"] for part in slot.values() if part and part["version"] == env["STUDIO_FAL_ADOPTER_SECRET_VERSION"])
-        return {"fal": SimpleNamespace(client=SimpleNamespace(api_key=kid)), "container": None, "load": None, "validate": None}
+        return {"fal": SimpleNamespace(client=SimpleNamespace(api_key=kid, status=fal_status)), "container": None, "load": None, "validate": None}
     monkeypatch.setattr(ledger_adopter_main, "_production", deps)
     if key is None:                                                           # the vault's key is the recorded one
         real = jobs.begin_use
@@ -442,7 +453,9 @@ def test_the_first_saved_clip_proves_the_clip_key(p, monkeypatch):
 def test_two_clips_that_cannot_be_read_bring_the_old_clip_key_back(p, monkeypatch):
     p.save("clip")
     bad = [{"state": "held", "detail": "adopter_unverified"}]
-    assert clips(p, bad, monkeypatch)[2] == {"proof": "candidate"} and clips(p, bad, monkeypatch)[2] == {"proof": "discarded"}
+    for other in (None, 404, 422, 500, 504):                                  # a bad file, or a Fal that is down, is no word against the key
+        assert clips(p, bad, monkeypatch, fal_says=other)[2] == {}
+    assert clips(p, bad, monkeypatch, fal_says=401)[2] == {"proof": "candidate"} and clips(p, bad, monkeypatch, fal_says=403)[2] == {"proof": "discarded"}
     assert clips(p, [], monkeypatch)[1] == V["clip"]
 
 
@@ -482,3 +495,38 @@ def test_the_writer_logs_every_key_command_without_what_was_sent(p, monkeypatch,
     assert p.discard("billing", "0" * 32).code == "key_version_changed"
     assert ("no_write", "key_version_changed") in [(f.get("outcome"), f.get("reason")) for e, f in told if e == "writer_command"]
     assert FP not in str(told) and KEY not in str(told)
+
+
+# ---------------------------------------------------------------- WorkSpace, V11 round 2
+def test_every_run_compares_the_loaded_key_also_right_after_a_good_one(p, monkeypatch):
+    assert reader_run(p, Source())[0] == 0                                       # seen a moment ago, so nothing is written again
+    assert p.client(ROLE_COLLECT).read("key_version", {"purpose": "billing", "use": "work"}).result["seen"] is True
+    monkeypatch.undo()
+    told = reader_run(p, Source(), keys=("another:x", "another:x"))[2]
+    assert told["key"] == "not_the_recorded_one"
+    assert next(k for k in p.client(ROLE_API).read("key_status").result["keys"] if k["purpose"] == "billing")["state"] == "wrong_key"
+
+
+def test_the_balance_reader_keeps_its_time_limit(p):
+    from ledger_jobs_main import _source_rows
+    seen = []
+
+    class Timed(Source):
+        def rows(self, epoch, next_gen, deadline=None):
+            seen.append(deadline)
+            return []
+    jobs.balance_reader_main({"LEDGER_KEY_VERSIONS": "1"}, connect=lambda env: p.client(ROLE_COLLECT), out=io.StringIO(), listing=lambda entry: [],
+                             production=lambda env: {"source": Timed(), "state": None},
+                             run=lambda *, env, connect, out, source, state: len(list(_source_rows(source, 1, 1, 7))) + 2)
+    assert seen == [7]
+
+
+def test_the_rendering_job_shows_its_key_to_the_ledger_before_it_sends(p):
+    client = p.client(ROLE_DISPATCH["long-video"])
+    env = {"STUDIO_FAL_RENDER_SECRET_VERSION": V["render"]}
+    p.w.use("render", version=V["render"], fp=H("r"), proof=False)
+    jobs.lane_loaded(client, env, lambda: pytest.fail("seen today, so not loaded again"))
+    p.w.clock.step(hours=25)
+    with pytest.raises(jobs.KeyVersionUnknown):
+        jobs.lane_loaded(client, env, lambda: "another:x")
+    assert next(k for k in p.client(ROLE_API).read("key_status").result["keys"] if k["purpose"] == "render")["state"] == "wrong_key"

@@ -27,6 +27,8 @@ KEY_COMMANDS = {   # name: (roles, needs ADMIN's token, required, optional, the 
     "record_key_notice": ((ROLE_KEYS, _COLLECT), False, {"notice": "str"}, {}, {"said": "true"}),
     "record_key_check": ((_COLLECT,), False, {"check_id": "str", "found": "bool", "key_list_digest": "sha256"},
                          {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
+    "key_check_first": ((_COLLECT,), False, {}, {}, {"checkId": "str?"}),
+    "key_switch_off_begin": ((ROLE_KEYS,), False, {"purpose": "str", "version": "str"}, {}, {"go": "true"}),
     "record_key_refused": ((_COLLECT,), False, {"version": "str"}, {}, {"noted": "true"}),
     "record_key_self": ((_COLLECT,), False, {"use_id": "str", "found": "bool", "key_list_digest": "sha256"},
                         {"team_fp": "str", "key_id_fp": "sha256", "effective": "object"}, {"state": "enum:passed|refused"}),
@@ -58,7 +60,7 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
 }
 NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close")      # the writer passes the claims of ADMIN's own token
 KEY_REFUSALS = (
-    "keys_started", "keys_not_started", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished",
+    "keys_started", "keys_not_started", "keys_not_adopted", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished",
     "key_version_changed", "key_version_missing", "key_save_held", "key_save_open", "key_in_use", "sign_in_used", "sign_in_wrong_account",
     "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
     "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing")

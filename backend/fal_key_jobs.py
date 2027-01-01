@@ -76,10 +76,15 @@ def begin_use(client, purpose, version, key, *, proof):
     return o.result["useId"]
 
 
-def _not_seen(client, purpose):
-    """Whether the ledger has no fresh word of a job about the key in use. Asked first, so that not every run writes."""
+def confirm_loaded(client, purpose, version, key):
+    """Every run, before a loaded key is used: it is compared with the ledger's record. Only what Studio shows is written once a
+    day; a key that differs is always told, and stops the job. No answer of the ledger stops it too."""
     got = client.read("key_version", {"purpose": purpose, "use": "work"})
-    return got.kind == COMMITTED and got.result["seen"] is not True
+    if got.kind != COMMITTED:
+        raise KeyNotTold(purpose)
+    same = got.result["version"] == version and got.result["keyIdFp"] == sha256(key.partition(":")[0].encode()).hexdigest()
+    if not same or got.result["seen"] is not True:
+        begin_use(client, purpose, version, key, proof=False)
 
 
 def to_prove(client, purposes):
@@ -265,17 +270,19 @@ def _watch(source, client, env, proof):
         keys = load(*args, **kw)
         if not seen.get("told"):
             for purpose, key in zip(("billing", "requests"), keys, strict=True):
-                if purpose == proof or _not_seen(client, purpose):
-                    try:
-                        use = begin_use(client, purpose, env[_SETTINGS[purpose][1]], key, proof=purpose == proof)
-                    except KeyVersionUnknown as no:
-                        seen["wrong"] = "not_confirmed" if isinstance(no, KeyNotTold) else "not_the_recorded_one"
-                        raise
-                    seen["use"] = use or seen["use"]
+                try:
+                    if purpose == proof:
+                        seen["use"] = begin_use(client, purpose, env[_SETTINGS[purpose][1]], key, proof=True)
+                    else:
+                        confirm_loaded(client, purpose, env[_SETTINGS[purpose][1]], key)
+                except KeyVersionUnknown as no:
+                    seen["wrong"] = "not_confirmed" if isinstance(no, KeyNotTold) else "not_the_recorded_one"
+                    raise
             seen["told"] = True
         return keys
     source.reader.read_keys = loaded
 
+    @functools.wraps(plain)                                          # the job looks whether it takes a deadline
     def rows(*args, **kw):
         for row in plain(*args, **kw):
             if row.get("kind") == "obs":
@@ -313,6 +320,7 @@ def balance_reader_main(env, *, connect, production, run, out, post=None, listin
         if no is not None:
             _report(out, "fal-keys", itself=no, **_afterwards(client, env, post, listing, out))
             return 2
+        seen.pop("told", None)                                       # the run itself opens its own proof, under its own claim
     text = io.StringIO()
     code = run(env=env, connect=lambda _env: client, out=text, **prod)
     out.write(text.getvalue())
@@ -334,6 +342,8 @@ def balance_reader_main(env, *, connect, production, run, out, post=None, listin
         client.command("record_key_refused", {"version": env[_SETTINGS["billing"][1]]})
     if complete:
         fields["check"] = answer_check(client, source.reader, source.account)
+        if fields["check"] is None and client.command("key_check_first", {}).result not in (None, {"checkId": None}):
+            fields["check"] = "first:" + str(answer_check(client, source.reader, source.account))
     if complete or read_failed:                                      # none of this needs Fal
         fields |= _afterwards(client, env, post, listing, out)
     fields = {k: v for k, v in fields.items() if v is not None}
@@ -350,20 +360,45 @@ def clip_env(client, env):
 
 def clip_seen(client, env, proof, fal):
     """Right after the key was loaded and before it is used. The proof run's number, or None."""
-    if proof is None and not _not_seen(client, "clip"):
-        return None
-    return begin_use(client, "clip", env[_SETTINGS["clip"][1]], fal.client.api_key, proof=proof is not None)
+    version, key = env[_SETTINGS["clip"][1]], fal.client.api_key
+    fal.key_refused = False
+    for name in ("status", "result"):                                # only Fal's own 401 or 403 is a word against the key
+        if (ask := getattr(fal.client, name, None)) is not None:
+            setattr(fal.client, name, _noting(fal, ask))
+    if proof is None:
+        return confirm_loaded(client, "clip", version, key)
+    return begin_use(client, "clip", version, key, proof=True)
 
 
-def clip_after(client, env, use_id, report, listing=None):
-    """The first clip that this run saved proves the new clip key; a clip that could not be read counts against it. A run
+def _noting(fal, ask):
+    def asked(*args, **kw):
+        try:
+            return ask(*args, **kw)
+        except Exception as no:
+            fal.key_refused = fal.key_refused or getattr(no, "error_code", "") == "provider_authentication"
+            raise
+    return asked
+
+
+def lane_loaded(client, env, read_key):
+    """The rendering job with an activated key. Each send is bound to that key by the ledger itself. Once a day the job loads it
+    before its work, so that the ledger also knows which program really uses this version. Another key: nothing is sent."""
+    got = client.read("key_version", {"purpose": "render", "use": "work"})
+    if got.kind != COMMITTED:
+        raise KeyNotTold("render")
+    if got.result["seen"] is not True:
+        begin_use(client, "render", env[_SETTINGS["render"][1]], read_key(), proof=False)
+
+
+def clip_after(client, env, use_id, report, fal, listing=None):
+    """The first clip that this run saved proves the new clip key; only Fal's own refusal of the key counts against it. A run
     without a clip says nothing. Then: has a finished paid shot proven the render key?"""
     fields, details = {}, [(f"item:{report.get('approval')}:{s.get('position', 0) - 1:03d}", s.get("detail")) for s in report.get("shots", ())]
     if use_id is not None:
         saved = next((item for item, d in details if d == "recorded"), None)
         if saved is not None:
             fields["proof"] = tell_proof(client, use_id, True, saved)
-        elif any(d == "adopter_unverified" for _, d in details):
+        elif fal.key_refused:
             fields["proof"] = tell_proof(client, use_id, False)
     o = client.command("prove_render_key", {})
     if o.kind == COMMITTED and o.result["state"] == "active":
