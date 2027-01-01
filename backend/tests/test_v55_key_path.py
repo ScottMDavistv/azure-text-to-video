@@ -299,3 +299,9 @@ def test_a_half_set_switch_stops_every_job(p, monkeypatch, value):
     monkeypatch.setenv("LEDGER_KEY_VERSIONS", value)
     monkeypatch.setattr(ledger_jobs_main, "collector_main", lambda **k: pytest.fail("ran"))
     assert ledger_jobs_main.main(["collector"]) == 3
+
+
+def test_every_key_refusal_has_its_reason_in_the_logs():
+    import r184_observability as diag
+    from ledger_key_names import KEY_REFUSALS
+    assert set(diag._KEY_REASONS) == set(KEY_REFUSALS)
