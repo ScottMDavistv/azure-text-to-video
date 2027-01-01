@@ -23,7 +23,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - Refused: sexual content, hate and self-harm from "low", violence from "medium". Studio names the place, the kind and the level, never the words.
 - "Could not be checked" is not a refusal and never a pass. It can be checked again without rendering.
 - ADMIN can release one false alarm at a time, after a new sign-in and with a reason. Each text and each picture needs its own sign-in; one sign-in covers looking at and releasing one finished video. The private look ends after twenty minutes. A release counts for exactly that file: not for the one file with all languages, and not for single clips. Never released: anything rated high, sexual content from "medium", and what could not be checked.
-- The check has its own limit of $1.00 a day.
+- The checks have their own limit of $3.00 a day, one for the whole installation.
 
 **Limits, said plainly**
 - No check finds everything. Something shorter than a second can be missed.
@@ -32,16 +32,26 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - A reference picture of more than 4 MB is checked in a smaller copy of at most 1280 pixels. The picture that goes to Fal is not changed.
 - Videos from before the switch-on stay as they are, with a note.
 
-## 3. Money, ledger and jobs (lanes 1 and 2)
-- **The voice job looks every minute (R221)** instead of every five, one start at a time. The limit of $3.00 a day for approved work does not change.
-- Open: R204, R242, R246, R247, R248, R249, R252, R188 and R168.08, R220, R251, R161.
+## 3. Money, ledger and jobs
+- **Approved videos stay usable (R247).** Videos and quotes are read by the rules of their own day. New limits block only new videos and redos; a video that was approved before is finished.
+- **The exact sound words are part of the approval (R204).** With its switch on, every new approval covers the words and the whole request of each shot.
+- **The price is proven twice (R248).** With price cards on, a shot is approved and sent only with Fal's own estimate and our price card for exactly this model and resolution. A bill above the maximum stops that kind of shot until a newer card covers it. Studio says what the maximum rests on.
+- **Logs say what really happened (R249), and "Fal refused" is said only when Fal said so (R252).** Everything else stays "not confirmed" and is never sent again.
+- **Held, booked and billed amounts are shown apart (R188, R168.08),** and every approved job keeps one lasting ID (R242). A voice-over that is started again never pays twice for a finished sentence.
+- **Saved clips (R220).** Every rendered shot can be listed and downloaded, and put into a bin for 30 days and taken back. *Open, ADMIN's choice: whether 5.5 really deletes after that.*
+- **A list of leftover shot texts (R251).** It only reads; nothing is deleted.
+- **The project list comes on the first visit (R161).**
+- **The voice job (R221)** works through its queue one start at a time. *Open, ADMIN's choice: whether it looks every minute or stays at five.*
+- *Open: the lasting record of Fal's requests and bills (R246), needed by about March 20, 2027.*
 
-## 4. Fal keys (lane 3)
-- Open: R205 to R212, R244, R258.
+## 4. Fal keys
+- **A page for the four Fal keys (R205 to R207, R209 to R212, R244).** ADMIN pastes a new key; it travels encrypted to a small service of its own that may only add versions to exactly four entries of the private vault. The ledger judges account, rights and end date before anything is saved, and a key counts as proven only by its first good use. The ledger is never resumed by the page.
+- **Only ADMIN, only after a new sign-in with a second factor (R208).** *Open: the live proof, and ADMIN's decision about it. Until then the page stays off.*
+- **The four old entries (R258)** are taken out of use in three steps of their own, each with ADMIN's approval. *Open. Nothing was touched.*
 
 ## 5. Repository and rollout
 - License BSD 3-Clause (R255) and third-party notices. Job names of 2 to 32 characters are checked (R170). A test compares the constants of Python, the gateway and the browser (R254).
-- Open: R213 to R219.
+- **A rollout script (R213 to R219)** that proves the ledger and the jobs stopped before every change, sends each change once, writes checkpoints, goes on after a stop, and says what it waits for and how long each phase took. It was rehearsed offline with the old and the new programs. *Open: its first run on ADMIN's PC.*
 
 ## 6. Switches
 | Setting | Where | Part |
@@ -53,6 +63,12 @@ Every new part has a switch on the server and is off until it is switched on. Of
 | `STUDIO_FILM_PRICES=1` | API | Estimate on the logo page |
 | `STUDIO_WAKE_API_AT_START=true` | Gateway | R238 |
 | `STUDIO_FINISHING_ONE_AT_A_TIME=1` | Voice job, before its schedule is changed | R221 |
+| `STUDIO_QUOTE_WORDS_BOUND=1` | API, when every program that reads quotes is on 5.5 | R204 |
+| `LEDGER_PRICE_EXACT=1`, then `LEDGER_PRICE_CARDS` | Balance reader, then ledger writer. Set but empty stops the writer. Cards are changed only while nothing is built | R248 |
+| `STUDIO_MONEY_APART=1`, `STUDIO_ENABLE_MONEY_APART=true`, `VITE_ENABLE_MONEY_APART` | API, gateway, Studio's build | R188, R168.08 |
+| `STUDIO_WORK_IDS=1`, `STUDIO_ENABLE_WORK_IDS=true`, `VITE_ENABLE_WORK_IDS` | API, gateway, Studio's build | R242 |
+| `STUDIO_SEGMENT_LIBRARY=1`, then `STUDIO_ENABLE_SEGMENT_LIBRARY=true` | API, then gateway. To switch it off again: `closed` in the API, never removed | R220 |
+| `LEDGER_KEY_VERSIONS`, `STUDIO_FAL_KEYS`, `STUDIO_FAL_KEYS_ADMIN`, `FAL_KEY_SERVICE…`, `STUDIO_ENABLE_FAL_KEYS`, `VITE_ENABLE_FAL_KEYS` | Order and values: `deploy/r55/keys/README.md` | R205 to R212, R244 |
 | `STUDIO_CONTENT_SAFETY=1`, `STUDIO_SAFETY_HOST`, four prices, the daily limit ($3.00 for the whole installation, `STUDIO_SAFETY_DAILY_MICRO=3000000`), the date the prices were read | API and voice job | Content check |
 | `STUDIO_SAFETY_SINCE` | API and voice job. Set once, at the first switch-on, and never removed or changed: it is what keeps held-back videos held back. The first date is also kept in the table and counts from then on; a damaged one releases nothing | R199 |
 | `STUDIO_SAFETY_OVERRIDE=1` | API, only after the fresh sign-in is proven live | R259 |
