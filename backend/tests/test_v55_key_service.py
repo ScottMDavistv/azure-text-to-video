@@ -151,21 +151,21 @@ def test_a_pair_lives_five_minutes_and_an_invented_permit_gets_none(s):
     assert not s.service._pairs or len(s.service._pairs) <= 1
 
 
-def http(status):
+def http(status, by_the_vault=True):
     from azure.core.exceptions import HttpResponseError
     error = HttpResponseError("text with " + KEY)
-    error.status_code = status
+    error.status_code, error.error = status, SimpleNamespace(code="Forbidden") if by_the_vault else None
     return error
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 429])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 429])
 def test_a_refusal_of_the_vault_is_final_and_changes_nothing(s, status):
     s.secrets.fail = http(status)
     refuses("vault_refused", save, s, permit(s))
     assert s.w.slot("billing")["candidate"] is None and s.secrets.held == {}
 
 
-@pytest.mark.parametrize("fail", ["after", http(500), http(503), http(408), OSError("x")])
+@pytest.mark.parametrize("fail", ["after", http(500), http(503), http(408), http(409), http(412), http(403, by_the_vault=False), http(429, by_the_vault=False), OSError("x")])
 def test_an_unclear_write_is_reported_and_never_repeated(s, fail):
     s.secrets.fail = fail
     p = permit(s)
@@ -237,6 +237,7 @@ def test_over_http_errors_are_fixed_words(s, capfd):
         def check(self, path, headers):
             if headers != [known["Authorization"]]:
                 raise NotACaller
+            return ["tidy"]
     server = make_server(s.service, Known(), ("127.0.0.1", 0))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -251,6 +252,7 @@ def test_over_http_errors_are_fixed_words(s, capfd):
         for path in ("/v1/open", "/v1/save", "/v1/tidy"):                     # before the body is looked at
             for headers in ({}, {"Authorization": "Bearer other"}):
                 assert call(path, KEY, headers=headers) == (403, {"code": "forbidden"})
+        assert call("/v1/who", method="GET", headers={}) == (403, {"code": "forbidden"}) and call("/v1/who", {})[0] == 404
         p = permit(s)
         public = call("/v1/open", {"permit": p})[1]["key"]
         assert call("/v1/save", {"permit": p, "packet": packet(public, p)}) == (200, {"state": "saved"})
@@ -260,6 +262,10 @@ def test_over_http_errors_are_fixed_words(s, capfd):
         assert call("/v1/save", b"\xff\xfe") == (400, {"code": "invalid_request"})
         assert call("/v1/open", method="PUT")[1] == {"code": "invalid_request"}
         assert call("/v1/tidy", {}) == (200, {"off": 0})
+        held, real = dict(s.secrets.held), (s.service.ledger, s.service.vault)
+        s.service.ledger = s.service.vault = None                            # "who" works without both, so it can change nothing
+        assert call("/v1/who", method="GET") == (200, {"may": ["tidy"]}) and s.secrets.held == held
+        s.service.ledger, s.service.vault = real
         s.service.ledger = None                                              # anything unforeseen, here an AttributeError
         assert call("/v1/open", {"permit": p}) == (500, {"code": "internal"})
         assert KEY not in "".join(capfd.readouterr())
@@ -300,6 +306,10 @@ def test_only_the_named_programs_may_call_and_each_only_where_it_may():
     for path in ("/v1/open", "/v1/save", "/v1/tidy"):
         callers.check(path, [token()])
     callers.check("/v1/tidy", [token(oid=ID(4))])
+    assert callers.check("/v1/who", [token()]) == ["open", "save", "tidy"] and callers.check("/v1/who", [token(oid=ID(4))]) == ["tidy"]
+    for other in (token(oid=ID(9)), token(roles=["Ledger.Api"])):
+        with pytest.raises(NotACaller):
+            callers.check("/v1/who", [other])
     bad = [[], [token(), token()], ["Basic x"], ["Bearer x"], ["Bearer " + "a" * 9000], [token(key=theirs)], [token(alg="HS256")], [token(aud=ID(9))], [token(tid=ID(9))], [token(iss="https://evil.example")],
            [token(oid=ID(9))], [token(roles=["Ledger.Api"])], [token(roles=["Keys.Call", "x"])], [token(drop=["roles"])], [token(scp="x")], [token(exp=int(time.time()) - 60)], [token(drop=["oid"])]]
     for headers in bad:

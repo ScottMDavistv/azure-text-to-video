@@ -271,12 +271,13 @@ try:
         with lock:
             reader, fp = p.client(ROLE_COLLECT), sha256(billing.partition(":")[0].encode()).hexdigest()
             w.take_over()
-            use = reader.command("key_use_begin", {"purpose": "billing", "version": new, "key_id_fp": fp, "proof": True}).result["useId"]
+            use = reader.command("key_use_begin", {"purpose": "billing", "version": new, "key_id_fp": fp, "proof": True, "vault_end": (w.clock() + timedelta(days=20)).isoformat()}).result["useId"]
             w.clock.held = w.clock.t
             w.full_run(claimed=True)
             w.clock.held = None
             assert reader.command("record_key_proof", {"use_id": use, "worked": True}).result == {"state": "active"}
-            p.service.tidy({})
+            assert reader.command("key_use_end", {"use_ids": [use]}).result == {"ended": True}
+            assert p.service.tidy({}) == {"off": 1}
         page.get_by_text("End it in Fal too,").wait_for(timeout=40_000)
 
         # the vault refuses a new render key: the old one is off, and can be turned on again
@@ -301,7 +302,7 @@ try:
         page.get_by_role("button", name="Save and activate").click()
         until("The new render key is on", 80)
         try:
-            page.get_by_text("In use. The old version goes after the first finished paid shot").wait_for(timeout=30_000)
+            page.get_by_text("Turned on. No job has used it yet").wait_for(timeout=30_000)
         except Exception:
             shot("stuck")
             raise AssertionError(page.inner_text("main"))

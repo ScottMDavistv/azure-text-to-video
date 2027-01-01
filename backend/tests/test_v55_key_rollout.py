@@ -23,7 +23,7 @@ PWSH = os.environ.get("PWSH")
 def whole():
     """One release plan as Lane 1 makes it: the frame of his second plan, with these parts, probes and stages."""
     frame, mine = json.loads((ROOT / "deploy/r55/plans/2-ledger-and-jobs.json").read_text()), json.loads((KEYS / "steps.json").read_text())
-    return {**frame, "parts": {**frame["parts"], **mine["parts"]}, "probes": {**frame["probes"], **mine["probes"]}, "stages": mine["stages"]}
+    return {**frame, "parts": {**frame["parts"], **mine["parts"]}, "probes": {**frame["probes"], **mine["probes"]}, "off_at_start": mine["off_at_start"], "stages": mine["stages"]}
 
 
 def steps():
@@ -137,21 +137,93 @@ def connect(env):
         assert check(*args, **env)[0] == 1
 
 
-def test_the_ledgers_own_word_about_its_stops(tmp_path):
-    (tmp_path / "ledger_identity.py").write_text('''
-import os
+STAND_IN = '''
+import json, os
 from types import SimpleNamespace as N
 def connect(env):
-    def read(name, args):
-        assert (name, args) == ("account", {})
-        off = os.environ.get("OFF")
-        if off == "away":
-            return N(kind="unavailable", code=None, result=None)
-        return N(kind="committed", code=None, result={"asOf": "2027-01-01T00:00:00+00:00", "balanceNano": "1", "planOpen": off == "open", "admissionStopped": True, "dispatchStopped": off != "sending"})
+    def read(name, args=None):
+        got = json.loads(os.environ["SAYS"]).get(name + ":" + (args or {}).get("purpose", ""))
+        return N(kind="unavailable", code=None, result=None) if got is None else N(kind="committed", code=None, result=got)
     return N(read=read)
-''')
+'''
+
+
+def test_the_ledgers_own_word_about_its_stops(tmp_path):
+    (tmp_path / "ledger_identity.py").write_text(STAND_IN)
+    good = {"asOf": "2027-01-01T00:00:00+00:00", "admissionStopped": True, "dispatchStopped": True, "stopVersion": 7, "planOpen": False, "idle": True, "keyFence": ""}
     env = {"PYTHONPATH": str(tmp_path), "CONTAINER_APP_JOB_EXECUTION_NAME": "job-1"}
-    code, said = check("stops", **env)
-    assert code == 0 and said == {"check": "keys-stops", "run": "job-1", "pass": True, "asOf": "2027-01-01T00:00:00+00:00", "admissionStopped": True, "dispatchStopped": True, "planOpen": False}
-    for off in ("away", "open", "sending"):
-        assert check("stops", **env, OFF=off)[0] == 1
+    code, said = check("stops", **env, SAYS=json.dumps({"key_stop_state:": good}))
+    assert code == 0 and said == {"check": "keys-stops", "run": "job-1", "pass": True, **good}
+    for bad in ({"admissionStopped": False}, {"dispatchStopped": False}, {"planOpen": True}, {"idle": False}, {"keyFence": "retire"}):
+        assert check("stops", **env, SAYS=json.dumps({"key_stop_state:": {**good, **bad}}))[0] == 1, bad
+    assert check("stops", **env, SAYS="{}")[0] == 1
+
+
+def test_used_needs_the_jobs_own_confirmed_use_of_every_key(tmp_path):
+    (tmp_path / "ledger_identity.py").write_text(STAND_IN)
+    use = {"version": "a" * 32, "confirmed": True, "execution": "job-9", "workedAt": None}
+    env = {"PYTHONPATH": str(tmp_path)}
+    code, said = check("used", "billing", "requests", **env, SAYS=json.dumps({"key_worked:billing": use, "key_worked:requests": use}))
+    assert code == 0 and said["billingConfirmed"] is said["requestsConfirmed"] is True and said["billing"] == use
+    for other in ({"key_worked:billing": use}, {"key_worked:billing": use, "key_worked:requests": {**use, "confirmed": False}}):
+        assert check("used", "billing", "requests", **env, SAYS=json.dumps(other))[0] == 1
+    assert check("used", **env, SAYS="{}")[0] == 1
+
+
+@pytest.mark.parametrize("answer, may, good", [(200, ["tidy"], True), (200, ["open", "save", "tidy"], False), (200, [], False), (403, ["tidy"], False), (302, ["tidy"], False)])
+def test_the_key_service_is_only_asked_who_this_job_is_whatever_the_ledger_says(tmp_path, answer, may, good):
+    """V15, round 3, HIGH 5: a check that reads must not be able to change anything, whatever happens meanwhile."""
+    (tmp_path / "ledger_identity.py").write_text("raise RuntimeError('the ledger is not asked')\n")
+    (tmp_path / "fal_key_callers.py").write_text("def bearer(env):\n    return 'Bearer mine'\n")
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _go(self):
+            seen.append((self.command, self.path, self.headers.get("Authorization")))
+            body = json.dumps({"may": may}).encode()
+            self.send_response(answer)
+            self.send_header("location", "/v1/tidy")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        do_GET = do_POST = _go
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        code, said = check("service-used", PYTHONPATH=str(tmp_path), FAL_KEY_SERVICE_URL=f"http://127.0.0.1:{server.server_address[1]}")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (code == 0) is good is said["pass"] and seen == [("GET", "/v1/who", "Bearer mine")]
+
+
+def test_each_job_has_to_show_its_own_real_use_before_the_rollout_goes_on():
+    by, probes = {s["id"]: s for s in steps()}, whole()["probes"]
+    assert by["keys-reader"]["before"] == ["keys-recorded-reader", "keys-caller"] and by["keys-reader"]["watch"]["runs"] == 4     # one key a run is confirmed by Fal
+    for job in ("reader", "clip", "render"):
+        assert by["keys-" + job]["probes"] == ["keys-used-" + job] and "keys-recorded-" + job in by["keys-" + job]["before"]
+    assert {k: v for k, v in probes["keys-used-reader"]["equals"].items() if k != "pass"} == {f"{p}{w}": True for p in ("billing", "requests") for w in ("Confirmed", "Worked")}
+
+
+def test_the_keys_come_in_whatever_was_switched_on_before():
+    """After Lane 1's plan 3 the saved clips answer otherwise, and with the lasting Fal record (R246) the reader has no list of its own."""
+    assert whole()["probes"]["keys-api"]["equals"]["segments"] == "@@CLIPS_ANSWER@@"
+    watch = next(s for s in steps() if s["id"] == "keys-reader")["watch"]
+    assert "reconciliation" not in json.dumps(watch) and watch["least"] == {"over.recorded": 3}       # balance, rate and the last row
+    off = whole()["off_at_start"]
+    for s in steps():
+        if "env" in s:
+            assert set(off[s["part"]]) & set(s["env"]), s["id"]
+
+
+def test_every_step_names_what_has_to_come_first(tmp_path):
+    plan = whole()
+    seen = set()
+    for s in steps():
+        assert set(s.get("needs", [])) <= seen and (s.get("needs") or s["id"] == "keys-writer")
+        seen.add(s["id"])
+    with pytest.raises(sp.NotWhole):
+        sp.seal(plan, values(plan), root=ROOT / "deploy/r55", job=JOB, leave_out=["keys-writer"])

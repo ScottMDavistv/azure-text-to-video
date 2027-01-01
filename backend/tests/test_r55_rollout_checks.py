@@ -128,3 +128,53 @@ def test_whether_an_api_without_the_bin_may_come_back(st):
     assert code == 0 and (got["active"], got["binned"], got["safe"]) == (True, 1, False)
     seg.Bin(st.table).back(PROJECT, "o", "00000000-0000-4000-8000-000000000003", 1)
     assert ask("bin")[0]["safe"] is True
+
+
+def test_the_content_checks_settings_are_tried_with_one_harmless_sentence(st, monkeypatch):
+    if not hasattr(__import__("content_safety") if (Path(job.__file__).parent / "content_safety.py").exists() else None, "Store"):
+        pytest.skip("5.4.4 has no content check")
+    import content_safety as cs
+    import finishing_services as fs
+    monkeypatch.setattr(ledger_identity, "managed_identity_credential", lambda *a: SimpleNamespace(get_token=lambda s: SimpleNamespace(token="t")))
+    asked, level = [], [0]
+
+    def post(url, **k):
+        asked.append(json.loads(k["body"])["text"])
+        return 200, json.dumps({"categoriesAnalysis": [{"category": c, "severity": level[0]} for c in cs.CATEGORIES]}).encode()
+    monkeypatch.setattr(fs, "post_once", post)
+    assert ask("safety")[1] == 1 and not asked                                            # off, or half set: nobody is asked
+    day = "2026-12-01T00:00:00+00:00"
+    for k, v in {"STUDIO_CONTENT_SAFETY": "1", "STUDIO_SAFETY_SINCE": day, "STUDIO_SAFETY_HOST": "https://synthetic.cognitiveservices.azure.com", "STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND": "380000",
+                 "STUDIO_SAFETY_IMAGE_MICRO_PER_THOUSAND": "750000", "STUDIO_SAFETY_SOUND_MICRO_PER_HOUR": "1000000", "STUDIO_SAFETY_DAILY_MICRO": "3000000", "STUDIO_SAFETY_PRICES_READ": "2026-12-01"}.items():
+        monkeypatch.setenv(k, v)
+    rows = dict(st.table.rows)
+    got, code = ask("safety")
+    assert code == 0 and (got["since"], got["kept"], got["daily"], got["harmless"]) == (day, "not yet", 3_000_000, "passed") and len(asked) == 1 and st.table.rows == rows
+    level[0] = 6
+    assert ask("safety")[1] == 1                                                          # a harmless sentence refused: something is wrong
+    level[0] = 0
+    cs.Store(st.table).cutover(cs.since(os.environ))
+    assert ask("safety")[1] == 0
+    monkeypatch.setenv("STUDIO_SAFETY_SINCE", "2026-12-02T00:00:00+00:00")
+    assert ask("safety")[0]["keptOk"] is False                                            # another date than the one that was kept
+    monkeypatch.setenv("STUDIO_SAFETY_SINCE", "2999-01-01T00:00:00+00:00")
+    assert ask("safety")[0]["sinceOk"] is False                                           # videos finished until then would escape the check
+
+
+FACTS = ("fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle")
+
+
+@pytest.mark.parametrize("change,good", [({}, True), *(({"back": {k: False}}, False) for k in FACTS), *(({"back": {k: None}}, False) for k in FACTS), ({"problem": "gap"}, False), ({"held": [{"row": "x"}]}, False), ({"moves": 1}, False), ({"kind": "refused"}, False)])
+def test_the_lasting_record_is_switched_off_only_when_every_fact_is_proven(monkeypatch, change, good):
+    """The writer's answer as Lane 2 names it in its plan, section 4. Anything missing, open, unclear or moving is a no."""
+    n = []
+
+    def read(kind):
+        n.append(kind)
+        facts = {**dict.fromkeys(FACTS, True), **change.get("back", {})}
+        back = {k: v for k, v in {"ok": all(facts.values()), **facts}.items() if v is not None}
+        held = change.get("held", []) + [{"row": str(i)} for i in range(change.get("moves", 0) * len(n))]
+        return SimpleNamespace(kind=change.get("kind", "committed"), result={"problem": change.get("problem"), "held": held, "back": back})
+    monkeypatch.setattr(ledger_identity, "connect", lambda env: SimpleNamespace(read=read))
+    got, code = ask("coverage")
+    assert (got["pass"], code) == (good, 0 if good else 1) and set(n) == {"coverage"}

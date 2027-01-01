@@ -61,6 +61,7 @@ LANE_LEASE = timedelta(minutes=10)
 # owner confirmation was refused as stale for that reason). 10 minutes from iat = about 5 minutes from issue.
 # Replay stays impossible: every owner token is single use (uti) and bound to its confirmation hash.
 OWNER_TOKEN_MAX_AGE = timedelta(minutes=10)
+COMMIT_CLOCK_SKEW = timedelta(seconds=5)         # 5.5 (R248): how far the storage's clock may be behind the writer's
 FUTURE_SKEW = timedelta(seconds=60)
 QUIET_WINDOW = timedelta(minutes=60)
 QUIET_READ_GAP = timedelta(minutes=5)
@@ -1152,6 +1153,8 @@ class Ledger:
                 cost = r["cost_estimate_nano_usd"]
                 trusted = type(cost) is int and 0 <= cost <= MAX_BILL_NANO and not oversize
                 row["cost_estimate_nano_usd"] = str(cost) if trusted else UNTRUSTED
+            if kind in ("obs", "recon", "tick") and self._key_stamp is not None:
+                row |= self._key_stamp(caller, claim)       # 5.5 (R211): the keys that this very run has loaded
             existing = self._get(row["RowKey"])
             if existing is not None:
                 if existing.get("canon") != canon:
@@ -1390,6 +1393,8 @@ class Ledger:
                      admissionStopped=False, dispatchStopped=False)
 
     bind_sends = False                                   # 5.5 (R211): ledger_key_writer.attach
+
+    _key_stamp = None                          # 5.5 (R211): set only while the writer knows key versions
 
     def _key_may_return(self, acct, act):
         """5.5 (R211): only ``ledger_key_versions`` can say yes: a key change alone ended this activation, and it came to nothing."""
@@ -1649,14 +1654,14 @@ class Ledger:
                 raise LedgerRefused("price_unavailable")
             # The margin makes a late write rare; this row makes it harmless. It is written in the same transaction and never
             # again, so the storage's own time of it is when the approval really happened (``_committed_in_time``).
-            ops.append(self._new("basis:" + approval_id, validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends),
+            ops.append(self._new("basis:" + approval_id, decidedAt=_iso(now), validUntil=_iso(min(ends, _utc(quote_expires_at)) if pilot else ends),
                                  selection=json.dumps({shape: [pick["card"]["digest"], str(pick["bound"])] for shape, pick in picks.items()}, sort_keys=True)))
         self._finish(acct, ops, **changes)
         return result                                    # R249: the writer service logs the one event of an approval
 
     def _committed_in_time(self, item):
         """R248: whether the approval of this shot was durably written while its price, card and quote were still valid, by the
-        storage's own clock, and for exactly this shot's card and maximum. A late approval is never sent: its hold stays, as for
+        storage's own clock (not before the writer decided it, and before the first moment at which one of them ended), and for exactly this shot's card and maximum. A late approval is never sent: its hold stays, as for
         any open plan, until ADMIN stops it or its cutoff ends it. Whatever is missing or malformed counts as late, and the log
         says which of the two it was."""
         if not item.get("priceCard"):
@@ -1666,9 +1671,10 @@ class Ledger:
         try:
             if isinstance(at, datetime) and at.tzinfo is not None and at.utcoffset() is not None \
                     and json.loads(row["selection"]).get(item["shape"]) == [item["priceCard"], item["maxChargeNano"]]:
-                if at <= _utc(row["validUntil"]):
+                if _utc(row["decidedAt"]) - COMMIT_CLOCK_SKEW <= at < _utc(row["validUntil"]):
                     return True
-                why = "approval_stored_late"
+                if at >= _utc(row["validUntil"]):
+                    why = "approval_stored_late"             # a time from before the decision is not the time of this approval: unknown
         except (ValueError, TypeError, KeyError, AttributeError):
             pass
         _diag("writer_command", command="approve", stage="commit_time", outcome="held", reason=why, approval_id=item["approval"])
@@ -3985,8 +3991,8 @@ class Ledger:
                 return []
         return [self._upd(approval, state="complete", closedAt=_iso(self.clock()))]
 
-    def record_archive(self, caller, *, bind_id, blob_key, blob_etag, size_bytes, sha256_hex):
-        """AdoptLong's only write. No money, dispatch or approval rights."""
+    def record_archive(self, caller, *, bind_id, blob_key, blob_etag, size_bytes, sha256_hex, key_use=None):
+        """``key_use`` (5.5, R211; only from ``ledger_key_versions``): the loaded key that fetched the clip. AdoptLong's only write. No money, dispatch or approval rights."""
         self._role(caller, ROLE_ADOPT_LONG)
         acct = self._begin()
         if not (type(bind_id) is str and SHA256_RE.fullmatch(bind_id)):
@@ -4011,7 +4017,7 @@ class Ledger:
             if all(prior.get(k) == v for k, v in payload.items()):
                 return {"archived": True}
             raise LedgerRefused("archive_exists")
-        ops = [self._new("archive:" + key, item=key, committedAt=_iso(self.clock()), **payload),
+        ops = [self._new("archive:" + key, item=key, committedAt=_iso(self.clock()), **payload, **(key_use or {})),
                self._audit("recordArchive", caller, item=key)]
         ops += self._complete_ops(bind["approvalId"], archived_now=key)
         self._finish(acct, ops)

@@ -151,10 +151,11 @@ def operation_id(quote_id, confirm):
     return "approve:" + quote_id + ":" + confirm[:16]
 
 
-def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None):
+def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None, last=lambda: None):
     """Stage every payload row, then the owner approve. A redo's reused clips (in ``container``) are checked
     again right before it, against the pins the owner approved: nothing is held for a video that could not be joined. Unknown -> read back ``op`` by the same
-    operation ID; never a refusal and never retried with a new token. Returns a status word."""
+    operation ID; never a refusal and never retried with a new token. ``last`` (5.5) comes after everything else, right before the
+    request; it may raise StudioHeld. Returns a status word."""
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
     op = operation_id(quote.quote_id, confirm)
@@ -169,7 +170,7 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
             owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
             quote_digest=wire["quote_digest"], endpoint=wire.get("endpoint"), operation_id=op,
             quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
-            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote)))
+            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote), last()))
     except StudioHeld as held:                       # a reused clip or a reference image: no approve was sent
         return _refused(client, quote.quote_id, str(held))
     except PayloadConflict:                          # another review's cutoff: nothing was approved here
@@ -253,6 +254,25 @@ def _refused(client, quote_id, code):
     if o.kind == COMMITTED and o.result["state"] == "approved":
         return {"state": "approved", "approval_id": quote_id}
     raise StudioHeld(code)
+
+
+def close_if_never_approved(client, quote_id):
+    """5.5 (R220, review V12): this plan can never be approved any more, or it was. The ledger decides both in one step
+    (``decline_build``, unchanged since 5.3): its lasting row and every approval need the same version of the account, so only one of the two
+    can win, and an approval that arrives later is refused by that row. True: closed for good, and it was never approved. False: it
+    was approved, now or long ago, and nothing of it was touched. Anything unclear is StudioHeld: then nothing may be released.
+    ``cancel`` is something else: it also stops a plan that was approved."""
+    import time
+    from ledger_client import RETRY
+    for wait in APPROVE_RETRY_SECONDS + (None,):                      # asking again changes nothing: the first answer stays
+        o = client.command("decline_build", {"approval_id": quote_id})
+        if o.kind not in (RETRY, UNKNOWN) or wait is None:
+            break
+        time.sleep(wait)
+    state = o.result.get("state") if o.kind == COMMITTED and type(o.result) is dict else None
+    if state not in ("not_approved", "stopped", "approved"):          # stopped: a Stop that came before any approval left the same lasting row
+        raise StudioHeld("ledger_unavailable")
+    return state != "approved"
 
 
 def read_back(client, quote_id, confirm):
@@ -480,4 +500,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "close_if_never_approved", "ledger_shots", "operation_id", "UNKNOWN"]

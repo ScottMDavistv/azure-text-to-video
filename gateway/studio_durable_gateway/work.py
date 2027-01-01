@@ -53,16 +53,19 @@ def read(route, doc, project, asked=None):
             _row(w)
         _need(len({w["work_id"] for w in doc["work"]}) == len(doc["work"]))
         return doc
-    _need(set(doc) == {"project_id", "as_of", "plan", "tries", "results", "steps", "once", *_ROW, *_MONEY})
+    _need(set(doc) == {"project_id", "as_of", "plan", "tries", "results", "steps", "once", "counted", "calls", *_ROW, *_MONEY})
     _row(doc)
     _need(asked is None or doc["work_id"] == asked)                         # exactly the job that was asked for
     render = doc["kind"] == "render"
     _need(_is(r"[0-9a-f]{64}", doc["plan"]) and _count(doc["tries"], 5000) and _count(doc["results"], 1) and doc["once"] in ONCE
           and _nano(doc["held_nano"]) and _nano(doc["booked_nano"]) and (_nano(doc["billed_nano"]) if render else doc["billed_nano"] is None)
           and type(doc["steps"]) is list and len(doc["steps"]) <= 256 and bool(doc["steps"]) == render)
+    _need(doc["counted"] == ("sendings" if render else "runs") and (_count(doc["calls"], 5120) if render else doc["calls"] == (0 if doc["tries"] == 0 else None)
+          and doc["once"] == ("none" if doc["tries"] == 0 else "unknown")))
     for i, s in enumerate(doc["steps"], 1):
         _need(type(s) is dict and set(s) == {"position", "tries", "sendings", "requests", "state", *_MONEY} and type(s["position"]) is int
               and s["position"] == i and _count(s["tries"], 20) and _count(s["sendings"], s["tries"]) and s["state"] in SHOT_STATES and all(_nano(s[k]) for k in _MONEY)
               and type(s["requests"]) is list and len(s["requests"]) <= 20 and all(_is(r"[A-Za-z0-9_-]{6}", r) for r in s["requests"]))
-    _need(not render or (all(sum(int(s[k]) for s in doc["steps"]) == int(doc[k]) for k in _MONEY) and sum(s["tries"] for s in doc["steps"]) == doc["tries"]))
+    _need(not render or (all(sum(int(s[k]) for s in doc["steps"]) == int(doc[k]) for k in _MONEY) and sum(s["tries"] for s in doc["steps"]) == doc["tries"]
+                         and sum(s["sendings"] for s in doc["steps"]) == doc["calls"]))
     return doc

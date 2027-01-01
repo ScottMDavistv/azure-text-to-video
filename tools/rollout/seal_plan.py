@@ -55,6 +55,17 @@ def installed(step, start):
         and ("stop_revision" not in step or step["stop_revision"] not in doc["activeRevisions"])
 
 
+def older(step, start):
+    """One step for each active revision that has no visitors. None of them is deleted; each can be switched on again."""
+    doc = start[step["part"]]
+    seen = {t.get("revisionName") for t in doc["properties"]["configuration"]["ingress"]["traffic"] if t.get("weight")}
+    _need(seen and None not in seen and seen <= set(doc["activeRevisions"]), f"it is not clear which revision of {step['part']} is visited")
+    names = sorted(set(doc["activeRevisions"]) - seen)
+    _need(names, f"{step['part']} has no older active revision")
+    rest = {k: v for k, v in step.items() if k not in ("id", "stop_older", "quiet_seconds")}
+    return [{"id": f"{step['id']}-{n}", **rest, "stop_revision": name, "quiet_seconds": step["quiet_seconds"] if n == len(names) else 1} for n, name in enumerate(names, 1)]
+
+
 def seal(plan, values, *, root, job=None, leave_out=()):
     """``values["START"]``: how every part is now (``--start``). ``job``: the voice job, if it is not to come from there."""
     values = dict(values)
@@ -70,8 +81,10 @@ def seal(plan, values, *, root, job=None, leave_out=()):
     plan = json.loads(json.dumps(plan))
     needed = {n for g in plan["stages"] for s in g["steps"] if s["id"] not in leave_out for n in s.get("needs", [])}
     out = [s for g in plan["stages"] for s in g["steps"] if s["id"] in leave_out and s["id"] in needed]
+    gone = [s for g in plan["stages"] for s in g["steps"] if s["id"] in leave_out and "env" in s]
     for g in plan["stages"]:
         g["steps"] = [s for s in g["steps"] if s["id"] not in leave_out]
+        g["steps"] = [x for s in g["steps"] for x in (older(s, start) if s.get("stop_older") else [s])]
     plan["stages"] = [g for g in plan["stages"] if g["steps"]]
     _need(plan["stages"], "nothing is left to do")
     if job is not None and "@@VOICE_EVENT@@" in json.dumps(plan):
@@ -93,21 +106,23 @@ def seal(plan, values, *, root, job=None, leave_out=()):
             used.add(name)
         return values[whole[1]] if whole else MARK.sub(lambda m: str(values[m[1]]), x)
     plan, out = fill(plan), fill(out)
-    left = sorted(set(values) - used - {"VOICE_EVENT"})
-    _need(not left, "nothing in this plan uses " + ", ".join(left))
     for name, p in plan["parts"].items():
         _need(IMAGE.fullmatch(p["image_now"]), f"the present image of {name} needs its full digest")
         now = start[name]
         _need(now["name"] == p["name"] and now["properties"]["template"]["containers"][0]["image"] == p["image_now"] and now["properties"]["provisioningState"] == "Succeeded",
               f"the start of {name} is another part, another image, or not finished")
         _need(not any(s.get("value") for s in now["properties"]["configuration"].get("secrets") or []), f"the start of {name} shows a secret")
-        on = sorted(k for k in plan.get("off_at_start", {}).get(name, []) if k in _env(now))
+        here = _env(now)                                              # a left-out step that is installed already may have brought its own settings, exactly
+        mine = {k for s in gone if s["part"] == name for k, v in s["env"].items() if k in here and fill(v) == here[k]}
+        on = sorted(k for k in plan.get("off_at_start", {}).get(name, []) if k in here and k not in mine)
         _need(not on, f"{name} has settings that must be off at the start: " + ", ".join(on))
         only = plan.get("only_active", {}).get(name)
         _need(only is None or now["activeRevisions"] == [only], f"{name} has other active revisions than {only}")
         p["start"] = now
     for s in out:
         _need(installed(s, start), f"{s['id']} is left out, other steps need it, and the start does not show that it is installed")
+    left = sorted(set(values) - used - {"VOICE_EVENT"})
+    _need(not left, "nothing in this plan uses " + ", ".join(left))
     if out:
         plan["done_before"] = [s["id"] for s in out]
     for s in (s for g in plan["stages"] for s in g["steps"]):

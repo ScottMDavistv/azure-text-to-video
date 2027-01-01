@@ -119,6 +119,7 @@ def version_once(st, runs=1, price=100_000):
     assert (b["spent"], b["reserved"]) == (runs * price, 0)
     assert [x["work_id"] for x in ask(st.s)["work"]].count(vid(1)) == 1
     assert len([k for k in st.outputs.objects if vid(1) in k]) == 1                   # one film, whatever happened
+    assert (w["once"], w["counted"], w["calls"]) == ("unknown", "runs", None)          # our runs are counted; what Azure was asked is not known
     return w
 
 
@@ -233,22 +234,29 @@ def test_the_list_says_when_older_jobs_are_left_out(make, monkeypatch):         
     assert ask(s)["complete"] is False
 
 
-def test_amounts_state_and_shots_come_from_one_moment(make, monkeypatch):                   # noqa: F811
+@pytest.mark.parametrize("moved", ["attempts", "state", "money"])
+def test_the_whole_chain_comes_from_one_moment_or_nothing_is_claimed(make, monkeypatch, moved):       # noqa: F811
     s = make(shots=2)
     quote_id, _ = start(s)
-    real, calls = find_work.long_video_money.money, []
+    assert ask(s, "/" + quote_id)["once"] == "none"
+    real, calls, always = find_work._render, [], []
 
-    def moving(client, quote, now):
+    def moving(*args):
         calls.append(1)
-        doc = real(client, quote, now)
-        if len(calls) == 1 or always:                                                       # the ledger moved right after the first read
-            doc["shots"][0]["state"] = ("held", "pending")[len(calls) % 2]
+        doc = real(*args)
+        if len(calls) == 1 or always:                                                       # the ledger moved right after this read
+            if moved == "attempts":
+                doc["steps"][0]["tries"], doc["tries"] = (len(calls),) * 2
+            elif moved == "state":
+                doc["state"] = ("open", "stopped")[len(calls) % 2]
+            else:
+                doc["steps"][0]["state"] = ("held", "pending")[len(calls) % 2]
         return doc
-    monkeypatch.setattr(find_work.long_video_money, "money", moving)
-    always = False
-    assert ask(s, "/" + quote_id)["steps"][0]["state"] == "held" and len(calls) == 4
-    always = True
-    assert ask(s, "/" + quote_id) == 503
+    monkeypatch.setattr(find_work, "_render", moving)
+    w = ask(s, "/" + quote_id)
+    assert (w["once"], w["tries"], w["state"], w["steps"][0]["state"]) == ("none", 0, "open", "held") and len(calls) == 3
+    always.append(1)
+    assert ask(s, "/" + quote_id)["once"] == "unknown"                                       # never quiet: not "none" and not "once"
 
 
 def test_the_gateway_takes_only_the_job_that_was_asked_for(make):                            # noqa: F811
@@ -256,6 +264,6 @@ def test_the_gateway_takes_only_the_job_that_was_asked_for(make):               
     quote_id, _ = start(s)
     doc = ask(s, "/" + quote_id)
     work.read(work.ONE.name, doc, PROJECT, quote_id)
-    for bad, asked in [(doc, vid(1)), ({**doc, "held_nano": "1"}, quote_id), ({**doc, "tries": 3}, quote_id)]:
+    for bad, asked in [(doc, vid(1)), ({**doc, "held_nano": "1"}, quote_id), ({**doc, "tries": 3}, quote_id), ({**doc, "calls": 1}, quote_id), ({**doc, "counted": "runs"}, quote_id)]:
         with pytest.raises(ValueError):
             work.read(work.ONE.name, bad, PROJECT, asked)

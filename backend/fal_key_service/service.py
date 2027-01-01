@@ -10,6 +10,8 @@ What it may do is fixed in three places that do not depend on each other:
     POST /v1/open   {permit}                 -> {key}      a public key made for this permit, in memory only
     POST /v1/save   {permit, packet}         -> {state}    saved | refused | unclear
     POST /v1/tidy   {}                       -> {off}      switches off what the ledger names; safe at any time
+    GET  /v1/who                             -> {may}      for the rollout's check: what this caller may ask for. It asks neither
+                                                           the ledger nor the vault, so it can change nothing
     GET  /healthz
 
 Two things let a caller in, and both are needed: its own managed identity, checked here for every address (fal_key_callers),
@@ -70,13 +72,18 @@ class KeyVault:
                                   permit_redirects=False, logging_enable=False, connection_timeout=5, read_timeout=15)
         self._client = client
 
+    # answers by which the vault itself says that it did nothing. 409 can mean that somebody else's write is under way, so it is not here
+    SURE = frozenset((400, 401, 403, 404, 405, 413, 415, 429))
+
     def _call(self, fn):
+        """Refused only when it is certain that nothing was written: one of these answers, in the vault's own words. The same number
+        from something in between, or any other answer, is unclear, and the save stays held until the version is found or ADMIN ends it."""
         from azure.core.exceptions import HttpResponseError
         try:
             return fn()
         except HttpResponseError as exc:
-            status = exc.status_code
-            if type(status) is int and 400 <= status < 500 and status != 408:
+            code = getattr(getattr(exc, "error", None), "code", None)
+            if exc.status_code in self.SURE and type(code) is str and code:
                 raise VaultRefused() from None
             raise VaultUnclear() from None
         except Exception:
@@ -241,6 +248,11 @@ def make_server(service, callers, address=("127.0.0.1", 8080)):
             self._reply(code, {"code": "invalid_request"})
 
         def do_GET(self):
+            if self.path == "/v1/who":
+                try:
+                    return self._reply(200, {"may": callers.check(self.path, self.headers.get_all("Authorization") or [])})
+                except NotACaller:
+                    return self._reply(403, {"code": "forbidden"})
             self._reply(*((200, {"ok": True}) if self.path == "/healthz" else (404, {"code": "not_found"})))
 
         def do_POST(self):

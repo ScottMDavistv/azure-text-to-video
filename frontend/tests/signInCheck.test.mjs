@@ -23,7 +23,7 @@ test('facts hold no name, account or token', () => {
 
 test('everything proven is PASS only when ADMIN also saw the second factor', () => {
   const points = judge(good)
-  assert.equal(points.length, 6)
+  assert.equal(points.length, 7)
   assert.equal(verdict(points, true), 'PASS')
   for (const saw of [false, null, undefined, 'yes']) assert.equal(verdict(points, saw), 'HOLD')
   assert.equal(verdict([], true), 'HOLD')
@@ -32,6 +32,18 @@ test('everything proven is PASS only when ADMIN also saw the second factor', () 
 test('what is missing or malformed is named, never shown', () => {
   assert.deepEqual(facts(token({ ver: undefined, auth_time: '5', amr: 'mfa' })).problems, ['ver missing', 'iat missing', 'auth_time malformed', 'amr malformed'])
   assert.equal(failed({ again: facts(token({ ver: '1.0', iat: T + 41, auth_time: T + 40, amr: ['mfa'] })) }), 1)
+})
+
+test('one malformed or missing claim in any of the three tokens is never a PASS', () => {
+  const base = { before: { iat: T + 2, auth_time: T, amr: ['pwd', 'mfa'] }, renewed: { iat: T + 13, auth_time: T, amr: ['pwd', 'mfa'] }, again: { iat: T + 41, auth_time: T + 40, amr: ['pwd', 'mfa'] } }
+  for (const when of Object.keys(base)) for (const bad of [{ ver: undefined }, { ver: 2 }, { iat: undefined }, { iat: '5' }, { auth_time: String(T) }, { amr: ['mfa', 5] }, { amr: ['mfa', ''] }, { amr: [] }, { amr: 'mfa' }]) {
+    const f = facts(token({ ...base[when], ...bad }))
+    assert.ok(f.problems.length, JSON.stringify(bad))
+    assert.equal(verdict(judge({ ...good, [when]: f }), true), 'HOLD', `${when} ${JSON.stringify(bad)}`)
+  }
+  // even if every other point would hold
+  assert.equal(verdict(judge({ ...good, again: { ...good.again, problems: ['amr malformed'] } }), true), 'HOLD')
+  assert.equal(verdict(judge({ ...good, again: { ...good.again, problems: undefined } }), true), 'HOLD')
 })
 
 test('the script that shows the page allows nothing but the page and Microsoft', async () => {

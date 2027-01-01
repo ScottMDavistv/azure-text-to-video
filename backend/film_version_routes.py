@@ -275,7 +275,9 @@ def _one(project, authorization, doc):
     return owner, base, settings, fv.settings_digest("one", base, settings)
 
 
-def _plan(project, authorization, doc):
+def _plan(project, authorization, doc, sure=None):
+    """``sure``: a list that gets everything that was checked for it, without its content."""
+    sure = [] if sure is None else sure
     if doc["kind"] == "one":
         return _one(project, authorization, doc)
     parts = {k for k in ("logo", "voice", "words") if doc[k] is not None}
@@ -291,7 +293,7 @@ def _plan(project, authorization, doc):
     with lv._reference_container() as container:
         if "logo" in parts:
             picture = fl.stored(container, project, doc["logo"]["image"])
-            lv.safe(project, lambda: [cs.Item("logo", None, picture, shrink=lv.smaller_picture)])      # before a still, a price or a video shows it
+            sure.extend(lv.safe(project, lambda: [cs.Item("logo", None, picture, shrink=lv.smaller_picture)]))      # before a still, a price or a video shows it
             known = fl.facts(picture)
             settings["logo"] = fl.checked({**known, "appearances": doc["logo"]["appearances"]}, base["seconds"])
         about = doc["voice"] or doc["words"]
@@ -314,7 +316,7 @@ def _plan(project, authorization, doc):
             raise voice.VoiceRefused("script_too_long")              # said before it is paid: so much cannot be checked in one reading
         settings["units"] = film_words.units(settings["words"], script)
     if about is not None:
-        lv.safe(project, lambda: _said(doc["voice"], settings, script))
+        sure.extend(lv.safe(project, lambda: _said(doc["voice"], settings, script)))
         now = fv.Limits(os.environ).services
         if not services_on() or now is None:
             raise fv.VersionRefused("services_off")
@@ -450,7 +452,8 @@ async def approve_version(project_id: UUID, request: Request):
     doc = _asked(await _bytes(request, MAX_BODY, "invalid_request"), {"version_id", "settings_digest", "maximum_micro", "approve_before"})
 
     def approve():
-        owner, base, settings, digest = _plan(pid, authorization, doc)
+        sure = []
+        owner, base, settings, digest = _plan(pid, authorization, doc, sure)
         if (doc["settings_digest"], doc["maximum_micro"]) != (digest, limits.maximum(doc["kind"], settings)) or type(doc["maximum_micro"]) is not int:
             raise fv.VersionRefused("confirm_mismatch")
         store = fv.Store(_versions_table())
@@ -458,6 +461,8 @@ async def approve_version(project_id: UUID, request: Request):
         if not fv._uuid(doc["version_id"]):
             raise fv.VersionRefused("version_invalid")
         _aside(pid, base, settings, doc["kind"], doc["version_id"])
+        if sure:                                                     # the last thing before the approval is written: all of it at once
+            lv.admit(pid, f"version:{doc['version_id']}", digest, sure)
         v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
         return _view(_send(store, v, limits))
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
@@ -503,12 +508,14 @@ async def describe_film(project_id: UUID, request: Request):
             text = film_words.unpack(data, name)
             words = film_words.checked({"task": "describe", "script": name}, text)
             settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
-            lv.safe(pid, lambda: [cs.Item("shot" if n else "look", n or None, t) for n, t in enumerate([text["look"], *text["shots"]]) if t.strip()])
+            sure = lv.safe(pid, lambda: [cs.Item("shot" if n else "look", n or None, t) for n, t in enumerate([text["look"], *text["shots"]]) if t.strip()])
             money = store.money(pid, limits)                        # a full day's limit does not use up a try
             if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
                 raise fv.VersionRefused("preview_limit_reached")
             _keep_text(pid, data, name, limits)
             new = {"id": str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{len(tries) + 1}")), "day": now.date().isoformat()}
+            if sure:
+                lv.admit(pid, f"version:{new['id']}", fv.settings_digest("words", base, settings), sure)
             v = store.begin(new["id"], project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits, tries=(tries, etag, new))
             if v is None:
                 continue
@@ -623,7 +630,7 @@ async def check_film(project_id: UUID, request: Request):
             return answer("before")
         if v is not None and _copies_of(v):
             _copied(checks, pid, v)
-            if all(checks.verdict(pid, f[2]) is not None for f in _copies_of(v)):       # only then every part has a final one
+            if all((s := checks.verdict(pid, f[2])) is not None and safety.final(s) for f in _copies_of(v)):       # only then every part has a final one
                 files = _copies_of(v) if v["kind"] == "one" else [*files, *_copies_of(v)]
         seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
         held = [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]
@@ -649,6 +656,8 @@ async def check_film(project_id: UUID, request: Request):
                 continue
             if last is not None and last["state"] != fv.READY and store.clock() < datetime.fromisoformat(last["endedAt"] or last["intentEndsAt"]) + NOT_AT_ONCE:
                 return answer("unchecked")                           # what stopped it, a limit for example, is probably still there
+            if last is not None and last["state"] == fv.READY and store.clock() < datetime.fromisoformat(last["endedAt"]) + safety.PATIENCE:
+                return answer("unchecked")                           # a part without an answer is not asked again so soon; no look is used up for it
             if (n > 1 or unsure) and not doc["again"]:                # a second look only when somebody asks for it
                 return answer("unchecked")
             if safety.settings(os.environ) is None:                  # switched off later: held back stays held back

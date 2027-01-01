@@ -46,7 +46,7 @@ def on(studio, monkeypatch):  # noqa: F811
     def inspect(project, sha, frames, sound, seconds, language, said, scene, aside):
         frames = [(at, jpeg + BAD.encode() if at == st.bad_frame else jpeg) for at, jpeg in frames]
         return cs.look_at(sha, frames, sound, seconds, language, script=said, scene=scene, aside=aside, project=project, store=store, client=client, conf=conf, listen=lambda d, c: st.words(d, c))
-    st.look = lambda: st.run(services=st.azure.services, inspect=inspect, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
+    st.look = lambda: st.run(services=st.azure.services, inspect=inspect, still=store, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
     st.store, st.conf = store, conf
     return st
 
@@ -112,6 +112,8 @@ def test_what_could_not_be_checked_is_looked_at_again_without_rendering(on):
     assert state(st) == "checking" and st.look()["state"] == "ready"
     assert state(st) == "unchecked" and code(st.s.play(st.quote_id)) == (409, "content_not_checked")
     st.azure_safe.broken, posts = None, st.s.fal.posts
+    assert state(st, again=True) == "unchecked"                                            # not at once
+    st.s.clock.t += cs.PATIENCE
     assert state(st, again=True) == "checking" and st.look()["state"] == "ready"
     assert state(st) == "passed" and st.s.fal.posts == posts
 
@@ -158,6 +160,7 @@ def test_arabic_that_was_checked_as_text_is_trusted_and_only_then(on, monkeypatc
         m.setattr(st.store, "_read", lambda key: (None, None) if key.startswith("words:") else row(key))
         assert state(st, version=vid(1)) == "checking" and st.look()["state"] == "ready" and state(st, version=vid(1)) == "unchecked"
     assert code(st.get(f"film-versions/{vid(1)}/file/ar")) == (409, "content_not_checked")
+    st.s.clock.t += cs.PATIENCE
     assert state(st, version=vid(1), again=True) == "checking" and st.look()["state"] == "ready"
     assert state(st, version=vid(1)) == "passed" and st.get(f"film-versions/{vid(1)}/file/ar").status_code == 200 and "ar" not in listened
 
@@ -174,7 +177,7 @@ def test_a_finding_at_any_second_is_found_and_weighs_more_than_a_gap(world):  # 
 
     def deaf(s, c):
         raise cs.NoAnswer
-    assert go("c" * 64, fine, deaf, sound=b"c") == cs.UNCHECKED and go("c" * 64, fine, sound=b"c") == cs.PASSED                       # checked again, and passes
+    assert go("c" * 64, fine, deaf, sound=b"c") == cs.UNCHECKED and go("c" * 64, fine, sound=b"c") == cs.UNCHECKED                       # not at once
     assert go("a" * 64, [(0, BAD.encode())]) == cs.PASSED                                                    # final for these bytes: nothing is asked
     assert go("d" * 64, [(0, BAD.encode())], deaf, sound=b"d") == cs.REFUSED
     assert refused(lambda: go("e" * 64, []))[0] == "safety_unavailable"

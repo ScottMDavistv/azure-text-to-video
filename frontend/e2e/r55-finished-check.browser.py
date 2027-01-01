@@ -62,6 +62,8 @@ def main():
             picture(page, "30-not-checked")
             assert saved == []
 
+            expect(player).to_contain_text("You can check it again after 30 minutes.")
+            assert says("later") == 200                          # the half hour has passed
             says("fine")
             player.get_by_role("button", name="Check again").click()
             expect(player).to_contain_text("Studio is checking this video.")
