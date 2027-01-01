@@ -31,7 +31,7 @@ HD = {code: tuple(f"{v}:DragonHDLatestNeural" for v in names) for code, names in
     "en": ("en-US-Ava", "en-US-Andrew"), "fr": ("fr-FR-Vivienne", "fr-FR-Remy"), "de": ("de-DE-Seraphina", "de-DE-Florian"), "it": ("it-IT-Isabella", "it-IT-Alessio"),
     "ja": ("ja-JP-Nanami", "ja-JP-Masaru"), "zh": ("zh-CN-Xiaochen", "zh-CN-Yunfan"), "ko": ("ko-KR-SunHi", "ko-KR-Hyunsu"), "es": ("es-ES-Ximena", "es-ES-Tristan")}.items()}
 # 5.5 (R256): a tone is one fixed Azure style, only for high-definition voices in a language where it was heard and accepted.
-# tone: (the style, how much longer the same words take). "calm" was measured in 5.5-T2; the others wait for their own test.
+# tone: (the style, how much longer the same words take). Measured in 5.5-T2 and 5.5-T3; ADMIN heard and accepted all three on January 1, 2027.
 TONES = {"calm": ("calm", 1.5), "warm": ("friendly", 1.1), "lively": ("cheerful", 1.0)}
 TONED = frozenset({"en"})
 # spoken characters in a second at a calm pace; only for the estimate before payment
