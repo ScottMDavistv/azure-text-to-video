@@ -404,6 +404,71 @@ def test_a_finding_between_the_attempt_and_the_word_to_send_still_stops_it(on, m
     assert s.fal.posts == posts and s.money() == held                # the unsent attempt is taken back; nothing is sent
 
 
+def test_the_words_and_their_translation_back_are_judged_together(on, monkeypatch):  # noqa: F811
+    """V10, round 8: the version's own words and the job's translations back into English are two admissions, and one question."""
+    st = on
+    state(st)
+    st.look()
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "ar"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202
+    project, real, judge, looks = project_of(st), cs.Store.still_admitted, cs.Store._judge, []
+    original = cs.Item("line", 1, TEXT["lines"][0]["text"]["en"], "en")
+
+    def still(me, *works, **k):
+        looks.append(works)
+        if len(works) == 2 and sum(len(w) == 2 for w in looks) == 1:
+            st.store._commit(st.store._named_again(project, ["text:" + "9" * 64]))                # something changed, so everything is read again
+
+            def judged(store, project_, items):                      # and while it is read, a word that was read already gets a stricter decision
+                monkeypatch.setattr(cs.Store, "_judge", judge)
+                got = judge(store, project_, items)
+                worse(st, project, original)
+                return got
+            monkeypatch.setattr(cs.Store, "_judge", judged)
+        return real(me, *works, **k)
+    monkeypatch.setattr(cs.Store, "still_admitted", still)
+    told = st.look()
+    assert (told["state"], told["reason"]) == ("failed", "content_refused") and not [c for c in st.azure.paid if c[0] == "speech"]
+    assert [c for c in st.azure.paid if c[0] == "translate"] and looks[-1][1].endswith(":english")
+
+
+def test_unchanged_results_go_on_without_another_question(on):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "ar"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
+    work = next(k[1].removeprefix(f"admitted:{cs.POLICY}:") for k in st.table.rows if k[1].startswith("admitted:") and k[1].endswith(":english"))
+    asked, spent = len(st.azure_safe.calls), st.store.spent()
+    st.store._commit(st.store._named_again(project_of(st), ["text:" + "9" * 64]))
+    st.store.still_admitted(work, work.removesuffix(":english"))
+    assert (len(st.azure_safe.calls), st.store.spent()) == (asked, spent)
+    with pytest.raises(cs.SafetyRefused):
+        st.store.still_admitted(work, "version:another")
+
+
+def test_a_look_that_took_too_long_proves_nothing(on, monkeypatch):  # noqa: F811
+    import finishing_job_main as job
+    import ledger_worker_main as lwm
+    st, s = on, on.s
+    state(st)
+    st.look()
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202
+    monkeypatch.setattr(job, "LOOK_LASTS", -1)
+    assert st.look()["reason"] == "content_unchecked" and not st.azure.paid
+    q, posts, now = s.quote(), s.fal.posts, [1000.0]                 # the rendering job: the send window of 20 seconds holds the look too
+    assert s.build(q, s.preview(q).json()).status_code == 200
+    held = s.money()
+    from ledger_worker import run_shot
+
+    def slow():
+        now[0] += 21
+    monkeypatch.setattr(lwm, "run_shot", lambda *a, **k: run_shot(*a, **{**k, "clock": lambda: now[0], "last": slow}))
+    _, report = s.lane()
+    assert s.fal.posts == posts and report["shots"][0]["detail"] == "input_check_slow" and s.money() == held
+
+
 def test_the_rendering_jobs_switch_is_off_or_whole():
     import ledger_worker_main as lwm
     assert lwm.input_gate({}) is None and lwm.input_gate({"LEDGER_INPUT_CHECK": "0"}) is None

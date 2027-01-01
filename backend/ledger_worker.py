@@ -57,6 +57,7 @@ SENT, NOT_SENT, SEND_UNKNOWN = "sent", "not_sent", "unknown"
 # refused the write). Only that outcome is repeated, a bounded number of times.
 INTENT_RETRY_SECONDS = (0.3, 0.7, 1.5, 3.0, 5.0)
 MARK_RETRY_SECONDS = (0.2, 0.4, 0.8, 1.6)
+LOOK_SECONDS = 8.0                       # the last look's share of the send window; the two steps after it need the rest
 MARK_RETRY_BUDGET_SECONDS = 6.0          # of the send window, from its fixed start; the POST needs the rest
 
 
@@ -630,8 +631,8 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
     repeated: it goes to the recovery view, as before.
 
     5.5: ``last`` is asked between the two, when only the ledger's word to send is missing. If it names a reason, nothing is sent; the
-    attempt stays unsent and the next run takes it back, as after any run that ended here. So at most the send window of 20
-    seconds lies between this look and the request to Fal."""
+    attempt stays unsent and the next run takes it back, as after any run that ended here. The send window
+    of 20 seconds begins before this look, so an older one sends nothing."""
     intent = client.command("create_intent", {"item_key": item_key}, execution_id=execution_id)
     for wait in INTENT_RETRY_SECONDS:
         if intent.kind != RETRY:
@@ -644,10 +645,12 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
         return ShotResult("no_intent", detail=intent.code or intent.kind)
     attempt, command_id, tag = intent.result["attempt"], intent.result["sendCommandId"], intent.result["tag"]
 
+    started_at = clock()                            # the absolute deadline is fixed from here: this last look counts too
     why = last()
-    if why is not None:
+    if why is None and clock() - started_at > LOOK_SECONDS:
+        why = "input_check_slow"
+    if why is not None:                             # no right to send was asked for, so none is used up
         return ShotResult("held", detail=why)
-    started_at = clock()                            # the absolute deadline is fixed from here
     mark_args = {"attempt_key": attempt, "command_id": command_id, "payload_b64": b64encode(payload).decode()}
     if binding is not None:                         # v3 §10.3: the credential this send will use
         mark_args.update(binding)
