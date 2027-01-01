@@ -3091,11 +3091,12 @@ class Ledger:
                 hi = min(_fact_time(_fact_at(lo) + step), c["settledTo"])
                 if lo < hi:
                     again.append((c["sweptAt"], {"feed": feed, "kind": "sweep", "from": lo, "to": hi}))       # the list whose last round is oldest
-        ended = {r["request_id"] for r in self._evidence("reqterm")} if attempts else set()
-        terms = {a["requestId"] for a in attempts if a.get("requestId")} | {x for a in attempts for x in self._tag_linked(a, self._evidence("tag"))}
+        tags = self._evidence("tag") if attempts else []
+        terms = {a["requestId"] for a in attempts if a.get("requestId")} | {x for a in attempts for x in self._tag_linked(a, tags)}
+        terms = [x for x in sorted(terms) if self._get("ev:reqterm:t-" + x) is None]
         return {"baselineAt": acct["baselineAt"], "feeds": feeds, "problem": self._coverage_problem(acct), "residual": self._residual_terms(acct),
                 "next": urgent + sorted(behind, key=lambda x: x["from"]) + [x for _, x in sorted(again, key=lambda x: x[0])],
-                "terms": sorted(terms - ended)[:50], "oldList": self.coverage != "enforce" and len(self._rows("reqbind:")) <= COVERAGE_OLD_LIST}
+                "terms": terms[:50], "oldList": self.coverage != "enforce" and len(self._rows("reqbind:")) <= COVERAGE_OLD_LIST}
 
     def _recon_row(self, acct, obs, epoch, obs_gen):
         """The reconciliation of one generation. With coverage in force it is the mark that all three lists were covered to

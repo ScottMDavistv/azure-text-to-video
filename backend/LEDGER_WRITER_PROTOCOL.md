@@ -716,36 +716,62 @@ Order of switching on: writer and collector of 5.5 first, then `LEDGER_PRICE_EXA
 ## 5.5: lasting coverage (R246), off unless the writer has `LEDGER_COVERAGE`
 
 Fal shows requests and bills for 90 days. The ledger keeps what it showed: one create-only row for each request (`seen:req:`),
-its end (`seenend:`), each bill (`seen:bill:`) and each tagged bill (`seen:tag:`), and for each of the three lists how far it is
-covered since the baseline without a gap (`cov:`). Switched off, `record_coverage` answers `unknown_command` and the read
-`coverage` answers `unknown_read`, as a 5.4.4 writer does, and no such row exists.
+its end (`seenend:`), each bill (`seen:bill:`) and each bill of the tagged list (`seen:tag:`, also without our tag), and for
+each of the three lists how far it is covered since the baseline without a gap (`cov:`). Switched off, `record_coverage`
+answers `unknown_command` and the read `coverage` answers `unknown_read`, as a 5.4.4 writer does, and no such row exists.
 
 | Setting | Value | Meaning |
 |---|---|---|
 | Writer `LEDGER_COVERAGE` | `record` | keeps the record, decides nothing |
 | | `enforce` | activation, Resume, the proof for a lost send and `ready` use the record |
-| Balance reader `LEDGER_COVERAGE` | `both` | sends the lists in the new form, and the old `recon` row as well |
-| | `only` | no longer reads every ID since the baseline on every run |
-| Writer `LEDGER_COVERAGE_RESIDUAL` | `accepted` | ADMIN accepts that a bill later than 89 days cannot be found at Fal |
+| Balance reader `LEDGER_COVERAGE` | `both` | sends the lists in the new form, and the old `recon` row as well, up to 200 IDs |
+| | `only` | no longer reads every ID since the baseline |
+| Writer `LEDGER_COVERAGE_RESIDUAL` | the value `residual` of the read `coverage` | ADMIN accepts that a bill later than 89 days cannot be found at Fal, for exactly this account, baseline and limit. Anything else stops the writer at its start or counts for nothing |
 
 ### `record_coverage`
 - roles: Collect. owner: no. args: `epoch`, `claim`, `gen`, `read`, `facts`; one part of one complete read of one list. `read` is
-`{feed, kind, start, end, part, parts, digest}`; a part holds at most 45 requests or 90 bills. It answers `{state, problem}`:
-`partial`, `complete` or `refused`. Coverage moves only with the last part, in the same transaction, and only if the list is
-exactly the announced one, holds every fact known from its time unchanged, every bill is already in the ledger, and it starts at
-least 2 hours before the end of what is covered. Otherwise `problem` is `gap`, `contradicted`, `conflict`, `bill_not_recorded` or
-`too_many_open`. A part sent again is answered without a write; a missing, changed or reordered part is refused.
+`{feed, kind, start, end, part, parts, digest, scope}`; a part holds at most 42 requests or 84 bills. `digest` binds every field of
+every fact of the whole list, `scope` the models that were asked for. It answers `{state, problem}`: `partial`, `complete`,
+`refused` or `narrowed`. A part sent again is answered without a write; a missing, changed or reordered part is refused.
+- Coverage moves only with the last part, in the same transaction, and only if the list is exactly the announced one, holds every
+fact known from its time unchanged, every bill and every tag is in the ledger with the same content, and it starts where the
+list is settled, or earlier. A list is settled two hours after its time. Otherwise `problem` is `gap`, `contradicted`,
+`conflict`, `bill_not_recorded`, `tag_not_recorded` or `scope_changed`.
+- kinds: `recent` goes on from what is covered; `sweep` reads an old piece again; `check` reads the place of a contradiction
+again; `dense` (no facts) says that a piece holds more than a run can carry: the next one is half as long.
+
+### A contradiction
+Something shown before is missing (`contradicted`), or is different now (`conflict`): also an ended request that is open again, or
+a bill that differs from the one in the ledger. It becomes a row of its own (`covissue:`) with its facts in the same moment,
+also when the rest of that read never arrives. **From then on nothing new is approved, sent, resumed or given back.** Only a
+complete read of its own place that shows every fact as it was resolves it. An ordinary good read elsewhere does not. If Fal
+never shows it again, it stays; there is no button that accepts it, only a reconciliation that ADMIN approves separately.
+
+### The history the ledger already had
+When all three lists are whole for the first time, they are compared with every ID in the older `recon` rows, every send and bill
+of ours, and every tag since the baseline (`covhistory`). Anything missing: `history_missing`, and nothing new. Activation and
+Resume make the same comparison again each time. The baseline is never set again.
 
 ### read `coverage`
-- roles: Collect, Api. body: `{}`. result, or null before a baseline: `{baselineAt, feeds, sweep, problem}`. It names the next read that is wanted. Every read reaches
-back to the oldest open request, the first send of the open plan and the newest fact known, so a list that wrongly comes back
-empty is a contradiction. `sweep` is an old piece to read again for late bills; all of the last 89 days are read again at
-least every 3 days, or nothing new is approved.
+- roles: Collect, Api. body: `{}`. result, or null before a baseline: `{baselineAt, feeds, next, oldList, problem, residual, terms}`.
+- `feeds`: for each list from where it is wanted; `to` null means up to now. It reaches back to what is settled, the first send of
+the open plan and the newest fact known, so a list that wrongly comes back empty is a contradiction.
+- `next`: pieces to read on their own, the most urgent first: a contradiction's place, then history not read yet, oldest first, then
+history to read again. A piece holds at most 200 facts; each finished piece is kept, so a run that dies loses one piece only.
+All of the last 89 days are read again at least every 3 days, or nothing new is approved (`not_read_again`).
+- Time that gets too old at Fal before it was read is kept on record (`covaged:`) and never taken for empty.
 
 With `enforce`, a problem makes `ready` false: an approval or a send is refused with the codes of today (`not_ready`,
 `insufficient_capacity`), and it goes on by itself once the lists are whole again. After a pause of more than 89 days the gap
 can never be closed from Fal; that is ADMIN's decision, never an assumption.
 
-**Order:** writer and balance reader of 5.5; writer `record`; reader `both`; when `coverage` shows no problem, writer `enforce`;
-then reader `only`. **Way back:** reader `both`, one finished run, then writer `record`. The rows stay. The first read must
-happen while the baseline is less than 89 days old (baseline about Dec 22, 2026: before about Mar 20, 2027).
+**A lost send** is given back only after two finished runs, at least an hour apart and both after the last contradiction was
+resolved. Each has its own receipt (`covgen:`), bound to that run's observation, claim, account, baseline and models.
+
+**A good run is not yet a complete record.** The balance reader's report says it apart: `coverage.complete` is true only if this
+run read all three lists up to now and the writer knows of no problem. Whoever switches R246 on waits for that, not for exit code 0.
+
+**Order:** writer and balance reader of 5.5; writer `record`; reader `both`; when `coverage.complete` is true in several runs in a
+row, writer `enforce`; then reader `only`. **Way back:** reader `both`, one finished run, then writer `record`. The rows stay. The
+first read must happen while the baseline is less than 89 days old (baseline about Dec 22, 2026: before about Mar 20, 2027).
+**A new model** needs the last 89 days read again with it before anything new is approved (`scope_changed`, `not_read_again`).

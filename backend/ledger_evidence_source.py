@@ -501,11 +501,13 @@ class FalEvidenceSource:
                 rows += self._bills(start, end) if feed == "bill" else self._tags(start, end)      # the same answer, read once
         return rows
 
+    def _history_waits(self):
+        return any(w["kind"] != "sweep" for w in self.coverage.get("next") or []) or self.coverage.get("problem") == "not_read_again"
+
     def _history_run(self, generation):
         """While the old list of every ID is still read too ("both"), a run has no calls for both of them. Once there are more IDs
         than a run can list, the old list is not read any more: it could not be read whole at Fal's speed."""
-        waiting = any(w["kind"] != "sweep" for w in self.coverage.get("next") or []) or self.coverage.get("problem") == "not_read_again"
-        return generation % COVERAGE_SWEEP_EVERY == 2 or waiting and generation % HISTORY_EVERY == 0 or self.coverage.get("oldList") is not True
+        return generation % COVERAGE_SWEEP_EVERY == 2 or self._history_waits() and generation % HISTORY_EVERY == 0 or self.coverage.get("oldList") is not True
 
     def _read_facts(self, feed, kind, start, end, limit):
         """One read for the writer, or None. ``dense``: more than one run can carry."""
@@ -597,7 +599,7 @@ class FalEvidenceSource:
         if ctx.get("freezeId") and not ctx.get("baselineAt"):
             self.diagnostics["pricing"] = "not read during the baseline freeze"
             return {shape: dict(INVALID_PRICE) for shape in sorted(self.shapes)}
-        if self.coverage and self.coverage_only and self.coverage.get("problem"):
+        if self.coverage and self.coverage_only and self.coverage.get("problem") and self._history_waits():
             self.diagnostics["pricing"] = "not read while the history is incomplete"      # R246: nothing can be approved or sent; its calls go to the history
             return {shape: dict(INVALID_PRICE) for shape in sorted(self.shapes)}
         try:                                         # P11h H2: the requests key must be this account's key
