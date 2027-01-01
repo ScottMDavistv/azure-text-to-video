@@ -1,8 +1,10 @@
 """R205 to R212 together: a pasted key goes the whole way through the real writer over HTTP, the real client, the key
 service and the three jobs' own entry points. Only Microsoft's signature, the vault and Fal are stand-ins."""
 from base64 import b64encode
+import contextlib
 import io
 import json
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -402,7 +404,12 @@ def test_while_the_old_billing_key_works_no_key_checks_itself(p):
     api = p.client(ROLE_API)
     got = api.command("key_check_open", {"purpose": "billing", "key_id_fp": FP, "ends_on": "2027-12-01"})
     assert got.code == "key_check_stale"
-    p.client(ROLE_COLLECT).command("record_key_refused", {"version": V["billing"]})
+    use = p.w.use("billing", version=V["billing"], fp=p.w.slot("billing")["active"]["keyIdFp"], proof=False)
+    p.w.over(use)                                                                # that run is over: its late word opens no way
+    assert p.client(ROLE_COLLECT).command("record_key_refused", {"version": V["billing"], "use_id": use}).result == {"noted": False}
+    assert api.command("key_check_open", {"purpose": "billing", "key_id_fp": FP, "ends_on": "2027-12-01"}).code == "key_check_stale"
+    use = p.w.use("billing", version=V["billing"], fp=p.w.slot("billing")["active"]["keyIdFp"], proof=False)
+    assert p.client(ROLE_COLLECT).command("record_key_refused", {"version": V["billing"], "use_id": use}).result == {"noted": True}
     assert api.command("key_check_open", {"purpose": "requests", "key_id_fp": FP, "ends_on": "2027-12-01"}).code == "key_check_stale"
     for odd in ("2027-13-01", "soon"):
         assert api.command("key_check_open", {"purpose": "billing", "key_id_fp": FP, "ends_on": odd}).code == "invalid_request"
@@ -773,3 +780,40 @@ def test_every_time_limit_of_the_three_jobs_is_the_one_that_is_looked_for():
             if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] in ("Thread", "Timer", "ThreadPoolExecutor", "ProcessPoolExecutor", "start_new_thread"):
                 made.append((name, ast.unparse(node)))
     assert [n for n, _ in made] == ["ledger_worker_main", "ledger_worker"] and "name=WORK_THREAD" in made[0][1] and "target=lookup" in made[1][1]
+
+
+def test_a_use_that_a_late_vault_read_adds_is_closed_too_when_its_work_ends(p, monkeypatch):
+    """Fresh look at V11, round 5: the read ran out of time, and its thread wrote the use down a moment later. At the first look
+    there was no use yet, so nothing was closed, and the old key could never be switched off without ADMIN."""
+    real, plain = ledger_worker_main._bounded, jobs.begin_use
+    monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof, claim=None: _as_recorded(plain, client, purpose, version, H("r"), proof))
+
+    def work(client, lane, env, may_send, source, read_fal_key, post, out):
+        with pytest.raises(ledger_worker_main.PreflightTimeout):
+            real(read_fal_key, 0.1)
+        return 0
+    monkeypatch.setattr(ledger_worker_main, "_lane_main", work)
+    p.w.resume(vault=V["render"])
+
+    def slow():
+        time.sleep(0.6)
+        return KEY
+    ledger_worker_main.main([], env={"LEDGER_LANE": "long-video", "LEDGER_KEY_VERSIONS": "1", "LEDGER_DEPLOYMENT_IMAGE_DIGEST": "sha256:" + H("d"), "LEDGER_DEPLOYMENT_REVISION": "lane--r1",
+                                      "AZURE_CLIENT_ID": str(uuid.UUID(int=7)), "STUDIO_FAL_VAULT_NAME": "kv-made-up"},
+                            connect=lambda e: p.client(ROLE_DISPATCH["long-video"]), source=object(), read_fal_key=slow, out=io.StringIO())
+    rows = [r for k, r in p.w.table.rows.items() if k[1].startswith("keyrun:") and r["purpose"] == "render"]
+    assert rows and {r["state"] for r in rows} == {"over"} and open_runs(p, "render") == {}
+
+
+def test_work_that_begins_while_we_wait_for_other_work_is_seen():
+    bounded, go = ledger_worker_main._bounded, threading.Event()
+
+    def outer():
+        time.sleep(0.3)
+        with contextlib.suppress(ledger_worker_main.PreflightTimeout):
+            bounded(lambda: go.wait(20), 0.2)                                    # its own work outlives it
+    with pytest.raises(ledger_worker_main.PreflightTimeout):
+        bounded(outer, 0.1)
+    assert jobs.still_at_work(1.5) is True
+    go.set()
+    assert jobs.still_at_work(5) is False

@@ -236,6 +236,7 @@
    "STUDIO_SPEECH_HD_MICRO_PER_MILLION",
    "STUDIO_VOICE_TONES",
    "STUDIO_FILM_PRICES",
+   "STUDIO_VERSIONS_TABLE_ID",
    "STUDIO_SEGMENT_LIBRARY",
    "STUDIO_FAL_KEYS",
    "STUDIO_FAL_EXPIRY_DAYS",
@@ -295,7 +296,10 @@
      "probes": [
       "api-programs"
      ],
-     "image": "@@API_IMAGE@@"
+     "image": "@@API_IMAGE@@",
+     "env": {
+      "STUDIO_VERSIONS_TABLE_ID": "@@VERSIONS_TABLE_ID@@"
+     }
     },
     {
      "id": "api-visitors",

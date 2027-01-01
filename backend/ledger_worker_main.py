@@ -465,7 +465,7 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     try:
         return _lane_main(fal_key_jobs.lane_client(client, uses) if env.get("LEDGER_KEY_VERSIONS", "0") != "0" else client, lane, env, may_send, source, read_fal_key, post, out)
     finally:
-        if uses:
+        if env.get("LEDGER_KEY_VERSIONS", "0") != "0":          # also with no use yet: a read that is just ending may still add one
             fal_key_jobs.end_uses(client, uses)
 
 

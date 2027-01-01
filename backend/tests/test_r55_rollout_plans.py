@@ -88,7 +88,9 @@ def test_the_first_part_touches_only_what_the_mp4_needs_and_opens_the_new_way_la
     order = list(s)
     assert order.index("voice") < order.index("api") < order.index("api-visitors") < order.index("studio") < order.index("voice-switches") < order.index("api-switches") and "voice-every-minute" not in order
     first = [s[k] for k in order[:order.index("voice-switches")]]
-    assert all("env" not in x for x in first)                                              # new programs first, every switch off
+    # new programs first, every switch off. The API's first start gets the whole name of the approved table (R220, review V12a): without
+    # it a saved clip could go into no new plan. It switches nothing on
+    assert {k: x["env"] for k, x in zip(order, first) if "env" in x} == {"api": {"STUDIO_VERSIONS_TABLE_ID": "@@VERSIONS_TABLE_ID@@"}}
     for k in ("STUDIO_FILM_ONE_FILE", "STUDIO_SPEECH_HD_MICRO_PER_MILLION", "STUDIO_VOICE_TONES", "STUDIO_FINISHING_PRICES_READ"):
         assert s["voice-switches"]["env"][k] == s["api-switches"]["env"][k]
     assert all(s[k]["no_visitors"] and s[k]["probes"] for k in ("api", "api-switches"))
