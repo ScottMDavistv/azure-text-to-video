@@ -1,7 +1,7 @@
 """Release 5.5 (R220, offline): the private list of saved clips, their download and the bin.
 
-The real API, ledger writer, joining job and media checks over the synthetic Studio. ``Films`` adds to the stand-in for the
-private storage what the library and its job use: a listing, and a delete under an ETag.
+The real API, ledger writer, joining job and media checks over the synthetic Studio. ``films`` adds to the stand-in for the
+private storage what only the bin's job uses: a delete under an ETag.
 """
 import io
 import json
@@ -26,17 +26,13 @@ from test_r54_part3 import make, studio  # noqa: F401
 
 
 def films(s, monkeypatch):
-    """The synthetic storage with a listing and a delete; every delete is written down."""
+    """The synthetic storage with a delete; every one is written down."""
     c, c.deleted = s.container, []
-
-    def list_blobs(*, name_starts_with):
-        return [{"name": k, "size": v["path"].stat().st_size, "last_modified": s.clock()} for k, v in sorted(c.objects.items()) if k.startswith(name_starts_with)]
 
     def delete_blob(self, *, etag, match_condition):
         self._check(etag, match_condition)
         del c.objects[self.name]
         c.deleted.append(self.name)
-    c.list_blobs = list_blobs
     monkeypatch.setattr(MemBlob, "delete_blob", delete_blob, raising=False)
     return c
 

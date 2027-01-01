@@ -89,6 +89,7 @@ export function createVideoApi(options: {
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
   longVideoPrompts(projectId: string, quoteId: string, signal?: AbortSignal): Promise<OldPrompt[]>
+  segments(projectId: string): import('./filmSegments.mjs').SegmentsApi
   films(projectId: string): FilmsApi
   services(projectId: string): ServicesApi
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
