@@ -56,6 +56,7 @@ def main():
             row.get_by_role("button", name="Open").click()
             player = page.get_by_role("region", name="Player")
             expect(player).to_contain_text("This video could not be checked, so it stays private.", timeout=120000)
+            expect(player).not_to_contain_text("can be missed")
             expect(player.locator("video")).to_have_count(0)
             expect(page.get_by_role("button", name="Download video")).to_be_disabled()
             picture(page, "30-not-checked")
@@ -66,6 +67,7 @@ def main():
             expect(player).to_contain_text("Studio is checking this video.")
             picture(page, "31-being-checked")
             expect(player.get_by_role("button", name="Play")).to_be_visible(timeout=120000)
+            expect(player).to_contain_text("Something that shows only in between can be missed.")                # ADMIN, Jan 1, 2027: Studio says how it looks
             expect(page.get_by_role("button", name="Download video")).to_be_enabled()
             player.get_by_role("button", name="Play").click()
             page.wait_for_function("document.querySelector('video')?.readyState >= 1", timeout=30000)

@@ -10,7 +10,7 @@ import './FalKeys.css'
 
 type Setup = { status: (signal: AbortSignal) => Promise<unknown>; preview: unknown; run: unknown; stop: (signal: AbortSignal) => Promise<'stopped' | 'stop_pending_confirmation'> }
 type Props = { api: FalKeysApi; setup: Setup; signIn: () => Promise<string>; onClose: () => void; openSetup: () => void }
-type Step = { at: 'idle' | 'checking' | 'ready' | 'saving' | 'activating'; purpose: KeyPurpose; text: string; until?: string; rights?: string[] }
+type Step = { at: 'idle' | 'checking' | 'ready' | 'saving' | 'activating'; purpose: KeyPurpose; text: string; until?: string; rights?: string[]; itself?: boolean }
 
 const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { dateStyle: 'medium' })
 const at = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -28,6 +28,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [first, setFirst] = useState<KeysStart | null>(null)
+  const [endsOn, setEndsOn] = useState('')
   const [end, setEnd] = useState<{ key: FalKey | null; version: string | null; confirm: string } | null>(null)
   const input = useRef<HTMLInputElement | null>(null)
   const paste = useRef<Paste | null>(null)
@@ -59,27 +60,28 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
     const text = input.current?.value ?? ''
     if (input.current) input.current.value = ''                    // out of the page at once; only ``paste`` holds it now
     const signal = begin()
+    if (alone && !endsOn) { setNotice('Give the end date that Fal shows for the new key, then paste the key again.'); return }
     const mine = paste.current = createPaste({ api, signIn })
-    setStep({ at: 'checking', purpose, text: 'Looking the key up in Fal’s own list. This usually takes up to five minutes. You can leave this page open.' })
+    setStep({ at: 'checking', purpose, text: alone ? 'Reading…' : 'Looking the key up in Fal’s own list. This usually takes up to five minutes. You can leave this page open.' })
     try {
-      const got = await mine.check(purpose, text, { signal })
+      const got = await mine.check(purpose, text, { signal, ...(alone ? { endsOn } : {}) })
       if (signal.aborted) return
       if (!got.ok) { setStep(IDLE); setNotice(got.text); return }
-      setStep({ at: 'ready', purpose, text: '', until: got.result.expiresAt ?? undefined, rights: got.result.permissions ?? [] })
+      setStep({ at: 'ready', purpose, text: '', until: got.result.expiresAt ?? undefined, rights: got.result.permissions ?? [], itself: got.result.itself })
     } catch (cause) {
       if (!signal.aborted) { setStep(IDLE); setNotice(said(cause, 'The key could not be checked. Nothing was saved.')) }
     }
   }
 
-  async function turnOn() {
+  async function turnOn(old = false) {
     const signal = task.current && !task.current.signal.aborted ? task.current.signal : begin()
     const say = (text: string | null) => { if (!signal.aborted && text) setStep({ at: 'activating', purpose: 'render', text }) }
-    say('Saved. Turning the new key on. This takes up to ten minutes; if you close the page, press Continue later.')
+    say(old ? 'Turning the old key on again. This takes up to ten minutes. You can press the button again if you close the page.' : 'Saved. Turning the new key on. This takes up to ten minutes; if you close the page, press Continue later.')
     try {
       await activate(setup, { signal, onProgress: say, runCheck, checkDone, previewChecked, confirmChecked })
-      if (!signal.aborted) setNotice('The new render key is on. The ledger is still stopped. Press Resume in the ledger setup when you want to render.')
+      if (!signal.aborted) setNotice(`The ${old ? 'old' : 'new'} render key is on. The ledger is still stopped. Press Resume in the ledger setup when you want to render.`)
     } catch (cause) {
-      if (!signal.aborted) setNotice(said(cause, (cause instanceof Error && !('status' in cause) ? cause.message : 'The new key is saved, but it is not on yet.') + ' Press Continue to go on; there is nothing to paste again.'))
+      if (!signal.aborted) setNotice(said(cause, (cause instanceof Error && !('status' in cause) ? cause.message : old ? 'The old key is not on yet.' : 'The new key is saved, but it is not on yet.') + (old ? ' You can try again.' : ' Press Continue to go on; there is nothing to paste again.')))
     } finally { if (!signal.aborted) { setStep(IDLE); void refresh() } }
   }
 
@@ -95,7 +97,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
       if (signal.aborted) return
       if (done === 'unclear') { setStep(IDLE); setNotice(WORDS.key_outcome_unknown) }
       else if (ready.purpose === 'render') await turnOn()
-      else { setStep(IDLE); setNotice(`The new ${KEYS[ready.purpose].name.toLowerCase()} is saved. ${ready.purpose === 'clip' ? 'It is taken into use after the first shot it saves.' : 'It is taken into use after its first good run, in about five minutes.'} Until then the present one works on.`) }
+      else { setStep(IDLE); setNotice(`The new ${KEYS[ready.purpose].name.toLowerCase()} is saved. ${ready.purpose === 'clip' ? 'It is taken into use after the first shot it saves.' : ready.itself ? 'Its first run now checks it with Fal’s own list, in about five minutes. Only then is it taken into use. Look at the list below.' : 'It is taken into use after its first good run, in about five minutes.'}${ready.itself ? '' : ' Until then the present one works on.'}`) }
     } catch (cause) {
       if (signal.aborted) return
       const again = mine.held()
@@ -169,6 +171,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
 
   const keys = new Map(status?.keys.map(k => [k.purpose, k]))
   const chosen = keys.get(purpose)
+  const alone = purpose === 'billing' && chosen?.checksItself === true      // no key is left that could look this one up
   const blocked = !!status && (status.idle !== true || status.unclear !== null || !!chosen?.candidateVersion || chosen?.state === 'proving' || chosen?.oldStillOn === true)
   return <div className="studio-pages fal-keys">
     <header className="studio-head"><h1>Fal keys</h1><p className="muted">Four keys, each for one purpose. A key is never shown here.</p></header>
@@ -199,28 +202,32 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
             <td data-label="Last change: ">{k.replacedAt ? <>{at(k.replacedAt)}<span className="muted">by {k.savedBy}</span></> : 'Before this page'}{k.checkedAt && <span className="muted">Checked in Fal’s list {at(k.checkedAt)}</span>}{k.seenAt && <span className="muted">Seen at work {at(k.seenAt)}</span>}</td>
             <td><span className="studio-actions">
               {k.state === 'waiting_for_activation' && <button type="button" className="primary" disabled={working} onClick={() => { begin(); void turnOn() }}>Continue</button>}
+              {k.state === 'can_return' && <button type="button" className="primary" disabled={working || status.idle !== true} onClick={() => { begin(); void turnOn(true) }}>Turn it on again</button>}
               {k.candidateVersion && <button type="button" className="secondary" disabled={working || status.idle !== true} aria-label={`Discard the new ${KEYS[k.purpose].name.toLowerCase()}`} onClick={() => void askEnd(k)}>Discard the new one</button>}
               <button type="button" className="secondary" disabled={working} aria-label={`Check the ${KEYS[k.purpose].name.toLowerCase()} now`} onClick={() => void checkNow(k)}>{busy === k.purpose ? 'Checking…' : 'Check now'}</button></span></td>
           </tr>)}</tbody></table></div>
+        {status.keys.filter(k => k.refusedWhy).map(k => <p key={k.purpose}><strong>The last new {KEYS[k.purpose].name.toLowerCase()} was not taken into use.</strong> {WORDS[k.refusedWhy!] ?? 'Fal’s answer does not fit it.'} End it in Fal and make a new one.</p>)}
         {status.keys.filter(k => k.oldStillOn).map(k => <p key={k.purpose}>A {KEYS[k.purpose].name.toLowerCase()} that is no longer used is <strong>not switched off yet.</strong> That happens by itself while the ledger is stopped and no video is being built.</p>)}
         {status.keys.filter(k => k.endOldInFalSince).map(k => <p key={k.purpose}>The old or discarded {KEYS[k.purpose].name.toLowerCase()} is off here since {at(k.endOldInFalSince!)}. <strong>End it in Fal too,</strong> if you have not done so. Studio cannot do that.</p>)}
       </section>
       <section className="studio-card" aria-labelledby="fal-keys-new"><h2 id="fal-keys-new">Replace a key</h2>
         {status.idle !== true && <p>A key can be replaced only while the ledger is stopped and no video is being built. {status.sendingStopped !== true && <button type="button" className="secondary" disabled={busy !== null} onClick={() => void stop()}>Stop the ledger</button>}</p>}
         <form onSubmit={e => { e.preventDefault(); void check() }} autoComplete="off">
+          {alone && <p>The billing key in use has ended, or Fal refuses it. It is the key that looks up new ones, so <strong>a new billing key has to check itself.</strong> It is saved first. Its first run then asks Fal whose key it is, what it may do and when it ends, before Studio reads anything else with it. Give the end date that Fal shows.</p>}
           <div className="studio-fields">
             <label>Which key<select value={purpose} disabled={step.at !== 'idle' || working} onChange={e => { setPurpose(e.target.value as KeyPurpose); setNotice('') }}>{PURPOSES.map(p => <option key={p} value={p}>{KEYS[p].name}</option>)}</select></label>
             <label>New key from Fal<input ref={input} type="password" name="new-fal-key" autoComplete="off" autoCapitalize="off" spellCheck={false} disabled={step.at !== 'idle' || working || blocked} /></label>
+            {alone && <label>Ends in Fal on<input type="date" value={endsOn} disabled={step.at !== 'idle' || working || blocked} onChange={e => setEndsOn(e.target.value)} /></label>}
           </div>
           {step.at === 'idle' && <button type="submit" className="primary" disabled={working || blocked}>Check the key</button>}
         </form>
         {status.idle === true && blocked && <p className="muted">The last change is not finished yet.</p>}
         {step.at !== 'idle' && step.text && <p role="status">{step.text}</p>}
-        {step.at === 'ready' && <div><h3>This key is right</h3>
-          <dl className="studio-facts"><div><dt>For</dt><dd>{KEYS[step.purpose].name}</dd></div><div><dt>In the app’s Fal account</dt><dd>Yes</dd></div>
-            <div><dt>Rights</dt><dd>{step.rights?.join(', ')}</dd></div>{step.until && <div><dt>Ends</dt><dd>{at(step.until)}</dd></div>}</dl>
+        {step.at === 'ready' && <div><h3>{step.itself ? 'This key is not checked yet' : 'This key is right'}</h3>
+          <dl className="studio-facts"><div><dt>For</dt><dd>{KEYS[step.purpose].name}</dd></div>{step.itself ? <div><dt>Account, rights and end date</dt><dd>Checked with Fal in its first run</dd></div> : <><div><dt>In the app’s Fal account</dt><dd>Yes</dd></div>
+            <div><dt>Rights</dt><dd>{step.rights?.join(', ')}</dd></div>{step.until && <div><dt>Ends</dt><dd>{at(step.until)}</dd></div>}</>}</dl>
           {KEYS[step.purpose].model && <p className="muted">Fal does not tell Studio which models and addresses the key allows. Please check those in Fal yourself.</p>}
-          <p>{step.purpose === 'render' ? 'The present render key stops working as soon as the new one is saved. The ledger stays stopped.' : 'The present key works on until the new one has proven itself.'} You sign in again first.</p></div>}
+          <p>{step.purpose === 'render' ? 'The present render key stops working as soon as the new one is saved. The ledger stays stopped.' : step.itself ? 'If anything is not as approved, the key is discarded and never used. Resume stays off until it has passed.' : 'The present key works on until the new one has proven itself.'} You sign in again first.</p></div>}
         {step.at !== 'idle' && <div className="studio-actions">
           {step.at === 'ready' && <button type="button" className="primary" onClick={() => void save()}>{step.purpose === 'render' ? 'Save and activate' : 'Save'}</button>}
           {(step.at === 'ready' || step.at === 'checking') && <button type="button" className="secondary" onClick={cancel}>Cancel</button>}</div>}

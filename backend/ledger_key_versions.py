@@ -31,7 +31,7 @@ Safe by construction:
 - the old version is switched off only after the proof, only while nothing is built, and only the version that the proven
   one replaced. A proven key is never taken back.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import re
 import secrets
@@ -49,6 +49,7 @@ _ONE_RUN = ("billing", "requests")                # both are used by one run, so
 
 CHECK_LIFE = timedelta(minutes=10)                # from Fal's answer to the permit
 CHECK_WAIT = timedelta(minutes=30)                # how long an unanswered check stays open
+REFUSED_LIFE = timedelta(hours=1)                 # how long Fal's own no to the billing key in use counts
 PERMIT_LIFE = timedelta(minutes=5)
 SETTLE_AFTER = timedelta(minutes=10)              # an unclear write can still arrive for a while
 CLOSE_AFTER, CLOSE_LOOKS = timedelta(hours=1), 3  # before ADMIN may end an unclear write, and how often it was looked for
@@ -196,16 +197,91 @@ class KeyVersions:
             + self.l._op_new(operation_id, "key_start", args, result))
         return result
 
+    # ------------------------------------------------------------------ the billing key has ended: nothing can look a key up
+    def record_refused(self, caller, *, version):
+        """The balance reader: Fal itself refused the billing key in use (401 or 403). A slow or broken Fal is not told here."""
+        self.l._role(caller, ROLE_COLLECT)
+        acct, slot = self.l._begin(), self._slot("billing")
+        _need(slot is not None and self._part(slot, "active")["version"] == _match(VERSION_RE, version), "key_version_changed")
+        self.l._finish(acct, [self._put(slot, refusedVersion=version, refusedAt=_iso(self._now())), self.l._audit("keyRefusedByFal", caller, purpose="billing", version=version)])
+        return {"noted": True}
+
+    def _billing_gone(self):
+        """ADMIN, Jan 1, 2027: only then may a new billing key check itself. Its date is over, in Fal or in our vault, or Fal has
+        refused exactly this version within the last hour."""
+        slot, now = self._slot("billing"), self._now()
+        active = self._part(slot, "active")
+        return (now >= _utc(active.get("vaultEnd") or _iso(_utc(active["expiresAt"]) - timedelta(days=1)))
+                or (slot.get("refusedVersion") == active["version"] and now - _utc(slot["refusedAt"]) <= REFUSED_LIFE))
+
+    def _check_itself(self, acct, fp, ends_on):
+        """No key is left that could ask Fal about this one. ADMIN names the end date that Fal shows; it is taken a day early,
+        because his day and Fal's may differ. Nothing is believed: the key is only saved, and its first run has to show with
+        Fal's own list whose it is, what it may do and when it ends (``record_self``), before the ledger takes anything from it."""
+        try:
+            end = datetime.strptime(ends_on, "%Y-%m-%d").replace(tzinfo=timezone.utc) - timedelta(days=1)
+        except ValueError:
+            _refuse("invalid_request")
+        taken = any((self._part(self._slot(p), part) or {}).get("keyIdFp") == fp for p in PURPOSES for part in ("active", "candidate", "retiring"))
+        reason = "key_already_in_use" if taken else "key_ends_too_soon" if end - self._now() <= MIN_LEFT["billing"] else ""
+        cid, now = secrets.token_hex(16), _iso(self._now())
+        prior = self.l._get("keycheck:" + acct["keyCheckId"]) if acct.get("keyCheckId") else None
+        ops = [self.l._new("keycheck:" + cid, purpose="billing", keyIdFp=fp, state="refused" if reason else "passed", reason=reason, at=now, checkedAt=now,
+                           recheck=False, itself=True, endsOn=ends_on, effective=_canon_json({"mode": "", "permissions": [], "expiresAt": _iso(end)}))]
+        if prior is not None and prior["state"] == "open":
+            ops.append(self.l._upd(prior, state="superseded"))
+        return cid, ops
+
+    def record_self(self, caller, *, use_id, found, key_list_digest, team_fp=None, key_id_fp=None, effective=None):
+        """What Fal's list says about the billing key that read it, in its own proof run and before anything else is read. Any
+        doubt discards the key. Only after a yes can the run prove it, and its end date is now Fal's."""
+        self.l._role(caller, ROLE_COLLECT)
+        _fp(key_list_digest), _need(type(found) is bool)
+        acct, slot = self.l._begin(), self._slot("billing")
+        use = self.l._get("keyuse:" + _match(ID_RE, use_id))
+        cand = self._part(slot, "candidate")
+        _need(use is not None and use["state"] == "open" and use["byOid"] == caller.oid and cand is not None and cand.get("itself") is True
+              and slot.get("proofId") == use_id and use["version"] == cand["version"], "key_version_changed")
+        _need(not found or key_id_fp == cand["keyIdFp"])
+        reason = self._judge("billing", cand["keyIdFp"], found, team_fp, effective, True)
+        if not reason and not timedelta(0) <= _utc(effective["expiresAt"]) - _utc(cand["expiresAt"]) <= timedelta(days=3):
+            reason = "key_other_end_date"                # not the key whose date ADMIN read in Fal
+        audit = self.l._audit("keySelfCheck", caller, version=cand["version"], use=use_id, reason=reason, keyListDigest=key_list_digest)
+        if reason:
+            self.l._finish(acct, [self._put(slot, candidate=None, retiring=cand, failed=0, proofId="", refusedWhy=reason),
+                                  self.l._upd(use, state="discarded", endedAt=_iso(self._now())), audit], keyFence=self._fence_after(acct, "billing"))
+            return {"state": "refused"}
+        good = {k: v for k, v in cand.items() if k != "itself"} | {"expiresAt": effective["expiresAt"], "vaultEnd": _iso(_utc(cand["expiresAt"]) - timedelta(days=1))}
+        self.l._finish(acct, [self._put(slot, candidate=good), audit])
+        return {"state": "passed"}
+
+    # ------------------------------------------------------------------ the old render key may come back
+    def may_return(self, acct, act):
+        """ADMIN, Jan 1, 2027: a key change alone ended this activation, every write is over, no new render key is left, and the
+        ledger still names this very version and key. ADMIN then activates it with the usual attested check; nothing resumes."""
+        by = self.l._get("keypermit:" + act["endedBy"]) if act is not None and act.get("state") == "revoked" and act.get("endedBy") else None
+        slot = self._slot("render")
+        if by is None or slot is None or self._open_write(acct) is not None or slot.get("candidate"):
+            return False
+        active = self._part(slot, "active")
+        return (active["version"], active["keyIdFp"]) == (act["vaultVersion"], act["keyIdFp"]) and self._now() < _utc(active["expiresAt"])
+
     # ------------------------------------------------------------------ R209: the check, before anything is saved
-    def open_check(self, caller, *, purpose, key_id_fp=None):
+    def open_check(self, caller, *, purpose, key_id_fp=None, ends_on=None):
         """Only the fingerprint of the key's ID. Without one: the key that is in use now (R244). It changes no key, so it
-        needs no new sign-in. One is open at a time."""
+        needs no new sign-in. One is open at a time. ``ends_on``: only for a new billing key while the one in use is over."""
         self.l._role(caller, ROLE_API)
         _purpose(purpose)
         acct = self.l._begin()
         slot = self._slot(purpose)
         _need(slot is not None, "keys_not_started")
         key_id_fp = self._in_use(purpose, slot, self.l._activation(acct))["keyIdFp"] if key_id_fp is None else _fp(key_id_fp)
+        if purpose == "billing" and key_id_fp != self._part(slot, "active")["keyIdFp"] and self._billing_gone():
+            _need(ends_on is not None, "key_checks_itself")
+            cid, ops = self._check_itself(acct, key_id_fp, ends_on)
+            self.l._finish(acct, ops + [self.l._audit("keyCheckItself", caller, purpose=purpose, check=cid)], keyCheckId=cid)
+            return {"checkId": cid}
+        _need(ends_on is None, "key_check_stale")         # the billing key in use works again: it does the looking up
         cid = secrets.token_hex(16)
         prior = self.l._get("keycheck:" + acct["keyCheckId"]) if acct.get("keyCheckId") else None
         ops = [self.l._new("keycheck:" + cid, purpose=purpose, keyIdFp=key_id_fp, state="open", reason="", at=_iso(self._now()),
@@ -277,7 +353,7 @@ class KeyVersions:
             state = "unanswered"
         return {"purpose": row["purpose"], "state": state, "reason": row.get("reason") or None,
                 "checkedAt": row.get("checkedAt") or None, "expiresAt": eff.get("expiresAt"),
-                "permissions": eff.get("permissions"), "recheck": row["recheck"] is True}
+                "permissions": eff.get("permissions"), "recheck": row["recheck"] is True, "itself": row.get("itself") is True}
 
     # ------------------------------------------------------------------ the permit: one save of exactly this key
     def _replaceable(self, acct, purpose):
@@ -308,7 +384,8 @@ class KeyVersions:
         slot = self._slot(row["purpose"])
         _need(slot is not None, "keys_not_started")
         return {"checkId": check_id, "purpose": row["purpose"], "entry": ENTRIES[row["purpose"]], "keyIdFp": row["keyIdFp"],
-                "expiresAt": json.loads(row["effective"])["expiresAt"], "replaces": self._part(slot, "active")["version"]}
+                "expiresAt": json.loads(row["effective"])["expiresAt"], "replaces": self._part(slot, "active")["version"],
+                **({"itself": True} if row.get("itself") is True else {})}
 
     def issue_permit(self, caller, token, *, check_id, sign_in):
         """``sign_in``: the verified claims of ADMIN's own token (the service passes them, never the caller). The sign-in
@@ -373,7 +450,7 @@ class KeyVersions:
         if row["purpose"] == "render":
             act = self.l._activation(acct)
             if act is not None and act.get("state") == "active":
-                ops.append(self.l._upd(act, state="revoked"))
+                ops.append(self.l._upd(act, state="revoked", endedBy=pid))
         self.l._finish(acct, ops, keyFence="write")
         return {"state": "write", "reason": None, "entry": row["entry"], "mark": mark,
                 "vaultExpiresAt": self._vault_end(row)}
@@ -382,9 +459,10 @@ class KeyVersions:
     def _candidate_ops(self, row, version, caller, command):
         slot = self._slot(row["purpose"])
         n = int(slot.get("count", 0)) + 1
-        new = {"version": version, "keyIdFp": row["keyIdFp"], "expiresAt": row["keyExpiresAt"], "at": _iso(self._now())}
+        new = {"version": version, "keyIdFp": row["keyIdFp"], "expiresAt": row["keyExpiresAt"], "at": _iso(self._now()),
+               **({"itself": True} if row.get("itself") is True else {})}
         return [self.l._upd(row, state="done", version=version),
-                self._put(slot, candidate=new, failed=0, count=n, proofId=""),
+                self._put(slot, candidate=new, failed=0, count=n, proofId="", refusedWhy=""),
                 self._notice(f"{row['purpose']}-{n:06d}", "fal-key-saved", row["purpose"]),
                 self.l._new(f"keyhist:{row['purpose']}:{n:06d}", version=version, replaces=row["replaces"], byOid=row["ownerOid"],
                             savedAt=new["at"], expiresAt=row["keyExpiresAt"]),
@@ -522,9 +600,12 @@ class KeyVersions:
             _need(act is not None and act.get("state") == "active", "activation_missing")
             got = next((g for g in (self._part(slot, "candidate"), got) if g and g["version"] == act["vaultVersion"]
                         and g["keyIdFp"] == act["keyIdFp"]), None)
+        if purpose == "render" and use == "proof" and got is None:
+            acct = self.l._begin()                       # only to be attested again: the activation alone lets anything send
+            got = self._part(slot, "active") if self.may_return(acct, self.l._activation(acct)) else None
         _need(got is not None, "key_version_missing")
         return {"entry": ENTRIES[purpose], "version": got["version"], "keyIdFp": got["keyIdFp"],
-                "seen": self._seen(slot, got["version"]) is not None}
+                "seen": self._seen(slot, got["version"]) is not None, "checksItself": got.get("itself") is True}
 
     # ------------------------------------------------------------------ R211, R244: what was really loaded, and the proof
     def _seen(self, slot, version):
@@ -591,7 +672,7 @@ class KeyVersions:
         slot = self._slot(purpose)
         cand = self._part(slot, "candidate")
         _need(cand is not None and (cand["version"], cand["keyIdFp"]) == (version, use["keyIdFp"]) and slot.get("proofId") == use_id, "key_version_changed")
-        shown = self._evidence(acct, use, item) if worked else ""
+        shown = self._evidence(acct, use, item) if worked and cand.get("itself") is not True else ""
         failed = int(slot.get("failed", 0)) + (0 if worked else 1)
         state = "active" if shown else "discarded" if failed >= MAX_FAILED else "candidate"
         slot_op = (self._promote(slot) if shown else self._put(slot, candidate=None, retiring=cand, failed=0, proofId="") if state == "discarded"
@@ -706,6 +787,7 @@ class KeyVersions:
         self.l._role(caller, ROLE_API)
         acct, now, keys = self.l._begin(), self._now(), []
         act, latest = self.l._activation(acct), self.l._get("keycheck:" + acct["keyCheckId"]) if acct.get("keyCheckId") else None
+        may_return = self.may_return(acct, act)
         for p in PURPOSES:
             slot = self._slot(p)
             if slot is None:
@@ -719,9 +801,9 @@ class KeyVersions:
             seen = self._seen(slot, used["version"])
             known = seen or (p == "render" and act is not None and act.get("state") == "active" and act["vaultVersion"] == used["version"])
             state = (("proving" if new_in_use else "waiting_for_activation" if p == "render" else "waiting_for_first_run") if cand else
-                     "wrong_key" if slot.get("wrongVersion") == used["version"] else "ended" if left <= timedelta(0) else "in_use" if known else "recorded")
+                     "wrong_key" if slot.get("wrongVersion") == used["version"] else "can_return" if p == "render" and may_return else "ended" if left <= timedelta(0) else "in_use" if known else "recorded")
             keys.append({"purpose": p, "version": used["version"], "program": self._program(act) if p == "render" else None, "expiresAt": used["expiresAt"], "daysLeft": max(left.days, 0), "warn": left <= WARN,
-                         "state": state, "seenAt": seen,
+                         "state": state, "seenAt": seen, "checksItself": p == "billing" and self._billing_gone(), "refusedWhy": slot.get("refusedWhy") or None,
                          "failedRuns": int(slot.get("failed", 0)), "oldStillOn": slot.get("retiring") not in (None, ""),
                          "candidateVersion": cand["version"] if cand and not new_in_use else None,
                          "endOldInFalSince": slot.get("lastOffAt") or None,        # the reminder: ADMIN ends the old key in Fal
@@ -744,7 +826,7 @@ class KeyVersions:
 
 # The writer's names for the methods above; roles, arguments and answers are in ledger_key_names.
 METHODS = {
-    "key_start": "start", "key_check_open": "open_check", "key_permit_issue": "issue_permit", "key_discard": "discard",
+    "key_start": "start", "key_check_open": "open_check", "key_permit_issue": "issue_permit", "key_discard": "discard", "record_key_refused": "record_refused", "record_key_self": "record_self",
     "record_key_check": "record_check", "use_key_permit": "use_permit", "record_key_saved": "record_saved",
     "record_key_unclear": "record_unclear", "record_key_switched": "record_switched", "settle_key_save": "settle_unclear",
     "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_start_values": "read_start_preview", "key_status": "read_status", "key_check": "read_check",

@@ -9,8 +9,8 @@ ON = {**FILM, "STUDIO_ENABLE_SEGMENT_LIBRARY": "true"}
 ROOT = f"/projects/{PROJECT}/film-segments"
 QUOTE, AT = "55555555-5555-4555-8555-555555555555", "2026-12-31T23:00:00.5+00:00"
 CLIP = {"position": 2, "duration_s": 10, "state": "saved", "size_bytes": 9, "sha256": "c" * 64, "saved_at": AT, "until": None}
-BINNED, LOST = {**CLIP, "state": "binned", "until": AT}, {**CLIP, "state": "not_saved", "size_bytes": None, "sha256": None, "saved_at": None}
-LIST = {"left_out": 0, "project_id": PROJECT, "as_of": AT, "bin_days": 30, "bytes": 9, "videos": [{"quote_id": QUOTE, "approved_at": AT, "clips": 2, "binned": 0, "bytes": 9, "newest_at": None}]}
+BINNED, LOST = {**CLIP, "state": "binned"}, {**CLIP, "state": "not_saved", "size_bytes": None, "sha256": None, "saved_at": None}
+LIST = {"left_out": 0, "project_id": PROJECT, "as_of": AT, "bytes": 9, "videos": [{"quote_id": QUOTE, "approved_at": AT, "clips": 2, "binned": 0, "bytes": 9, "newest_at": None}]}
 USES = {"quote_id": QUOTE, "position": 2, "used_by": [{"quote_id": QUOTE, "finished_at": AT}], "in_use": False, "confirm": "a" * 64}
 READS = [("", LIST), (f"/{QUOTE}", {"quote_id": QUOTE, "as_of": AT, "clips": [{**LOST, "position": 1}, CLIP]}), (f"/{QUOTE}/2/uses", USES)]
 WRITES = [(f"/{QUOTE}/2/bin", {"confirm": "a" * 64}, {"quote_id": QUOTE, "clip": BINNED}), (f"/{QUOTE}/2/back", None, {"quote_id": QUOTE, "clip": CLIP})]
@@ -49,7 +49,7 @@ def test_a_wrong_request_never_reaches_the_api(tail, doc):
     assert got[0] >= 400 and not conn.calls
 
 
-@pytest.mark.parametrize("change", [{"state": "saved", "until": None}, {"state": "free text"}, {"sha256": "x"}, {"size_bytes": 1.0}, {"position": 0}, {"until": None}, {"until": "soon"}, {"etag": "x"}])
+@pytest.mark.parametrize("change", [{"state": "saved"}, {"state": "free text"}, {"sha256": "x"}, {"size_bytes": 1.0}, {"position": 0}, {"until": AT}, {"until": "soon"}, {"etag": "x"}])
 def test_an_answer_for_anything_else_is_unconfirmed_never_a_success(change):
     assert write(ON, f"/{QUOTE}/2/bin", {"confirm": "a" * 64}, 200, {"quote_id": QUOTE, "clip": {**BINNED, **change}})[0][0] == 502
     assert write(ON, f"/{QUOTE}/2/bin", {"confirm": "a" * 64}, 200, {"quote_id": PROJECT, "clip": BINNED})[0][0] == 502

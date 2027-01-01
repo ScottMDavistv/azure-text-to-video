@@ -379,6 +379,7 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
             : blocked && canPlay ? <p>{check?.state === 'refused' ? 'Held back' : check?.state === 'unchecked' ? 'Could not be checked' : 'Being checked'}</p>
             : canPlay ? <button type="button" className="primary" onClick={() => start(version, code)}>Play</button> : <p>Playing is not turned on.</p>}</div>}
         {checks && checkText(check) && <p role="status">{checkText(check)}</p>}
+        {checks && (check?.state === 'passed' || check?.state === 'released') && <p className="muted">The content check looks at one picture from every second and at the first and last picture of every shot. Something that shows only in between can be missed.</p>}
         {checks && version?.voice && (check?.state === 'passed' || check?.state === 'released') && (code === 'uk' || code === 'sv' || code === 'ar') && <p className="muted">{LANGUAGES[code]}: the words were checked before they were spoken. The sound itself could not be listened to again.</p>}
         {check?.state === 'refused' && !!check.mayRelease?.length && films && <StudioReleaseFilm key={version?.id ?? id} films={films} quote={id} version={version?.id ?? null} files={check.mayRelease} onReleased={() => checkAgain(version?.id ?? id)} />}
         {check?.state === 'refused' && check.incomplete && <p className="muted">A part of it could not be checked yet, and only what was checked whole can be released. Checking again renders nothing.</p>}

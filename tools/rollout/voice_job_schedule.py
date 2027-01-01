@@ -6,7 +6,7 @@ The rollout script reads, asks here, writes, reads back and asks here again. Not
   python tools/rollout/voice_job_schedule.py plan  job.json      the change, as a PATCH body
   python tools/rollout/voice_job_schedule.py back  job.json      the way back: every 300 seconds again, nothing else
   python tools/rollout/voice_job_schedule.py check job.json      is the new schedule in place, and only that
-  python tools/rollout/voice_job_schedule.py apart runs.json     no two of these runs overlap
+  python tools/rollout/voice_job_schedule.py apart runs.json     no two of these runs overlap, and no day cost more than allowed
 Exit 0 = yes, 2 = no; the reasons are printed.
 
 Why more than one number changes: Azure's queue rule counts hidden messages too unless told otherwise. A message that waits
@@ -14,19 +14,27 @@ Why more than one number changes: Azure's queue rule counts hidden messages too 
 """
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 BEFORE, AFTER = 300, 60
 SWITCH = "STUDIO_FINISHING_ONE_AT_A_TIME"                       # backend/finishing_turn.py
 RUN_SECONDS, CPU, MEMORY = 900, 2, "4Gi"
 # Azure's list price for Container Apps, East US, active use: as in the design, section 3 C. Micro-dollars.
 CPU_SECOND, GIB_SECOND = 24, 3
-CEILING_CENTS = 519                                             # ADMIN, Dec 31, 2026: $5.18 a day, one job without a pause
+CEILING_CENTS = 1100                                            # ADMIN, Jan 1, 2027: $11 a day for a fault, in place of $5.18
+USELESS_SECONDS = 60                                            # a start that finds the turn taken; measured at the install
 
 
-def cents_a_day():
-    """One run at a time, all day: the most that a fault can cost."""
-    return 86_400 * (CPU * CPU_SECOND + int(MEMORY[:-2]) * GIB_SECOND) / 10_000
+def second():
+    """Micro-dollars for one second of one start."""
+    return CPU * CPU_SECOND + int(MEMORY[:-2]) * GIB_SECOND
+
+
+def cents_a_day(seconds=AFTER):
+    """The likely fault: one run without a pause, and at every look one more start that ends at once. It is an estimate and no
+    bound: Azure promises nowhere that there are no more starts. If every start hung until its limit, 60 s could cost $77.76 a
+    day, 300 s $15.55. ADMIN knew this when he decided. So the real runs are added up after the install (``apart``)."""
+    return 86_400 * second() * (1 + USELESS_SECONDS / seconds) / 10_000
 
 
 def _rule(job):
@@ -57,8 +65,8 @@ def problems(job, seconds, *, switched=True):
             bad.append(f"{SWITCH} is not 1, so the program does not hold to one at a time")
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         bad.append("the job's answer is not complete")
-    if cents_a_day() > CEILING_CENTS:
-        bad.append("one run at a time costs more than ADMIN allowed")
+    if switched and cents_a_day() > CEILING_CENTS:               # the way back is always open
+        bad.append("a likely fault costs more than ADMIN allowed")
     return bad
 
 
@@ -103,6 +111,16 @@ def overlaps(runs):
     return bad
 
 
+def dear(runs):
+    """{day in UTC: cents} of the runs of each day, every start from its beginning to its end. Call ``overlaps`` first."""
+    days = {}
+    for r in runs:
+        begin, end = (datetime.fromisoformat(r[k].replace("Z", "+00:00")) for k in ("start", "end"))
+        day = begin.astimezone(timezone.utc).date().isoformat()
+        days[day] = days.get(day, 0) + (end - begin).total_seconds() * second() / 10_000
+    return days
+
+
 def main(argv):
     if len(argv) != 2 or argv[0] not in ("plan", "back", "check", "apart"):
         print(__doc__)
@@ -111,7 +129,7 @@ def main(argv):
         doc = json.load(f)
     if argv[0] == "apart":
         try:
-            change, bad = None, [f"{a} and {b} ran at the same time" for a, b in overlaps(doc)]
+            change, bad = None, [f"{a} and {b} ran at the same time" for a, b in overlaps(doc)] + [f"{day} cost {c / 100:.2f} dollars" for day, c in dear(doc).items() if c > CEILING_CENTS]
         except ValueError as exc:
             change, bad = None, [str(exc)]
     else:

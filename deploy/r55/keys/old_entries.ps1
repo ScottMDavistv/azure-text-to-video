@@ -77,6 +77,16 @@ function Read-Entry([string]$Name, [string]$Id) {
     if ($ver -cnotmatch '^[0-9a-f]{32}$' -or $on -isnot [bool]) { throw "$Name : not complete" }
     return [ordered]@{ version = $ver; enabled = $on }
 }
+$script:Roles = @{}
+function Can-Read([string]$Role) {
+    # what the role may do decides, never its name
+    if (-not $script:Roles.ContainsKey($Role)) {
+        $p = (Get-Arm $Role '2022-04-01')['properties']['permissions']; $read = 'Microsoft.KeyVault/vaults/secrets/getSecret/action'
+        if ($p -isnot [array]) { throw 'a role could not be read' }
+        $script:Roles[$Role] = [bool]@($p | Where-Object { $g = $_; @($g['dataActions'] | Where-Object { $_ -and $read -like $_ }).Count -and -not @($g['notDataActions'] | Where-Object { $_ -and $read -like $_ }).Count }).Count
+    }
+    return $script:Roles[$Role]
+}
 function Read-Facts {
     $sub = Ask-Az @('account', 'show', '--subscription', $SubId)
     if ($sub['id'] -cne $SubId) { throw 'another subscription' }
@@ -99,12 +109,13 @@ function Read-Facts {
             $name = $(if ($who.ContainsKey([string]$x['principalId'])) { $who[[string]$x['principalId']] } else { 'not one of our identities' })
             $row = [ordered]@{ id = $x['id']; principalId = $x['principalId']; principalType = $x['principalType']; identity = $name; role = ([string]$x['roleDefinitionId'] -split '/')[-1] }
             if ((Norm $x['scope']) -ceq $here) { $rights[$n] += $row }
-            elseif ([string]$x['roleDefinitionName'] -like 'Key Vault*') { $wide += "$($x['roleDefinitionName']) at a wider scope for $($row['principalType'])" }
+            elseif (Can-Read ([string]$x['roleDefinitionId'])) { $wide += "$($x['roleDefinitionName']) at a wider scope for $($row['principalType'])" }
         }
         $rights[$n] = @($rights[$n] | Sort-Object { $_['id'] })
     }
-    # a program with a right on the whole vault could read the old entries without a right on them
-    if (@($wide | Where-Object { $_ -like '*ServicePrincipal' }).Count) { throw 'a program has a vault role at a wider scope; stop and report' }
+    # with a right on the whole vault a program could read the old entries without a right on them. A group can hold programs
+    $others = @($wide | Where-Object { $_ -notlike '* for User' } | Sort-Object -Unique)
+    if ($others.Count) { throw "somebody else than a person can read values from a wider scope ($($others -join '; ')); stop and report" }
     foreach ($n in $InUse.Keys) {
         if ($entries[$n]['enabled'] -ne $true) { throw "$n is in use and not switched on; stop and report" }
         if (-not @($rights[$n] | Where-Object { $_['identity'] -ceq $InUse[$n] -and $_['role'] -ceq $Reader }).Count) { throw "$n : its own job cannot read it; stop and report" }
@@ -118,14 +129,22 @@ function Read-Facts {
             if (-not (Has $p 'template') -or -not (Has $p['template'] 'containers')) { throw "$name : its definition could not be read" }
             $cfg = $p['configuration']
             if (Has $cfg 'secrets') { foreach ($s in $cfg['secrets']) { if (Has $s 'keyVaultUrl') { foreach ($n in $Old.Keys) { if (([string]$s['keyVaultUrl'] -split '/') -ccontains $n -and ([string]$s['keyVaultUrl']).Contains("//$Vault.")) { throw "$name still uses $n" } } } } }
-            $uses = @()
-            foreach ($c in @($p['template']['containers']) + @($(if (Has $p['template'] 'initContainers') { $p['template']['initContainers'] }))) {
+            $uses = @(); $templates = @($p['template'])
+            if ($type -ceq 'Microsoft.App/containerApps') {        # an older revision can still run, with its own settings
+                $revs = Get-Arm "$($r['id'])/revisions" '2024-03-01'
+                if ($revs['value'] -isnot [array] -or (Has $revs 'nextLink')) { throw "$name : its list of revisions is not complete" }
+                foreach ($v in $revs['value']) {
+                    if (-not (Has $v 'properties') -or $v['properties']['active'] -isnot [bool]) { throw "$name : a revision could not be read" }
+                    if ($v['properties']['active']) { if (-not (Has $v['properties'] 'template') -or -not (Has $v['properties']['template'] 'containers')) { throw "$name : a revision could not be read" }; $templates += $v['properties']['template'] }
+                }
+            }
+            foreach ($t in $templates) { foreach ($c in @($t['containers']) + @($(if (Has $t 'initContainers') { $t['initContainers'] }))) {
                 if ($null -eq $c) { continue }
                 $e = @{}; if (Has $c 'env') { foreach ($x in $c['env']) { $e[[string]$x['name']] = $(if (Has $x 'value') { [string]$x['value'] } else { '' }) } }
                 if ($e.ContainsKey('STUDIO_FAL_VAULT_NAME') -and $e['STUDIO_FAL_VAULT_NAME'] -cne $Vault) { continue }       # the older vault
                 foreach ($k in $e.Keys) { if ($Old.Contains($e[$k])) { throw "$name still names $($e[$k])" } }
                 foreach ($k in $Needs.Keys) { if ($e.ContainsKey($k)) { if (-not $e.ContainsKey($Needs[$k]) -or -not $InUse.Contains($e[$Needs[$k]])) { throw "$name has no present name in $($Needs[$k]) and would use an old entry" }; $uses += $e[$Needs[$k]] } }
-            }
+            } }
             if ($OldJobs -ccontains $name) {
                 $found[$name] = $true
                 if ($cfg['triggerType'] -cne 'Manual') { throw "$name can start by itself" }
@@ -219,8 +238,12 @@ try {
                 $right = $t['right']
                 if ($Apply) { Ask-Az @('role', 'assignment', 'delete', '--ids', $right['id'], '--subscription', $SubId) | Out-Null }
                 else { Ask-Az @('role', 'assignment', 'create', '--assignee-object-id', $right['principalId'], '--assignee-principal-type', 'ServicePrincipal', '--role', $right['role'], '--scope', "$VaultId/secrets/$n", '--subscription', $SubId) | Out-Null }
-                $here = @(List @('role', 'assignment', 'list', '--scope', "$VaultId/secrets/$n", '--subscription', $SubId) | ForEach-Object { $_ } | Where-Object { (Norm $_['scope']) -ceq (Norm "$VaultId/secrets/$n") })
-                $good = $(if ($Apply) { $here.Count -eq 0 } else { $here.Count -eq 1 -and $here[0]['principalId'] -ceq $right['principalId'] })
+                foreach ($i in 1..12) {                                # Azure can show the old list for some seconds. Only the reading is repeated
+                    $here = @(List @('role', 'assignment', 'list', '--scope', "$VaultId/secrets/$n", '--subscription', $SubId) | ForEach-Object { $_ } | Where-Object { (Norm $_['scope']) -ceq (Norm "$VaultId/secrets/$n") })
+                    $good = $(if ($Apply) { $here.Count -eq 0 } else { $here.Count -eq 1 -and $here[0]['principalId'] -ceq $right['principalId'] })
+                    if ($good) { break }
+                    Start-Sleep -Seconds $(if ($env:R258_TEST -ceq '1') { 0 } else { 5 })
+                }
             }
             'off' { Set-Entry $n ([bool]$Undo); $e = Read-Entry $n; $good = ($e['enabled'] -eq [bool]$Undo -and $e['version'] -ceq $t['version']) }
             'delete' {

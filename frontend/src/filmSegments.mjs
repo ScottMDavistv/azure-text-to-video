@@ -8,13 +8,13 @@ const refuse = () => { throw new Error('The list of clips could not be read.') }
 const STATES = ['saved', 'binned', 'gone', 'missing', 'not_saved']
 
 export function readSegmentList(d, projectId) {
-  if (!d || d.project_id !== projectId || !whole(d.bin_days, 365) || !whole(d.bytes) || !whole(d.left_out) || !Array.isArray(d.videos) ||
+  if (!d || d.project_id !== projectId || !whole(d.bytes) || !whole(d.left_out) || !Array.isArray(d.videos) ||
       !d.videos.every(v => ID.test(v?.quote_id ?? '') && (v.approved_at === null || time(v.approved_at)) && (v.newest_at === null || time(v.newest_at)) && whole(v.clips, 99) && whole(v.binned, 99) && whole(v.bytes))) refuse()
-  return { binDays: d.bin_days, bytes: d.bytes, leftOut: d.left_out, videos: d.videos.map(v => ({ id: v.quote_id, at: v.approved_at ?? v.newest_at, clips: v.clips, binned: v.binned, bytes: v.bytes })) }
+  return { bytes: d.bytes, leftOut: d.left_out, videos: d.videos.map(v => ({ id: v.quote_id, at: v.approved_at ?? v.newest_at, clips: v.clips, binned: v.binned, bytes: v.bytes })) }
 }
 export function readClip(c) {
   if (!c || !whole(c.position, 99) || !c.position || !whole(c.duration_s, 3600) || !STATES.includes(c.state) || !(c.until === null || time(c.until)) ||
-      (c.state === 'binned' && c.until === null) || (c.state !== 'not_saved' && !(whole(c.size_bytes) && SHA.test(c.sha256 ?? '') && time(c.saved_at)))) refuse()
+      (c.state !== 'not_saved' && c.until !== null) || (c.state !== 'not_saved' && !(whole(c.size_bytes) && SHA.test(c.sha256 ?? '') && time(c.saved_at)))) refuse()
   return { position: c.position, seconds: c.duration_s, state: c.state, bytes: c.size_bytes, savedAt: c.saved_at, until: c.until }
 }
 export function readVideoSegments(d, quoteId) {
@@ -41,7 +41,7 @@ export function daysLeft(until, now = Date.now()) {
 const days = n => n === 0 ? 'less than a day' : n === 1 ? '1 day' : `${n} days`
 
 export function clipState(clip, now = Date.now()) {
-  if (clip.state === 'binned') return `In the bin. Deleted for good in ${days(daysLeft(clip.until, now))}.`
+  if (clip.state === 'binned') return 'In the bin. You can take it back at any time.'
   if (clip.state === 'gone') return 'Deleted. Its cost stays on record.'
   if (clip.state === 'missing') return 'The file was not found. You did not delete it; this needs a look.'
   if (clip.state === 'not_saved') return clip.until ? `Not saved: our check did not accept the file. Fal keeps its own copy for ${days(daysLeft(clip.until, now))} at most; we did not ask whether it is still there.` : 'Not saved: our check did not accept the file. Fal had a copy; we did not ask whether it is still there.'

@@ -24,7 +24,7 @@ class World(V3World):
         self.activate(vault=V["render"])
         self.ledger.owner_oids = {*self.ledger.owner_oids, OWNER}
         self.k, self.keys = KeyVersions(self.ledger), Caller("keys-oid", ROLE_KEYS)
-        self.ledger.bind_sends = True
+        self.ledger.bind_sends, self.ledger._key_may_return = True, self.k.may_return
         if started:
             self.start()
 
@@ -525,6 +525,57 @@ def replace_render(w, saved=False):
     w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]], w.activation_values(ch, old),
             challenge_id=ch["challengeId"], replaces=old)
     assert w.k.read_version(w.lane, purpose="render", use="work")["version"] == NEW
+
+
+def turn_on_again(w, key=None, vault=V["render"]):
+    old = w.ledger._activation(w.acct())["RowKey"]
+    ch = w.challenge("replace")
+    w.attest(ch, **({"key": key} if key else {}), vault=vault)
+    return w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]], w.activation_values(ch, old), challenge_id=ch["challengeId"], replaces=old)
+
+
+@pytest.mark.parametrize("end", ["vault refused", "discard"])
+def test_the_old_render_key_may_be_turned_on_again_after_a_change_that_came_to_nothing(w, end):
+    state = lambda: next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == "render")["state"]          # noqa: E731
+    if end == "discard":
+        w.saved("render", H("r2"))
+        refused("activation_invalid", turn_on_again, w)                          # the new key is still there
+        w.discard("render")
+    else:
+        permit = w.permit(w.check("render", H("r2")))
+        w.k.use_permit(w.keys, permit=permit, key_id_fp=H("r2"))
+        refused("activation_invalid", turn_on_again, w)                          # nobody knows yet how the write ended
+        w.k.record_unclear(w.keys, permit=permit, refused=True)
+    assert state() == "can_return" and w.k.read_version(w.lane, purpose="render", use="proof")["version"] == V["render"]
+    refused("activation_missing", w.k.read_version, w.lane, purpose="render", use="work")
+    refused("activation_invalid", turn_on_again, w, vault=NEW)                   # only the recorded version
+    turn_on_again(w)
+    assert state() == "in_use" and w.k.read_version(w.lane, purpose="render", use="work")["version"] == V["render"]
+    assert w.acct()["dispatchStopped"] is True                                   # nothing resumes by itself
+
+
+def test_a_render_key_that_admin_ended_himself_does_not_come_back(w):
+    act = w.ledger._activation(w.acct())["RowKey"]
+    w.owner("revoke_activation", "revokeActivation", [act], w.ledger._owner_terms(w.acct(), "revoke_activation", {"activation_id": act.split(":")[1]})[2], activation_id=act.split(":")[1])
+    w.saved("render", H("r2"))
+    w.discard("render")
+    assert next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == "render")["state"] != "can_return"
+    refused("activation_invalid", turn_on_again, w)
+    refused("key_version_missing", w.k.read_version, w.lane, purpose="render", use="proof")
+
+
+@pytest.mark.parametrize("days, gone", [(23, False), (24, True), (25, True)])
+def test_a_billing_key_whose_date_is_over_makes_the_new_one_check_itself(w, days, gone):
+    w.clock.step(days=days)
+    assert next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == "billing")["checksItself"] is gone
+
+
+def test_fals_no_counts_for_an_hour_and_only_for_the_key_in_use(w):
+    refused("key_version_changed", w.k.record_refused, w.collector, version=NEW)
+    w.k.record_refused(w.collector, version=V["billing"])
+    assert w.k._billing_gone() is True
+    w.clock.step(minutes=61)
+    assert w.k._billing_gone() is False
 
 
 def test_the_render_key_is_proven_by_the_first_finished_paid_shot_only(w):

@@ -316,8 +316,95 @@ def test_the_rendering_job_attests_the_new_key_and_cannot_send_before_it_is_acti
 def test_without_any_key_the_rendering_job_is_idle(p, monkeypatch):
     monkeypatch.setattr(jobs, "after_work", lambda client, env, listing=None: "looked")
     new = p.save("render")
+    p.w.row("activation:" + p.w.acct()["activationId"])["endedBy"] = ""      # as if ADMIN had ended it himself before
     p.discard("render", new)
     assert lane(p) == (0, {"lane": "long-video", "idle": "no key in use", "unclear": "looked"}, False)
+
+
+def test_after_a_discard_the_rendering_job_can_show_the_old_key_again_and_cannot_send(p, monkeypatch):
+    new = p.save("render")
+    p.discard("render", new)
+    client = p.client(ROLE_DISPATCH["long-video"])
+    env, may_send = jobs.lane_env(client, {"A": "b"})
+    assert env["STUDIO_FAL_RENDER_SECRET_VERSION"] == V["render"] and may_send is False
+
+
+# ---------------------------------------------------------------- a billing key that has ended: the new one checks itself
+SELF = "made-up-new-billing-id"
+
+
+def self_saved(p, reader, **said):
+    """The old key is refused by Fal, and ADMIN saves a new one. ``said``: what Fal's list then says about it."""
+    end = (p.w.clock() + timedelta(days=60)).replace(microsecond=0)
+    fp = sha256(SELF.encode()).hexdigest()
+    reader_run(p, Source(ok=False, no="billing", fail=True))
+    assert next(k for k in p.client(ROLE_API).read("key_status").result["keys"] if k["purpose"] == "billing")["checksItself"] is True
+    api = p.client(ROLE_API)
+    assert api.command("key_check_open", {"purpose": "billing", "key_id_fp": fp}).code == "key_checks_itself"
+    cid = api.command("key_check_open", {"purpose": "billing", "key_id_fp": fp, "ends_on": end.date().isoformat()}).result["checkId"]
+    assert api.read("key_check", {"check_id": cid}).result["itself"] is True
+    got = p.w.permit(cid)
+    vault = p.w.k.use_permit(p.w.keys, permit=got, key_id_fp=fp)["vaultExpiresAt"]
+    assert datetime.fromisoformat(vault) <= end - timedelta(days=1)
+    p.w.k.record_saved(p.w.keys, permit=got, version="5" * 32)
+    row = {"key_id": SELF, "mode": "custom", "permissions": p.w.rights("billing"), "expires_at": end.isoformat(), **said}
+    reader.get = lambda path, args: {"username": "the-account"}
+    reader.pages = lambda path, *a, **k: [row] if row["key_id"] else []
+    return end
+
+
+@pytest.mark.parametrize("said, reason", [({}, None), ({"permissions": ["models:requests:submit"]}, "key_wrong_rights"), ({"key_id": "another"}, "key_not_from_account"),
+                                          ({"expires_at": None}, "key_without_end_date"), ({"expires_at": "2099-01-01T00:00:00+00:00"}, "key_other_end_date"), ({"team": "other"}, "key_not_from_account")])
+def test_a_new_billing_key_checks_itself_before_the_run_reads_anything_else(p, monkeypatch, said, reason):
+    import ledger_evidence_source
+    monkeypatch.setattr(ledger_evidence_source, "account_fingerprint", lambda name: base.ACCOUNT if said.get("team") is None else "other-account")
+    source = Source()
+    plain, used = source.reader.begin, []
+    source.reader.begin = lambda: source.reader.read_keys()
+    end = self_saved(p, source.reader, **{k: v for k, v in said.items() if k != "team"})
+    real = source.rows
+    source.rows = lambda: used.append(1) or real()
+    code, _, told = reader_run(p, source)
+    assert plain is not None
+    shown = next(k for k in p.client(ROLE_API).read("key_status").result["keys"] if k["purpose"] == "billing")
+    if reason is None:
+        assert told["proof"] == "active" and used and code == 0
+        active = p.w.slot("billing")["active"]
+        assert active["version"] == "5" * 32 and active["expiresAt"] == end.isoformat() and "itself" not in active
+        assert shown["checksItself"] is False and shown["refusedWhy"] is None and p.w.acct()["keyFence"] == ""
+    else:
+        assert told["itself"] == "refused" and not used and code == 2                # nothing else was read with it
+        assert p.w.slot("billing")["active"]["version"] == V["billing"] and shown["refusedWhy"] == reason and shown["checksItself"] is True
+        assert p.w.slot("billing")["retiring"]["version"] == "5" * 32
+
+
+def test_a_self_checking_key_is_not_proven_by_a_good_run_alone(p):
+    source = Source()
+    self_saved(p, source.reader)
+    use = p.w.use("billing", version="5" * 32, fp=sha256(SELF.encode()).hexdigest())
+    p.w.full_run()
+    assert p.w.k.record_proof(p.w.collector, use_id=use, worked=True) == {"state": "candidate"}
+
+
+def test_while_the_old_billing_key_works_no_key_checks_itself(p):
+    api = p.client(ROLE_API)
+    got = api.command("key_check_open", {"purpose": "billing", "key_id_fp": FP, "ends_on": "2027-12-01"})
+    assert got.code == "key_check_stale"
+    p.client(ROLE_COLLECT).command("record_key_refused", {"version": V["billing"]})
+    assert api.command("key_check_open", {"purpose": "requests", "key_id_fp": FP, "ends_on": "2027-12-01"}).code == "key_check_stale"
+    for odd in ("2027-13-01", "soon"):
+        assert api.command("key_check_open", {"purpose": "billing", "key_id_fp": FP, "ends_on": odd}).code == "invalid_request"
+
+
+def test_a_conflict_in_the_ledger_is_not_called_a_wrong_key(p, monkeypatch):
+    p.save("billing")
+    real = jobs.COMMITTED
+    client = SimpleNamespace(command=lambda *a: SimpleNamespace(kind="conflict", code="concurrent_update", result=None), read=None)
+    with pytest.raises(jobs.KeyNotTold):
+        jobs.begin_use(client, "billing", "5" * 32, "a:b", proof=True)
+    assert real == COMMITTED
+    monkeypatch.setattr(jobs, "begin_use", lambda *a, **k: (_ for _ in ()).throw(jobs.KeyNotTold("billing")))
+    assert reader_run(p, Source(), keys=("a:x", "b:x"))[2]["key"] == "not_confirmed"
 
 
 # ---------------------------------------------------------------- the clip-saving job

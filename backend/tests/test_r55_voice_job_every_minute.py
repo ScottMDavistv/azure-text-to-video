@@ -308,13 +308,13 @@ def test_a_job_that_is_not_one_at_a_time_keeps_its_five_minutes(over):
 
 
 def test_the_ceiling_is_the_one_that_was_allowed(monkeypatch):
-    assert 518 <= vs.cents_a_day() < vs.CEILING_CENTS
+    assert vs.CEILING_CENTS == 1100 and round(vs.cents_a_day(300)) == 622 and round(vs.cents_a_day()) == 1037 < vs.CEILING_CENTS
     monkeypatch.setattr(vs, "CPU", 4)
-    assert "one run at a time costs more than ADMIN allowed" in vs.problems(live(), 300)
+    assert "a likely fault costs more than ADMIN allowed" in vs.problems(live(), 60)
     assert vs.SWITCH == ft.SETTING and vs.RUN_SECONDS == fv.RUN_SECONDS
 
 
-def test_real_runs_are_compared_and_one_without_an_end_proves_nothing(tmp_path, capsys):
+def test_real_runs_are_compared_and_one_without_an_end_proves_nothing(tmp_path, capsys, monkeypatch):
     def r(name, a, b):
         return {"name": name, "start": f"2027-01-13T10:{a:02d}:00+00:00", "end": b and f"2027-01-13T10:{b:02d}:00Z"}
     assert vs.overlaps([r("b", 5, 9), r("a", 0, 5)]) == []
@@ -322,6 +322,12 @@ def test_real_runs_are_compared_and_one_without_an_end_proves_nothing(tmp_path, 
     for odd in ([r("a", 0, None)], [r("a", 5, 1)], [r("a", 0, 1), r("a", 2, 3)], [{"name": "a"}]):
         with pytest.raises(ValueError):
             vs.overlaps(odd)
+    busy = [{"name": f"r{n}", "start": f"2027-01-13T{n // 4:02d}:{n % 4 * 15:02d}:00Z", "end": f"2027-01-13T{n // 4:02d}:{n % 4 * 15 + 14:02d}:59Z"} for n in range(96)]
+    assert vs.overlaps(busy) == [] and 517 < vs.dear(busy)["2027-01-13"] < 519                       # a whole day without a pause
+    with monkeypatch.context() as m:
+        m.setattr(vs, "CEILING_CENTS", 500)
+        (tmp_path / "busy.json").write_text(json.dumps(busy))
+        assert vs.main(["apart", str(tmp_path / "busy.json")]) == 2 and "cost 5.1" in capsys.readouterr().out
     for name, doc, code in (("apart", [r("a", 0, 30), r("b", 5, 6)], 2), ("apart", [r("a", 0, None)], 2), ("plan", live(), 0), ("check", live(), 2), ("back", live(), 2)):
         path = tmp_path / "in.json"
         path.write_text(json.dumps(doc))

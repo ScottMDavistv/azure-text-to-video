@@ -22,6 +22,8 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 5. ADMIN presses Stop for the voice services and both stops of the ledger are set. The script proves this; it never presses or lifts a stop.
 6. `rollout.ps1 … -CheckOnly`. It changes nothing.
 
+**Order of the plans:** 1, 2, 3, then the keys. In plan 3 `KEYS_ANSWER` is what the API answers a stranger on the keys page: `404 not_found` while it is off, `401 identity_required` once it is on.
+
 ## What it guarantees
 - **One change at a time, each sent once.** A lost answer is looked up. A change that never arrived stops the run; only `-SendAgain <step>` with ADMIN's word sends it a second and last time.
 - **Right before each change:** the ledger is stopped, idle and unchanged, the voice services are stopped and empty (both proven within the last five minutes, counted from the start of the proof), every part is as this run left it, no run of the job is at work, the registry is private, the way back is saved.

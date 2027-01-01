@@ -54,7 +54,7 @@ export function StudioSegments({ api, nameOf, saveFile }: {
   return <section className="studio-card studio-segments" aria-labelledby="saved-clips">
     <div className="panel-heading"><h2 id="saved-clips">Saved clips</h2>
       <button type="button" className="secondary" disabled={!!busy} onClick={() => { setOpen(''); setAsked(null); void work('read', readList.current) }}>Refresh</button></div>
-    <p className="muted">Each shot as it was rendered, kept privately.{list ? ` Together ${size(list.bytes)}.` : ''} A clip in the bin can be taken back for {list?.binDays ?? 30} days.</p>
+    <p className="muted">Each shot as it was rendered, kept privately.{list ? ` Together ${size(list.bytes)}.` : ''} A clip in the bin stays stored and can be taken back at any time; no new video uses it.</p>
     {notice && <p role="status">{notice}</p>}
     {!list ? !notice && <p role="status">Reading your clips…</p> : !list.videos.length ? <p>No clip yet.</p> : <ul className="studio-versions">
       {list.videos.map(v => <li key={v.id}>
@@ -68,14 +68,14 @@ export function StudioSegments({ api, nameOf, saveFile }: {
                 {asked.uses.inUse ? <p>A video that is being made needs this clip. Try again when it is finished.</p> : <>
                   <p>{asked.uses.usedBy.length ? 'These videos use this clip. They keep playing, but can then no longer be made again with it:' : 'No finished video uses this clip.'}</p>
                   {asked.uses.usedBy.length > 0 && <ul>{asked.uses.usedBy.map(u => <li key={u.id}>{nameOf(u.id, u.at)}</li>)}</ul>}
-                  <p>After {list.binDays} days the clip is deleted for good.</p></>}
+                  <p>Nothing is deleted. The clip stays stored, and you can take it back at any time.</p></>}
                 <span className="studio-actions">
                   {!asked.uses.inUse && <button type="button" className="primary" disabled={!!busy} onClick={() => void change(c.position, signal => api.toBin(open, c.position, asked.uses.confirm, signal))}>Put into the bin</button>}
                   <button type="button" className="secondary" onClick={() => setAsked(null)}>Keep it</button></span></div>}</th>
             <td>{c.seconds} s</td><td>{c.savedAt ? dayTime(c.savedAt) : ''}</td><td>{c.bytes ? size(c.bytes) : ''}</td>
             <td><span className="studio-actions">
               {c.state === 'saved' && <><button type="button" className="secondary" disabled={!!busy} aria-label={`Download shot ${c.position}`} onClick={() => void download(c)}>{busy === 'get' + c.position ? 'Getting it…' : 'Download'}</button>
-                <button type="button" className="secondary" disabled={!!busy} aria-label={`Delete shot ${c.position}`} onClick={() => void ask(c)}>Delete…</button></>}
+                <button type="button" className="secondary" disabled={!!busy} aria-label={`Move shot ${c.position} to the bin`} onClick={() => void ask(c)}>Move to bin…</button></>}
               {c.state === 'binned' && <button type="button" className="secondary" disabled={!!busy} aria-label={`Take shot ${c.position} back`} onClick={() => void change(c.position, signal => api.back(open, c.position, signal))}>Take back</button>}
             </span></td></tr>)}</tbody></table></div>)}
       </li>)}</ul>}

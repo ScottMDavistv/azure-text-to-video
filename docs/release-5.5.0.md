@@ -19,7 +19,7 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - **Start is green (R237).**
 
 ## 2. Content check (R157, R194 to R200, R257, R259)
-- Prompts, look and style, reference pictures, scripts and translations are checked before anything is paid for. Finished videos are checked before they can be played, downloaded or used: a picture from every second, the first and last picture of every shot, and the sound in each language.
+- Prompts, look and style, reference pictures, scripts and translations are checked before anything is paid for. Finished videos are checked before they can be played, downloaded or used: a picture from every second, the first and last picture of every shot, and the sound in each language. Something that shows only between two of these pictures can be missed; ADMIN accepted that on January 1, 2027, and Studio says it under each checked video.
 - Refused: sexual content, hate and self-harm from "low", violence from "medium". Studio names the place, the kind and the level, never the words.
 - "Could not be checked" is not a refusal and never a pass. It can be checked again without rendering.
 - ADMIN can release one false alarm at a time, after a new sign-in and with a reason. Each text and each picture needs its own sign-in; one sign-in covers looking at and releasing one finished video. The private look ends after twenty minutes. A release counts for exactly that file: not for the one file with all languages, and not for single clips. Never released: anything rated high, sexual content from "medium", and what could not be checked.
@@ -38,10 +38,10 @@ Every new part has a switch on the server and is off until it is switched on. Of
 - **The price is proven twice (R248).** With price cards on, a shot is approved and sent only with Fal's own estimate and our price card for exactly this model and resolution. A bill above the maximum stops that kind of shot until a newer card covers it. Studio says what the maximum rests on.
 - **Logs say what really happened (R249), and "Fal refused" is said only when Fal said so (R252).** Everything else stays "not confirmed" and is never sent again.
 - **Held, booked and billed amounts are shown apart (R188, R168.08),** and every approved job keeps one lasting ID (R242). A voice-over that is started again never pays twice for a finished sentence.
-- **Saved clips (R220).** Every rendered shot can be listed and downloaded, and put into a bin for 30 days and taken back. *Open, ADMIN's choice: whether 5.5 really deletes after that.*
+- **Saved clips (R220).** Every rendered shot can be listed, downloaded, put into a bin and taken back at any time. **Nothing is deleted in 5.5** (ADMIN, Jan 1, 2027); clips in the bin go on using storage.
 - **A list of leftover shot texts (R251).** It only reads; nothing is deleted.
 - **The project list comes on the first visit (R161).**
-- **The voice job (R221)** works through its queue one start at a time. *Open, ADMIN's choice: whether it looks every minute or stays at five.*
+- **The voice job (R221)** works through its queue one start at a time. It looks for work every minute instead of every five (ADMIN, Jan 1, 2027). In a fault it is expected to cost at most about $10 a day; ADMIN's limit is $11. Azure has no technical limit for this, and the worst case is $77.76 a day.
 - *Open: the lasting record of Fal's requests and bills (R246), needed by about March 20, 2027.*
 
 ## 4. Fal keys
