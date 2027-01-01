@@ -53,6 +53,8 @@ class FrozenTerms:
     text_limit: int = 2_000
     film_durations: tuple[int, ...] | None = None          # lengths a reused clip may have; None: the version's own
     lifetime: timedelta = timedelta(minutes=10)
+    images: int = 4                                        # reference pictures of one shot, and the size of one
+    image_bytes: int = 12 * 1024 * 1024
     sound: MappingProxyType | None = None                  # {choice: the exact sentence sent to Fal, or None}
 
 
@@ -310,13 +312,13 @@ def reference_document(ref):
     return {k: getattr(ref, k) for k in _REFERENCE}
 
 
-def _references(raw):
+def _references(raw, images, image_bytes):
     """The stored form only: made by the server from its own upload records, never by a request."""
-    if type(raw) is not list or not 1 <= len(raw) <= MAX_REFERENCE_IMAGES:
+    if type(raw) is not list or not 1 <= len(raw) <= images:
         raise PlanRejected("reference_images_invalid")
     out = []
     for r in raw:
-        if (type(r) is not dict or set(r) != set(_REFERENCE) or not _positive(r["size_bytes"], MAX_REFERENCE_BYTES)
+        if (type(r) is not dict or set(r) != set(_REFERENCE) or not _positive(r["size_bytes"], image_bytes)
                 or type(r["image"]) is not str or not _DIGEST.fullmatch(r["image"])
                 or type(r["etag"]) is not str or not 0 < len(r["etag"]) <= 200
                 or r["media_type"] not in ("image/png", "image/jpeg")
@@ -520,12 +522,13 @@ def _build(body, *, project_id, owner_id, limits, now, quote_id, pricing_version
             raise PlanRejected("sound_invalid")
     extra = len(words) + 2 if words else 0
     brief = _text(body.get("shared_brief", ""), required=False, limit=limit)
+    pictures = (MAX_REFERENCE_IMAGES, MAX_REFERENCE_BYTES) if limits is not None else (frozen.images, frozen.image_bytes)
     seconds = cents = 0
     shots = []
     for raw in raw_shots:
         if type(raw) is not dict or set(raw) - ({"references"} if v2 else set()) != {"prompt", "duration_s"}:
             raise PlanRejected("shot_shape_invalid")
-        references = _references(raw["references"]) if "references" in raw else ()
+        references = _references(raw["references"], *pictures) if "references" in raw else ()
         prompt = _text(raw["prompt"], required=True, limit=limit)
         duration = raw["duration_s"]
         if type(duration) is not int or duration not in durations:

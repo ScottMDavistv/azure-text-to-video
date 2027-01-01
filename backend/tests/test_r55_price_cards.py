@@ -145,6 +145,8 @@ def test_a_bill_above_the_approved_maximum_stops_the_shape_until_a_newer_card_co
     s.w.clock.step(seconds=30)
     led.cards = cards(card(s.clock, checked=0))                        # newer, but below what was billed
     assert not priced()
+    led.cards = None                                                   # the way back takes the cards away, never the stop
+    assert not priced() and led._price(led._state(led.account_row())[0], "happywan-720p-10s", L.PRICE_FRESH_INTENT) is not None
     led.cards = cards(card(s.clock, checked=0, usd="0.12"))
     assert priced()
 
@@ -163,6 +165,32 @@ def test_switched_off_nothing_differs_from_5_4_4(make):
     s.fal.price = 120_000_000
     until(s, q["quote_id"], ("failed", "stopped"), 60)
     assert "stoppedShapes" not in s.w.acct()
+
+
+@pytest.mark.parametrize("value, starts", [(None, True), ("", False), ("[]", False)])
+def test_cards_that_are_set_but_empty_stop_the_writer_and_are_never_off(monkeypatch, value, starts):
+    import ledger_writer_main as main
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def ledger(*_a, **kw):
+        seen.update(kw)
+        raise Stop
+    monkeypatch.setattr(main, "Ledger", ledger)
+    monkeypatch.setattr(main, "WriterConfig", type("C", (), {"from_env": staticmethod(lambda **_kw: type("E", (), {
+        "entry": {"identity": "i", "storageAccount": "a", "table": "t"}, "account": "a", "environment": "e", "owner_oids": []})())}))
+    monkeypatch.setattr(main, "TableServiceClient", lambda **kw: type("T", (), {"get_table_client": lambda self, n: None})())
+    monkeypatch.setattr(main, "ManagedIdentityCredential", lambda **kw: None)
+    for k, v in {"AZURE_CLIENT_ID": "i", "LEDGER_TAG_SECRET": "x" * 32, "LEDGER_SHAPES": "{}"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("LEDGER_PRICE_CARDS", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LEDGER_PRICE_CARDS", value)
+    with pytest.raises(Stop if starts else ValueError):
+        main.build_app()
+    assert (seen["cards"] is None) if starts else not seen
 
 
 @pytest.mark.parametrize("text", [

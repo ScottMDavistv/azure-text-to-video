@@ -43,6 +43,7 @@ CHANGES = {
     "longest new shot 8 seconds": lambda m: m.setattr(plan, "_OFFERED", MappingProxyType(
         {plan._PROFILE: (5,), plan.HAPPYWAN: tuple(range(2, 9))})),
     "shorter texts": lambda m: (m.setattr(plan, "_MODEL_TEXT", MappingProxyType({plan.HAPPYWAN: 3})), m.setattr(plan, "_MAX_TEXT", 3)),
+    "fewer and smaller pictures": lambda m: (m.setattr(plan, "MAX_REFERENCE_IMAGES", 0), m.setattr(plan, "MAX_REFERENCE_BYTES", 1)),
     "a newer version of the terms": lambda m: m.setattr(plan, "_LATEST_TERMS", MappingProxyType(
         {plan.HAPPYWAN: (plan.FAL_HAPPYWAN_ENDPOINT, "r99-happywan-v9", 20, (4,))})),
 }
@@ -79,7 +80,7 @@ def test_a_redo_counts_the_whole_video_for_new_work():
 
 
 @pytest.mark.parametrize("change, name, code", [
-    ("longest new shot 8 seconds", "happy2", "shot_duration_unsupported"), ("shorter texts", "happy2", "effective_prompt_too_long"),
+    ("longest new shot 8 seconds", "happy2", "shot_duration_unsupported"), ("fewer and smaller pictures", "happy2", "reference_images_invalid"), ("shorter texts", "happy2", "effective_prompt_too_long"),
     ("a newer version of the terms", "happy2", "quote_pricing_invalid")])
 def test_what_is_no_longer_offered_is_not_approved_either(monkeypatch, change, name, code):
     q = snapshot(name)
