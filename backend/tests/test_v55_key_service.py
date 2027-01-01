@@ -253,3 +253,19 @@ def test_it_does_not_start_unless_it_is_switched_on():
             from_env(env)
     with pytest.raises(KeyError):
         from_env({"FAL_KEY_SERVICE": "1"})
+
+
+def test_only_the_image_makes_it_listen_to_more_than_its_own_computer(monkeypatch):
+    """GitHub's security scan asked for it: the wide address is the container's choice, never the program's."""
+    from inspect import signature
+    from pathlib import Path
+
+    import fal_key_service.service as service
+    assert signature(make_server).parameters["address"].default == ("127.0.0.1", 8080)
+    monkeypatch.setattr("ledger_identity.connect", lambda env: None)
+    monkeypatch.setattr("ledger_identity.managed_identity_credential", lambda *a: None)
+    monkeypatch.setattr(service, "make_server", lambda made, address: address)
+    env = {"FAL_KEY_SERVICE": "1", "FAL_KEY_VAULT_URL": "https://synthetic.vault.azure.net", "AZURE_CLIENT_ID": "x"}
+    image = (Path(service.__file__).parents[1] / "Dockerfile.keys").read_text()
+    name, wide = next(line for line in image.splitlines() if line.startswith("ENV FAL_KEY_SERVICE_ADDRESS")).split()[1].split("=")
+    assert from_env(env)[0] == "127.0.0.1" and from_env({**env, name: wide}) == ("0.0.0.0", 8080)

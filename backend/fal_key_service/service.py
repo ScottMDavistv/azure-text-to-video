@@ -205,8 +205,8 @@ class KeyService:
         self.log(json.dumps({"event": event, "purpose": purpose}), flush=True)
 
 
-def make_server(service, address=("0.0.0.0", 8080)):
-    """Python's own small server: no further package than those the jobs' image already pins. Private ingress in front."""
+def make_server(service, address=("127.0.0.1", 8080)):
+    """``address``: this computer alone, unless the image names its own (Dockerfile.keys). Python's own small server: no further package than those the jobs' image already pins. Private ingress in front."""
 
     class Handler(BaseHTTPRequestHandler):
         server_version, sys_version, timeout = "keys", "", 20
@@ -260,7 +260,7 @@ def from_env(env):
     if env.get("FAL_KEY_SERVICE") != "1":
         raise RuntimeError("the key service is switched off")
     vault = KeyVault(env["FAL_KEY_VAULT_URL"], managed_identity_credential(env["AZURE_CLIENT_ID"], env))
-    return make_server(KeyService(connect(env), vault))
+    return make_server(KeyService(connect(env), vault), (env.get("FAL_KEY_SERVICE_ADDRESS", "127.0.0.1"), 8080))
 
 
 if __name__ == "__main__":
