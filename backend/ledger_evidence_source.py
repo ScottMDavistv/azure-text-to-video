@@ -436,6 +436,8 @@ class FalEvidenceSource:
         bill = [now - window, now - QUIET_WINDOW]
         req = [now - RECENT_WINDOW, now - UNFINISHED_LOOKBACK]
         for k, field in (("freezeId", "teamCreatedAt"), ("freezeId", "freezeAt"), ("baselineAt", "baselineAt")):
+            if field == "baselineAt" and self.coverage and self.coverage_only:
+                continue                     # R246: nothing reads back to the baseline any more, however old it gets
             if ctx.get(k) and _utc(ctx.get(field)) is not None:
                 bill.append(_utc(ctx[field]))
                 if field != "baselineAt":
