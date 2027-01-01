@@ -11,6 +11,7 @@ import test_r184_capacity_ledger as base
 from test_r184_ledger_writer_service import approve, hdr, svc  # noqa: F401  (svc is a fixture)
 from fal_capacity_ledger import ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE
 import ledger_client as lc
+from ledger_key_names import KEY_REFUSALS
 from ledger_client import ContractError, LedgerClient
 import ledger_collector
 import ledger_worker
@@ -606,7 +607,7 @@ def test_refusal_codes_in_the_contract_match_the_ledger_source():
                 codes.add(n.args[0].value)
             if isinstance(n.func, ast.Attribute) and n.func.attr == "_must" and len(n.args) == 2:
                 codes.add(n.args[1].value)
-    assert set(lc.CONTRACT["refusals"]["422"]) == codes
+    assert set(lc.CONTRACT["refusals"]["422"]) - set(KEY_REFUSALS) == codes        # 5.5: the key commands name their own
 
 
 # ---------------------------------------------------------------------------- collector bytes

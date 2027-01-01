@@ -176,6 +176,15 @@ def main(argv=None, *, env=None, connect=None, deps=None, out=sys.stdout):
     except LedgerConfigError as exc:
         out.write(json.dumps({"job": "adopter", "refused": str(exc)}) + "\n")
         return 4 if "writer" in str(exc) else 3
+    versions = env.get("LEDGER_KEY_VERSIONS", "0") != "0"       # 5.5 (R210); off: as before
+    if versions:
+        import fal_key_jobs
+        try:
+            fal_key_jobs.switched_on(env)
+            env, proof = fal_key_jobs.clip_env(client, env)
+        except fal_key_jobs.KeyVersionUnknown:
+            out.write(json.dumps({"job": "adopter", "refused": "key version unknown"}) + "\n")
+            return 5
     try:
         d = deps if deps is not None else _production(env)
     except Exception:
@@ -185,6 +194,8 @@ def main(argv=None, *, env=None, connect=None, deps=None, out=sys.stdout):
         code, report = assemble_only(client, d["container"], d["load"], args[1])
     elif not args:
         code, report = tick(client, d["fal"], d["container"], d["load"], validate=d["validate"])
+        if versions:
+            report["falKeys"] = fal_key_jobs.clip_after(client, env, proof, report)
     else:
         out.write(json.dumps({"job": "adopter", "refused": "usage: ledger_adopter_main.py [assemble <approval_id>]"}) + "\n")
         return 64

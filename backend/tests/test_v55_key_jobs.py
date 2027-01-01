@@ -9,10 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 import fal_key_jobs as jobs
+import ledger_client as client_types
+import ledger_wire_schema as wire
 from fal_capacity_ledger import LedgerRefused
 from ledger_client import COMMITTED, REFUSED, UNAVAILABLE
 from ledger_key_names import ENTRIES, PURPOSES
-from ledger_key_versions import KeyVersions, REFUSALS, WRITER_COMMANDS, WRITER_READS
+from ledger_key_names import KEY_COMMANDS, KEY_READS, KEY_REFUSALS
+from ledger_key_versions import KeyVersions, METHODS
 from test_r184_capacity_ledger import ACCOUNT
 from test_r184_protocol_v3 import H
 from test_v55_key_versions import FP, NEW, V, World, w  # noqa: F401
@@ -21,43 +24,46 @@ BACKEND = Path(__file__).resolve().parents[1]
 
 
 class Client:
-    """A job's ledger client over the real commands, through the table the writer will use."""
+    """A job's ledger client over the real commands, held to the typed contract in both directions."""
 
     def __init__(self, world, caller):
         self.w, self.caller, self.away = world, caller, False
 
-    def _call(self, table, name, args):
+    def _call(self, name, args, roles, required, optional, answer, nullable=False):
         if self.away:
             return SimpleNamespace(kind=UNAVAILABLE, code=None, result=None)
-        row, args = table[name], args or {}
-        assert self.caller.role in row[1]
-        required, optional = (row[3], row[4]) if table is WRITER_COMMANDS else (row[2], {})
-        assert set(required) <= set(args) <= set(required) | set(optional)
-        assert all({**required, **optional}[k](v) for k, v in args.items()), args
+        args = args or {}
+        assert self.caller.role in roles and set(required) <= set(args) <= set(required) | set(optional)
+        assert all(client_types.ARG_TYPES[{**required, **optional}[k]](v) for k, v in args.items()), args
         try:
-            return SimpleNamespace(kind=COMMITTED, code=None, result=getattr(self.w.k, row[0])(self.caller, **args))
+            got = getattr(self.w.k, METHODS[name])(self.caller, **args)
         except LedgerRefused as exc:
+            assert exc.code in client_types.REFUSALS[422], exc.code
             return SimpleNamespace(kind=REFUSED, code=exc.code, result=None)
+        assert (got is None and nullable) or wire.shape_ok(answer, got), (name, got)
+        return SimpleNamespace(kind=COMMITTED, code=None, result=got)
 
     def command(self, name, args=None):
-        return self._call(WRITER_COMMANDS, name, args)
+        roles, _, required, optional, answer = KEY_COMMANDS[name]
+        return self._call(name, args, roles, required, optional, answer)
 
     def read(self, name, args=None):
-        return self._call(WRITER_READS, name, args)
+        roles, required, answer, nullable = KEY_READS[name]
+        return self._call(name, args, roles, required, {}, answer, nullable)
 
 
-def test_the_connection_table_fits_the_code():
-    methods = {n for n, f in inspect.getmembers(KeyVersions, inspect.isfunction) if not n.startswith("_")} - {"start_values"}
-    assert {r[0] for r in [*WRITER_COMMANDS.values(), *WRITER_READS.values()]} == methods
-    for name, row in {**WRITER_COMMANDS, **WRITER_READS}.items():
-        given = {p for p in inspect.signature(getattr(KeyVersions, row[0])).parameters} - {"self", "caller", "token", "sign_in"}
-        accepted = set(row[3]) | set(row[4]) if len(row) == 5 else set(row[2])
-        assert given == accepted, name
-        if len(row) == 5:
-            assert row[2] is ("token" in inspect.signature(getattr(KeyVersions, row[0])).parameters)
-    source = "".join((BACKEND / f).read_text() for f in ("ledger_key_versions.py", "fresh_sign_in.py"))
-    said = {c for c in re.findall(r'"((?:key|keys|sign_in|second_factor)_[a-z_]+)"', source)}
-    assert REFUSALS <= said
+def test_the_contract_fits_the_code():
+    methods = {n for n, f in inspect.getmembers(KeyVersions, inspect.isfunction) if not n.startswith("_")}
+    assert set(METHODS) == set(KEY_COMMANDS) | set(KEY_READS)
+    assert set(METHODS.values()) == methods - {"start_values", "read_keys_end"}
+    for name in METHODS:
+        given = set(inspect.signature(getattr(KeyVersions, METHODS[name])).parameters)
+        row = KEY_COMMANDS.get(name)
+        accepted = set(row[2]) | set(row[3]) if row else set(KEY_READS[name][1])
+        assert given - {"self", "caller", "token", "sign_in"} == accepted, name
+        assert ("token" in given) is bool(row and row[1]), name
+    source = "".join((BACKEND / f).read_text() for f in ("ledger_key_versions.py", "sign_in_claims.py"))
+    assert all(f'"{code}"' in source for code in KEY_REFUSALS)
 
 
 def test_off_means_that_nothing_is_asked_and_half_set_stops():

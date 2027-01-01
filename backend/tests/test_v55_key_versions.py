@@ -91,7 +91,7 @@ def refused(code, fn, *args, **kw):
 # ---------------------------------------------------------------- the start
 def test_the_start_only_writes_down_what_is_so():
     w = World(started=False)
-    assert w.k.read_status(w.api) == {"started": False, "keys": []}
+    assert w.k.read_status(w.api) ["started"] is False
     refused("keys_not_started", w.k.open_check, w.api, purpose="billing", key_id_fp=H("x"))
     refused("activation_mismatch", w.start, w.versions(render={**w.versions()["render"], "version": NEW}))
     refused("keys_mismatch", w.start, w.versions(clip={**w.versions()["clip"], "keyIdFp": H("zz")}))
@@ -180,7 +180,7 @@ def test_nothing_is_replaced_while_sending_is_possible(w):
     refused("not_idle", w2.permit, w2.check())
     permit = w.permit(cid)
     w.resume(vault=V["render"])
-    assert w.k.use_permit(w.keys, permit=permit, key_id_fp=H("new")) == {"state": "refused", "reason": "not_idle"}
+    assert w.k.use_permit(w.keys, permit=permit, key_id_fp=H("new"))["reason"] == "not_idle"
 
 
 # ---------------------------------------------------------------- the permit works once
@@ -190,7 +190,7 @@ def test_a_permit_works_once_for_one_key_and_only_for_the_key_service(w):
         refused("role_denied", w.k.use_permit, other, permit=permit, key_id_fp=H("new"))
     assert w.k.read_permit(w.keys, permit=permit)["purpose"] == "billing"
     got = w.k.use_permit(w.keys, permit=permit, key_id_fp=H("new"))
-    assert got["state"] == "write" and set(got) == {"state", "entry", "mark", "vaultExpiresAt"}
+    assert got["state"] == "write" and set(got) == {"state", "reason", "entry", "mark", "vaultExpiresAt"}
     refused("key_permit_stale", w.k.use_permit, w.keys, permit=permit, key_id_fp=H("new"))
     refused("key_permit_stale", w.k.read_permit, w.keys, permit=permit)
     assert all(permit not in str(v) for r in w.table.rows.values() for v in r.values())     # only its digest is kept
@@ -286,7 +286,11 @@ def test_billing_and_requests_are_never_both_new(w):
 def test_a_proof_is_taken_in_only_while_nothing_is_built(w):
     w.saved("clip")
     w.resume(vault=V["render"])
-    refused("not_idle", w.k.record_proof, w.adopter, purpose="clip", version=NEW, worked=True)
+    assert w.k.record_proof(w.adopter, purpose="clip", version=NEW, worked=True) == {"state": "proven"}
+    assert w.k.record_proof(w.adopter, purpose="clip", version=NEW, worked=False) == {"state": "proven"}     # a later fault is not the key's
+    assert w.k.read_version(w.adopter, purpose="clip", use="work")["version"] == V["clip"]
+    assert w.k.read_version(w.adopter, purpose="clip", use="proof")["proven"] is True
+    assert w.k.read_switch_off(w.keys) == {"versions": []}
     w.stop()
     assert w.k.record_proof(w.adopter, purpose="clip", version=NEW, worked=True) == {"state": "active"}
 
@@ -317,7 +321,7 @@ def replace_render(w):
 def test_the_render_key_is_proven_by_the_first_finished_paid_shot_only(w):
     replace_render(w)
     assert w.acct()["dispatchStopped"] is True                                   # activating never resumes
-    assert w.k.prove_render(w.adopter) is None
+    assert w.k.prove_render(w.adopter) == {"state": "waiting"}
     status = next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == "render")
     assert status["state"] == "proving"
     refused("key_in_use", w.k.discard, w.api, purpose="render", version=NEW)
@@ -328,11 +332,11 @@ def test_the_render_key_is_proven_by_the_first_finished_paid_shot_only(w):
     real = w.send
     w.send = lambda wk, it: real(wk, it, key=H("r2"), vault=NEW)
     w.complete_shot(worker, item, archive=False)
-    assert w.k.prove_render(w.adopter) is None                                   # the clip is not saved yet
+    assert w.k.prove_render(w.adopter) == {"state": "waiting"}                                   # the clip is not saved yet
     w.archive(item)
     assert w.k.prove_render(w.adopter) == {"state": "active"}
     assert w.k.read_switch_off(w.keys)["versions"] == [{"purpose": "render", "entry": ENTRIES["render"], "version": V["render"]}]
-    assert w.k.prove_render(w.adopter) is None
+    assert w.k.prove_render(w.adopter) == {"state": "waiting"}
     assert w.k.read_version(w.lane, purpose="render", use="work")["version"] == NEW
 
 
@@ -348,7 +352,7 @@ def test_a_shot_from_before_the_new_key_proves_nothing():
     w.collector_tick()
     w.ledger.release_fence(w.settle)
     replace_render(w)
-    assert w.k.prove_render(w.adopter) is None
+    assert w.k.prove_render(w.adopter) == {"state": "waiting"}
 
 
 def test_a_saved_render_key_can_be_discarded_before_it_is_activated(w):

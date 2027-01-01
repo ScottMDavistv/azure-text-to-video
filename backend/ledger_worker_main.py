@@ -391,6 +391,19 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     except LedgerConfigError as exc:
         out.write(json.dumps({"lane": lane, "refused": str(exc)}) + "\n")
         return 4 if "writer" in str(exc) else 3
+    may_send = True
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0":              # 5.5 (R210); off: as before
+        import fal_key_jobs
+        try:
+            fal_key_jobs.switched_on(env)
+            named, may_send = fal_key_jobs.lane_env(client, env)
+        except fal_key_jobs.KeyVersionUnknown:
+            out.write(json.dumps({"lane": lane, "refused": "key version unknown"}) + "\n")
+            return 5
+        if named is None:                                       # no key is activated, and none is waiting
+            out.write(json.dumps({"lane": lane, "idle": "no key in use", "unclear": fal_key_jobs.after_work(client, env)}) + "\n")
+            return 0
+        env = named
     if read_fal_key is None:
         from studio_vault_credentials import read_render_key
         read_fal_key = lambda: read_render_key(env=env)            # noqa: E731
@@ -398,9 +411,12 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
         result = attest_render_main(client, lane, env["LEDGER_ATTEST_CHALLENGE"], read_fal_key, env)
         out.write(json.dumps({"lane": lane, "attest": result}, sort_keys=True) + "\n")
         return 0 if result == "attested" else 2
-    if source is None:
+    if source is None and may_send:
         source = _production_source(env, lane)
     attested = attest_open_check(client, lane, read_fal_key, env)
+    if not may_send:                                            # the new key is saved but not activated yet
+        out.write(json.dumps({"lane": lane, "attest": attested, "idle": "key not activated"}, sort_keys=True) + "\n")
+        return 0
     report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport(),
                       binding_env=env)
     if attested is not None:
