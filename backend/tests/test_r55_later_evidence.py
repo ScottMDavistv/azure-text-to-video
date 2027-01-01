@@ -6,11 +6,13 @@ from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
 
+from datetime import timedelta
+
 import pytest
 
 import content_safety as cs
 import long_video_routes as lv
-from test_r54_part2 import OWNER_H, vid
+from test_r54_part2 import OWNER_H, show, vid
 from test_r54_part3 import TEXT, ask, keep, make, studio, voiced  # noqa: F401
 from test_r55_finished_safety import on, state  # noqa: F401
 from test_r55_content_safety import SAFE, refused, world  # noqa: F401
@@ -218,7 +220,7 @@ def test_what_is_admitted_is_what_is_on_record_at_that_moment(world, monkeypatch
     cs.check([item], project="p", store=store, client=Azure(), conf=world.conf)
     store.admit("p", "film:1", "d", [item])
     (first,) = rows(world, "admitted").values()
-    assert first["about"] == "d" and first["parts"] == 1
+    assert (first["about"], first["work"], first["items"]) == ("d", "film:1", ["t" + item.sha])
     real = cs.Store._commit
 
     def lands_first(me, *writes):                                    # something stricter is written between the last read and this write
@@ -257,7 +259,8 @@ def test_a_voice_over_is_not_approved_when_a_finding_lands_after_its_check(on, m
     state(st)
     st.look()
     doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en"))
-    shown, real = st.preview(doc).json(), lv.set_aside
+    got = st.preview(doc); assert got.status_code == 200, got.text
+    shown, real = got.json(), lv.set_aside
     item = cs.Item("line", 1, TEXT["lines"][0]["text"]["en"], "en")
 
     def late(*a, **k):
@@ -267,6 +270,145 @@ def test_a_voice_over_is_not_approved_when_a_finding_lands_after_its_check(on, m
         m.setattr(lv, "set_aside", late)
         got = st.approve(doc, shown)
     assert got.status_code == 422 and got.json()["detail"]["code"] == "content_refused" and not any("version" in k for k in rows(st, "admitted"))
+
+
+# ------------------------------------------------------------------ before each paid request (V10, round 7)
+def logo_and_voice(st, *codes):
+    state(st)
+    st.look()
+    return ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], *codes, captions=False), logo={"image": st.upload().json()["image"], "appearances": [show()]})
+
+
+@pytest.mark.parametrize("which", ["logo", "line"])
+def test_logo_and_words_of_one_version_are_admitted_together(on, monkeypatch, which):  # noqa: F811
+    st = on
+    doc = logo_and_voice(st, "en")
+    shown, real, asked = st.preview(doc).json(), lv.admit, []
+    line = cs.Item("line", 1, TEXT["lines"][0]["text"]["en"], "en")
+
+    def late(project, work, about, items, sends=()):                 # right before the one write that stands for all of it
+        asked.append({i.kind for i in items})
+        bad = next(i for i in items if i.kind == "image") if which == "logo" else line
+        have = next(k for k in st.table.rows if k[1] == f"decision:{project}:{cs.POLICY}:{bad.kind}:{bad.sha}")
+        st.store._commit((have[1], {**json.loads(st.table.rows[have]["doc"]), "levels": {**SAFE, "Violence": 4}}, st.store._read(have[1])[1]), st.store._named_again(project, [cs._mark((bad.kind, bad.sha))]))
+        return real(project, work, about, items, sends)
+    with monkeypatch.context() as m:
+        m.setattr(lv, "admit", late)
+        got = st.approve(doc, shown)
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "content_refused" and asked == [{"image", "text"}]
+    assert not any("version" in k for k in rows(st, "admitted")) and not st.azure.paid
+    assert st.look().get("idle") is True                             # no message, so no run
+
+
+def worse(st, project, item):
+    st.store.keep(project, item, {**SAFE, "Violence": 4})
+
+
+@pytest.mark.parametrize("when", ["before the first word", "between two sentences"])
+@pytest.mark.parametrize("logo", [False, True])
+def test_a_finding_after_the_approval_stops_the_next_paid_word(on, when, logo):  # noqa: F811
+    st = on
+    if logo:
+        doc = logo_and_voice(st, "en")
+    else:
+        state(st)
+        st.look()
+        doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202
+    bad, project, real = cs.Item("line", 2, TEXT["lines"][1]["text"]["en"], "en"), project_of(st), st.azure.services
+    if when == "before the first word":
+        worse(st, project, bad)
+    else:
+        def services(meter):
+            got = real(meter)
+            speak = got.speak
+
+            def once_then_worse(*a, **k):
+                out = speak(*a, **k)
+                worse(st, project, bad)
+                return out
+            got.speak = once_then_worse
+            return got
+        st.azure.services = services
+    told = st.look()
+    assert (told["state"], told["reason"]) == ("failed", "content_refused")
+    assert len([c for c in st.azure.paid if c[0] == "speech"]) == (0 if when == "before the first word" else 1)
+    st.azure.services = real
+    assert st.look().get("idle") is True                             # it is over: no later start asks for anything
+
+
+def test_a_mild_later_answer_stops_nothing_and_without_an_admission_nothing_is_paid(on):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en"))
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202
+    line, project = cs.Item("line", 1, TEXT["lines"][0]["text"]["en"], "en"), project_of(st)
+    assert st.store._commit(st.store._named_again(project, [cs._mark(line.marks[0])]))
+    row = next(k for k in st.table.rows if k[1].startswith("admitted:") and ":version:" in k[1])
+    kept = st.table.rows.pop(row)
+    assert st.look()["reason"] == "content_unchecked" and not st.azure.paid
+    st.table.rows[row] = kept
+    st.s.clock.t += timedelta(minutes=5)
+    assert st.look()["state"] == "ready" and st.azure.paid
+
+
+@pytest.mark.parametrize("what,why", [("stricter", "input_refused"), ("mild", None), ("gone", "input_not_admitted"), ("other bytes", "input_not_admitted"), ("no table", "input_check_unclear")])
+def test_the_rendering_job_looks_once_more_right_before_it_sends(on, monkeypatch, what, why):  # noqa: F811
+    import ledger_worker_main as lwm
+    st, s = on, on.s
+    q, posts, project = s.quote(), s.fal.posts, project_of(st)
+    monkeypatch.setattr(lwm, "input_gate", lambda env: lwm.gate_of(st.store))
+    assert s.build(q, s.preview(q).json()).status_code == 200
+    held, item = s.money(), next(i for i in cs.quote_items(lv._r184_quote(project, OWNER_H["Authorization"], q["quote_id"]), None) if i.field == "shot")
+    row = next(k for k in st.table.rows if k[1].startswith("admitted:") and ":film:" in k[1])
+    doc = json.loads(st.table.rows[row]["doc"])
+    if what == "stricter":
+        worse(st, project, item)
+    if what == "mild":
+        assert st.store._commit(st.store._named_again(project, [cs._mark(item.marks[0])]))
+    if what == "gone":
+        del st.table.rows[row]
+    if what == "other bytes":
+        st.table.rows[row] = {**st.table.rows[row], "doc": json.dumps({**doc, "sends": ["0" * 64]})}
+    if what == "no table":
+        monkeypatch.setattr(lwm, "input_gate", lambda env: lwm.gate_of(None))
+    _, report = s.lane()
+    if why is None:
+        assert s.fal.posts > posts
+        return
+    assert s.fal.posts == posts and {x["detail"] for x in report["shots"]} == {why} and s.money() == held      # nothing sent, nothing more booked
+    s.lane()
+    assert s.fal.posts == posts
+
+
+def test_a_finding_between_the_attempt_and_the_word_to_send_still_stops_it(on, monkeypatch):  # noqa: F811
+    import ledger_worker_main as lwm
+    st, s = on, on.s
+    q, posts, project, looks = s.quote(), s.fal.posts, project_of(st), []
+    item = next(i for i in cs.quote_items(lv._r184_quote(project, OWNER_H["Authorization"], q["quote_id"]), None) if i.field == "shot")
+    real = lwm.gate_of(st.store)
+
+    def gate(key, payload):
+        looks.append(key)
+        if len(looks) == 2:                                          # the attempt is on the ledger's record now
+            worse(st, project, item)
+        return real(key, payload)
+    monkeypatch.setattr(lwm, "input_gate", lambda env: gate)
+    assert s.build(q, s.preview(q).json()).status_code == 200
+    held = s.money()
+    _, report = s.lane()
+    assert report["shots"][0]["detail"] == "input_refused" and s.fal.posts == posts and s.money() == held
+    s.clock.t += timedelta(minutes=20)
+    s.lane()
+    assert s.fal.posts == posts and s.money() == held                # the unsent attempt is taken back; nothing is sent
+
+
+def test_the_rendering_jobs_switch_is_off_or_whole():
+    import ledger_worker_main as lwm
+    assert lwm.input_gate({}) is None and lwm.input_gate({"LEDGER_INPUT_CHECK": "0"}) is None
+    for env in ({"LEDGER_INPUT_CHECK": "1"}, {"LEDGER_INPUT_CHECK": "yes", "STUDIO_VERSIONS_TABLE": "T", "STUDIO_VERSIONS_TABLE_ACCOUNT": "a"}):
+        assert lwm.input_gate(env)("item:x:000", b"") == "input_check_unclear"
 
 
 def test_a_result_without_its_list_of_parts_does_not_count_once_something_came_later(world):  # noqa: F811

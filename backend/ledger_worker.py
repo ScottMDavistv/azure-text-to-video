@@ -621,13 +621,17 @@ def _recover(client, item_key, execution_id):
 
 
 def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=time.monotonic, binding=None,
-             sleep=time.sleep):
+             sleep=time.sleep, last=lambda: None):
     """One logical shot end to end. Never sends twice; every path ends in a ledger report, an
     explicit recovery result, or a refusal that committed nothing.
 
     5.3: create_intent and mark_sending are repeated only on RETRY (nothing committed), with the same
     command ID and inside the send window fixed by the first mark_sending. An unknown outcome is never
-    repeated: it goes to the recovery view, as before."""
+    repeated: it goes to the recovery view, as before.
+
+    5.5: ``last`` is asked between the two, when only the ledger's word to send is missing. If it names a reason, nothing is sent; the
+    attempt stays unsent and the next run takes it back, as after any run that ended here. So at most the send window of 20
+    seconds lies between this look and the request to Fal."""
     intent = client.command("create_intent", {"item_key": item_key}, execution_id=execution_id)
     for wait in INTENT_RETRY_SECONDS:
         if intent.kind != RETRY:
@@ -640,6 +644,9 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
         return ShotResult("no_intent", detail=intent.code or intent.kind)
     attempt, command_id, tag = intent.result["attempt"], intent.result["sendCommandId"], intent.result["tag"]
 
+    why = last()
+    if why is not None:
+        return ShotResult("held", detail=why)
     started_at = clock()                            # the absolute deadline is fixed from here
     mark_args = {"attempt_key": attempt, "command_id": command_id, "payload_b64": b64encode(payload).decode()}
     if binding is not None:                         # v3 §10.3: the credential this send will use

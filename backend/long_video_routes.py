@@ -812,8 +812,8 @@ def _safety(project_id):
 
 def safe(project_id, items):
     """Every one of these has passed the content check, or it is refused here. ``items``: a function, called only when the
-    check is on. Before a price can be approved and again at the approval: a decision that exists is only read. Returns what
-    has to be called right before the approval itself, with the work's name and digest: ``Store.admit``."""
+    check is on. Before a price can be approved and again at the approval: a decision that exists is only read. Returns them
+    without their content, for ``admit``; an empty list while the check is off."""
     import content_safety as cs
     on = _safety(project_id)
     if on is not None:
@@ -822,9 +822,15 @@ def safe(project_id, items):
             store.cutover(began)                                  # kept with the first paid work that was checked, whatever is set later
         some = items()
         cs.check(some, project=project_id, store=store, client=client, conf=conf)
-        some = [cs.Known(i.kind, i.sha, i) for i in some]             # without the pictures' bytes
-        return lambda work, about: store.admit(project_id, work, about, some)
-    return lambda work, about: None
+        return [cs.Known(i.kind, i.sha, i) for i in some]
+    return []
+
+
+def admit(project_id, work, about, items, sends=()):
+    """The last thing before paid work is approved: everything that goes into it, once more and together (``Store.admit``)."""
+    on = _safety(project_id)
+    if on is not None:
+        on[0].admit(project_id, work, about, items, sends)
 
 
 def may_be_seen(project_id, shas, made_at, *, released=True):
@@ -1043,8 +1049,10 @@ async def _r184_approve(project_id, quote_id, request):
 
         def last():                                                  # the last thing before the approval is sent (V10, round 6)
             from content_safety import SafetyRefused
+            from ledger_payload_rows import canonical_payload
             try:
-                sure("film:" + quote.quote_id, quote.quote_digest)
+                admit(project_id, "film:" + quote.quote_id, quote.quote_digest, sure,
+                      [canonical_payload(s["body"])[1] for s in ledger_studio.ledger_shots(quote)])
             except SafetyRefused as no:
                 held.append(no)
                 raise ledger_studio.StudioHeld(str(no)) from None

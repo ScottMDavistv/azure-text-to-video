@@ -276,7 +276,7 @@ def _one(project, authorization, doc):
 
 
 def _plan(project, authorization, doc, sure=None):
-    """``sure``: a list that gets what has to be called right before the approval (``long_video_routes.safe``)."""
+    """``sure``: a list that gets everything that was checked for it, without its content."""
     sure = [] if sure is None else sure
     if doc["kind"] == "one":
         return _one(project, authorization, doc)
@@ -293,7 +293,7 @@ def _plan(project, authorization, doc, sure=None):
     with lv._reference_container() as container:
         if "logo" in parts:
             picture = fl.stored(container, project, doc["logo"]["image"])
-            sure.append(lv.safe(project, lambda: [cs.Item("logo", None, picture, shrink=lv.smaller_picture)]))      # before a still, a price or a video shows it
+            sure.extend(lv.safe(project, lambda: [cs.Item("logo", None, picture, shrink=lv.smaller_picture)]))      # before a still, a price or a video shows it
             known = fl.facts(picture)
             settings["logo"] = fl.checked({**known, "appearances": doc["logo"]["appearances"]}, base["seconds"])
         about = doc["voice"] or doc["words"]
@@ -316,7 +316,7 @@ def _plan(project, authorization, doc, sure=None):
             raise voice.VoiceRefused("script_too_long")              # said before it is paid: so much cannot be checked in one reading
         settings["units"] = film_words.units(settings["words"], script)
     if about is not None:
-        sure.append(lv.safe(project, lambda: _said(doc["voice"], settings, script)))
+        sure.extend(lv.safe(project, lambda: _said(doc["voice"], settings, script)))
         now = fv.Limits(os.environ).services
         if not services_on() or now is None:
             raise fv.VersionRefused("services_off")
@@ -461,8 +461,8 @@ async def approve_version(project_id: UUID, request: Request):
         if not fv._uuid(doc["version_id"]):
             raise fv.VersionRefused("version_invalid")
         _aside(pid, base, settings, doc["kind"], doc["version_id"])
-        for n, go in enumerate(sure):
-            go(f"version:{doc['version_id']}:{n}", digest)           # the last thing before the approval is written
+        if sure:                                                     # the last thing before the approval is written: all of it at once
+            lv.admit(pid, f"version:{doc['version_id']}", digest, sure)
         v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
         return _view(_send(store, v, limits))
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
@@ -514,7 +514,8 @@ async def describe_film(project_id: UUID, request: Request):
                 raise fv.VersionRefused("preview_limit_reached")
             _keep_text(pid, data, name, limits)
             new = {"id": str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{len(tries) + 1}")), "day": now.date().isoformat()}
-            sure(f"version:{new['id']}", fv.settings_digest("words", base, settings))
+            if sure:
+                lv.admit(pid, f"version:{new['id']}", fv.settings_digest("words", base, settings), sure)
             v = store.begin(new["id"], project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits, tries=(tries, etag, new))
             if v is None:
                 continue
