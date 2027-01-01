@@ -336,3 +336,27 @@ def test_h2_a_busy_day_that_is_read_again_opens_no_gap(w):
         w.clock.step(hours=26)
         w.minutes(40)
     assert len(rows(w, "covround:")) > rounds and [k for k in rows(w, "covhole:") if k not in was and "read_failed" in k[1]] == [] and w.problem() is None
+
+
+def test_the_fullest_command_fits_into_one_transaction(w, monkeypatch):
+    """A full part that also closes a round, every kind of gap and a dispute, and compares the history."""
+    w.clock.step(minutes=10)
+    facts = made(w, 42)
+    another = facts[0]
+    w.minutes(1)
+    w.table.rows.pop((PK, "covhistory"))
+    send(w, [another]), read(w, [])                                       # a dispute
+    read(w, [another], kind="check", end=w.clock())
+    send(w, [another], part=1, parts=2, digest="0" * 64)                  # and every kind of gap of this list
+    send(w, [], kind="failed", start=w.clock() - timedelta(minutes=2))
+    send(w, [another], scope=L.coverage_scope(["x/y"]))
+    w.table.rows[(PK, "cov:req")].update(need=1, needRun="", history="read")
+    sizes, finish = [], w.ledger._finish
+    monkeypatch.setattr(w.ledger, "_finish", lambda acct, ops, **kw: (sizes.append(len(ops) + 1), finish(acct, ops, **kw))[1])      # and the account
+    w.clock.step(minutes=1)
+    another_run(w)
+    for feed in ("bill", "tag"):
+        send(w, [], feed=feed)
+    gaps = len(w.ledger._holes(w.acct(), "req"))
+    assert send(w, facts)["state"] == "complete" and gaps >= 3 and not issues(w)
+    assert not w.ledger._holes(w.acct(), "req") and 90 <= max(sizes) <= 100
