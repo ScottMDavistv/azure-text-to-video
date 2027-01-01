@@ -228,7 +228,7 @@ class MemContainer:
 
     def list_blobs(self, *, name_starts_with):
         """5.5: names, sizes and times only, as Azure lists them."""
-        return [{"name": k, "size": v["path"].stat().st_size, "last_modified": datetime.now(timezone.utc)} for k, v in sorted(self.objects.items()) if k.startswith(name_starts_with)]
+        return [{"name": k, "size": v["path"].stat().st_size, "last_modified": datetime.now(timezone.utc), "etag": v["etag"].strip('"')} for k, v in sorted(self.objects.items()) if k.startswith(name_starts_with)]
 
     def get_container_properties(self, **_):
         return {"public_access": self.public_access}

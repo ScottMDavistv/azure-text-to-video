@@ -5,11 +5,11 @@ import { createVideoApi, VideoApiError } from '../src/secureJourney.mjs'
 
 const P = '00000000-0000-4000-8000-000000000001', Q = '00000000-0000-4000-8000-000000000002', T = '2026-12-31T18:00:00+00:00', SHA = 'a'.repeat(64)
 const clip = (over = {}) => ({ position: 2, duration_s: 10, state: 'saved', size_bytes: 5e6, sha256: SHA, saved_at: T, until: null, ...over })
-const LIST = { project_id: P, as_of: T, bin_days: 30, bytes: 5e6, videos: [{ quote_id: Q, approved_at: T, clips: 2, binned: 0, bytes: 5e6, newest_at: T }] }
+const LIST = { project_id: P, as_of: T, bin_days: 30, bytes: 5e6, left_out: 0, videos: [{ quote_id: Q, approved_at: T, clips: 2, binned: 0, bytes: 5e6, newest_at: T }] }
 
 test('odd answers are never shown as clips', () => {
   assert.equal(s.readSegmentList(LIST, P).videos[0].id, Q)
-  for (const bad of [null, { ...LIST, project_id: Q }, { ...LIST, videos: [{ ...LIST.videos[0], clips: -1 }] }, { ...LIST, bytes: '5' }]) assert.throws(() => s.readSegmentList(bad, P))
+  for (const bad of [null, { ...LIST, project_id: Q }, { ...LIST, videos: [{ ...LIST.videos[0], clips: -1 }] }, { ...LIST, bytes: '5' }, { ...LIST, left_out: null }]) assert.throws(() => s.readSegmentList(bad, P))
   for (const bad of [{ state: 'x' }, { position: 0 }, { sha256: 'x' }, { state: 'binned' }, { size_bytes: null }, { until: 'soon' }]) assert.throws(() => s.readClip(clip(bad)))
   assert.throws(() => s.readVideoSegments({ quote_id: P, clips: [] }, Q))
   assert.throws(() => s.readUses({ quote_id: Q, position: 1, in_use: false, confirm: SHA, used_by: [] }, Q, 2))
@@ -21,7 +21,7 @@ test('a person reads what became of a clip and how long there still is', () => {
   assert.equal(s.clipState(s.readClip(clip()), now), 'Saved')
   assert.match(s.clipState(s.readClip(clip({ state: 'binned', until: at(30 * day - 1) })), now), /in 29 days\.$/)
   assert.match(s.clipState(s.readClip(clip({ state: 'binned', until: at(1) })), now), /less than a day/)
-  assert.match(s.clipState(s.readClip(clip({ state: 'only_at_fal', size_bytes: null, sha256: null, saved_at: null, until: at(day) })), now), /for 1 day\.$/)
+  assert.match(s.clipState(s.readClip(clip({ state: 'not_saved', size_bytes: null, sha256: null, saved_at: null, until: at(day) })), now), /for 1 day at most; we did not ask whether it is still there\.$/)
   assert.match(s.clipState(s.readClip(clip({ state: 'missing' })), now), /did not delete it/)
   assert.deepEqual([s.size(900), s.size(5.4e6), s.size(2.25e9)], ['1 KB', '5 MB', '2.3 GB'])
 })

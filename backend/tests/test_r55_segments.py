@@ -59,6 +59,15 @@ def lib(studio, monkeypatch):  # noqa: F811
             with real() as container:
                 return nullcontext(seg.without_binned(container, os.environ, lambda: st.table))
         monkeypatch.setattr(routes, "_saved_videos", saved_videos)
+    # the same for the line that holds a plan's clips right before its approval
+    if "film_segments.reserve" not in open(routes.__file__).read():
+        import ledger_studio
+        approve = ledger_studio.approve
+
+        def held(rows, client, quote, **k):
+            seg.reserve(os.environ, lambda: seg.Bin(st.table, clock=st.s.clock).t, quote)
+            return approve(rows, client, quote, **k)
+        monkeypatch.setattr(ledger_studio, "approve", held)
     return st
 
 
@@ -302,18 +311,88 @@ def test_a_price_from_before_the_bin_is_refused_at_the_approval_before_anything_
     assert st.s.fal.posts == posts
 
 
-def test_an_approval_in_the_same_moment_wins_and_the_clip_stays(lib, monkeypatch):
+@pytest.mark.parametrize("old_api", [False, True])
+def test_an_approval_in_the_same_moment_wins_and_the_clip_stays(lib, monkeypatch, old_api):
+    """``old_api``: the approval came through a program that holds no clips; then the second look finds it."""
     st = lib
+    if old_api:
+        monkeypatch.setattr(seg, "reserve", lambda *a: None)
     q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
     hold, confirm = st.s.preview(q).json(), get(st, f"/{st.quote_id}/1/uses").json()["confirm"]
     real = seg.Bin.put
 
-    def put(self, *a):
+    def put(self, *a, **k):
         assert st.s.build(q, hold).status_code == 200                                  # after the last look, before the mark
-        return real(self, *a)
-    monkeypatch.setattr(seg.Bin, "put", put)
+        return real(self, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(seg.Bin, "put", put)
+        assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": confirm})) == ((409, "segment_in_use") if old_api else (503, "segments_busy"))
     assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": confirm})) == (409, "segment_in_use")
     assert clips(st)[0]["state"] == "saved" and until(st.s, q["quote_id"], ("ready",), 60)["phase"] == "ready"
+
+
+def test_an_approval_that_is_still_on_its_way_holds_the_clip_until_it_can_no_longer_arrive(lib, monkeypatch):
+    """The ledger does not know the plan yet; only the clip's own row does."""
+    import ledger_studio
+    st = lib
+    q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
+    hold = st.s.preview(q).json()
+    with monkeypatch.context() as m:
+        m.setattr(ledger_studio, "stage_and_approve", lambda *a, **k: (_ for _ in ()).throw(ZeroDivisionError()))      # the API ends right there
+        with pytest.raises(ZeroDivisionError):
+            st.s.build(q, hold)
+    used = get(st, f"/{st.quote_id}/1/uses").json()
+    assert used["in_use"] and code(post(st, f"/{st.quote_id}/1/bin", {"confirm": used["confirm"]})) == (409, "segment_in_use")
+    assert clips(st)[0]["state"] == "saved" and code(post(st, f"/{st.quote_id}/1/back")) == (409, "segment_not_in_bin")
+    st.s.minutes(75)                                                    # its quote has ended, and an hour more
+    assert not get(st, f"/{st.quote_id}/1/uses").json()["in_use"] and binned(st).status_code == 200
+
+
+def test_the_bin_first_then_no_approval_gets_the_clip(lib):
+    from types import SimpleNamespace
+    from ledger_studio import StudioHeld
+    st = lib
+    assert binned(st).status_code == 200
+    slot = SimpleNamespace(shot=None, quote_id=st.quote_id, position=1, bind_id="a" * 64, blob_etag="e", size_bytes=1, sha256="b" * 64)
+    quote = SimpleNamespace(film_slots=(slot,), project_id=PROJECT, owner_id="o", quote_id="q", expires_at=st.s.clock())
+    rows = dict(st.table.rows)
+    with pytest.raises(StudioHeld, match="redo_base_unavailable"):
+        seg.reserve(os.environ, lambda: st.table, quote)
+    assert st.table.rows == rows
+
+
+@pytest.mark.parametrize("state", [seg.BINNED, seg.DELETING])
+def test_switched_off_again_the_marks_still_count_and_never_switched_on_nothing_is_touched(lib, monkeypatch, state):
+    st = lib
+    assert binned(st).status_code == 200
+    at = (seg.PARTITION, seg.Bin.key(st.quote_id, 1))
+    st.table.rows[at] = {**st.table.rows[at], "doc": json.dumps({**json.loads(st.table.rows[at]["doc"]), "state": state})}
+    monkeypatch.setenv(seg.SETTING, "closed")
+    assert code(get(st)) == (404, "segments_off") and sweep(st, STUDIO_SEGMENT_LIBRARY="closed")[0] == 3
+    assert code(st.s.redo(st.quote_id, {2: "synthetic again"})) == (422, "redo_base_unavailable")
+    monkeypatch.delenv(seg.SETTING)                                     # as in 5.4.4: no row is read or written
+    monkeypatch.setattr(st.table, "get_entity", lambda *a, **k: pytest.fail("the table was asked") if k.get("partition_key") == seg.PARTITION else None)
+    rows = {k: v for k, v in st.table.rows.items() if k[0] == seg.PARTITION}
+    q = st.s.redo(st.quote_id, {2: "synthetic again"})
+    assert q.status_code == 201 or q.status_code == 200, q.text
+    assert st.s.build(q.json(), st.s.preview(q.json()).json()).status_code == 200
+    assert {k: v for k, v in st.table.rows.items() if k[0] == seg.PARTITION} == rows
+
+
+def test_the_list_says_when_it_is_not_whole(lib, monkeypatch):
+    st = lib
+    got = get(st).json()
+    assert got["left_out"] == 0
+    monkeypatch.setattr(seg, "MOST", 0)
+    less = get(st).json()
+    assert less["videos"] == [] and less["left_out"] == len(got["videos"]) > 0 and less["bytes"] == got["bytes"]
+
+
+def test_a_file_of_the_same_size_that_is_another_one_is_not_called_saved(lib):
+    st = lib
+    name = next(k for k in st.films.objects if "/shots/001/" in k)
+    st.films.objects[name] = {**st.films.objects[name], "etag": '"another"'}
+    assert [c["state"] for c in clips(st)][:2] == ["missing", "saved"]
 
 
 def test_no_plan_lives_as_long_as_a_clip_stays_in_the_bin():
@@ -345,7 +424,7 @@ def test_storage_or_the_table_without_an_answer_is_never_an_empty_list(lib, monk
 
 
 # ------------------------------------------------------------------ only at Fal, and the content check
-def test_a_clip_that_our_check_refused_shows_as_only_at_fal_with_its_last_day(make, monkeypatch, tmp_path):  # noqa: F811
+def test_a_clip_that_our_check_refused_shows_as_not_saved_with_the_last_day_of_fals_copy(make, monkeypatch, tmp_path):  # noqa: F811
     from test_r54_part2 import Studio54
     from one_clip_media import ClipMediaRejected
     import one_clip_media
@@ -364,7 +443,7 @@ def test_a_clip_that_our_check_refused_shows_as_only_at_fal_with_its_last_day(ma
     assert s.build(q, s.preview(q).json()).status_code == 200
     s.minutes(20)
     row, = clips(st, q["quote_id"])
-    assert (row["position"], row["state"], row["until"], row["sha256"]) == (1, "only_at_fal", None, None)
+    assert (row["position"], row["state"], row["until"], row["sha256"]) == (1, "not_saved", None, None)
     monkeypatch.setenv(seg.FAL_DAYS, "7")
     row, = clips(st, q["quote_id"])
     sent = next(iter(s.fal.requests.values()))["at"]
