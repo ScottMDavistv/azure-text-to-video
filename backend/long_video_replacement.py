@@ -88,7 +88,7 @@ def _offer(parent, scope, proposal, *, limits, issued, historical=None):
             plan = restore_quote(body, **args, pricing_version=historical.get("pricingVersion", _PRICING_VERSION),
                                  expires_at=_instant(historical.get("expiresAt")))
             if limits is not None:                     # about to be reserved: today's limits (R247)
-                admit_quote(plan, limits)
+                admit_quote(plan, limits, offered_terms=True)
     except (PlanRejected, AdmissionRejected):
         raise ReplacementHeld("replacement_terms_unavailable") from None
     data = {**scope, "proposalId": proposal, "issuedAt": plan.issued_at.isoformat(),
