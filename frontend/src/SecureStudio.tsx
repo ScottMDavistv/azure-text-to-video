@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { acquireApiToken, acquireLedgerOwnerToken, getSignedInAccount, ledgerOwnerScopes, signInAgain } from './entraAuth'
+import { acquireApiToken, acquireLedgerOwnerToken, apiScopes, getSignedInAccount, ledgerOwnerScopes, signInAgain } from './entraAuth'
 import { STUDIO_OWNER_V43_ORIGIN } from './entraAuthCore'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import {
@@ -179,6 +179,12 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       const result = await acquireLedgerOwnerToken(interactive)
       const after = await getSignedInAccount()
       if (after?.homeAccountId !== accountIdentity || !result?.accessToken) throw new Error('Authentication session changed')
+      return result.accessToken
+    },
+    // R208, R259: a new sign-in for one step; the window opens straight from the click, so nothing is awaited before it
+    freshTokenProvider: async () => {
+      const result = await signInAgain(apiScopes)
+      if (!accountIdentity || result.account?.homeAccountId !== accountIdentity || !result.accessToken) throw new Error('Authentication session changed')
       return result.accessToken
     },
     tokenProvider: async (interactive = true) => {
@@ -842,6 +848,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     const real = api.films(projectId)
     return { ...real, file: async (id: string, language: Parameters<typeof real.file>[1], signal?: AbortSignal) => {
       const video = await real.file(id, language, signal)
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
+      return video
+    }, viewing: async (id: string, signal?: AbortSignal) => {
+      const video = await real.viewing(id, signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
       return video
     } }

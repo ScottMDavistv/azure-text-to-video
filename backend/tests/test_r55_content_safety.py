@@ -143,16 +143,11 @@ def test_long_texts_are_read_whole_and_nothing_hides_on_an_edge():
             cs.pieces(bad)
 
 
-def test_a_large_picture_is_sent_smaller_but_decided_by_its_own_bytes():
-    import os
-
-    from PIL import Image
-    out = io.BytesIO()
-    Image.frombytes("RGB", (1500, 1200), os.urandom(1500 * 1200 * 3)).save(out, "PNG")
-    item = cs.Item("picture", 1, out.getvalue())
-    assert len(item.data) > cs.MAX_IMAGE >= len(item.parts[0]) and item.sha == __import__("hashlib").sha256(out.getvalue()).hexdigest()
-    with pytest.raises(cs.SafetyRefused):
-        cs.Item("picture", 1, b"x" * (cs.MAX_IMAGE + 1))
+def test_a_picture_over_azures_limit_is_named_and_never_opened_here():
+    assert cs.Item("picture", 2, b"x" * cs.MAX_IMAGE).parts == [b"x" * cs.MAX_IMAGE]
+    why, where = refused(lambda: cs.Item("picture", 2, b"x" * (cs.MAX_IMAGE + 1)))
+    assert why == "picture_too_large_to_check" and where[0]["number"] == 2 and gw._where(where) == {"where": where}
+    assert "PIL" not in open(cs.__file__).read()
 
 
 @pytest.mark.parametrize("change", [{"STUDIO_SAFETY_HOST": "https://evil.example"}, {"STUDIO_SAFETY_DAILY_MICRO": "0"}, {"STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND": ""}, {"STUDIO_SAFETY_PRICES_READ": "x"},
@@ -231,7 +226,7 @@ def test_arabic_is_also_checked_in_english_before_anything_is_spoken(voice_studi
         azure.found, real = {**SAFE, **found}, Azure.__call__
         monkeypatch.setattr(Azure, "__call__", lambda me, url, **kw: (200, answer(me.found)) if b"[en]" in kw["body"] else real(me, url, **kw))
     store, client, conf = lv._safety("p")
-    report = st.run(services=st.azure.services, safety=lambda project, items: cs.check(items, project=project, store=store, client=client, conf=conf))[1]
+    report = st.run(services=st.azure.services, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
     assert (report["state"], report.get("reason")) == (state, reason) and ("speech" in st.azure) is spoken
     st.checked("lv-version-read", st.get("film-versions/" + seen.json().get("version_id", __import__("test_r54_part2").vid(1))))
 
@@ -245,7 +240,7 @@ def test_without_an_answer_the_run_ends_unspoken_and_the_next_one_may_go_on(voic
     doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "ar"))
     assert st.approve(doc, st.preview(doc).json()).status_code == 202
 
-    def nobody(project, items):
+    def nobody(project, items, passed=()):
         raise cs.SafetyRefused("content_unchecked")
     report = st.run(services=st.azure.services, safety=nobody)[1]
     assert (report["state"], report["reason"]) == ("approved", "content_unchecked") and "speech" not in st.azure

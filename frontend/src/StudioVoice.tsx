@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { clock, finished, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, TONES, versionProblem, voiceOf,
   type Ask, type HdVoices, type Language, type Prepared, type Speaker, type Tone, type Tones, type Version, type VersionMoney } from './filmVersions.mjs'
+import { StudioReleaseItems } from './StudioRelease'
 import type { FilmsApi } from './secureJourney.mjs'
 import { askedOf, matchLanguages, readLanguageFile, scriptOf, voiceDraft, withTranslation, writeLanguageFile, type VoiceTask } from './filmWork.mjs'
 import { StudioWaiting } from './StudioWaiting'
@@ -44,6 +45,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   const [keepLogo, setKeepLogo] = useState(true)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
+  const [refused, setRefused] = useState<unknown>(null)                 // what the last notice was about, for a false alarm
   const [seen, setSeen] = useState<Prepared | null>(null)
   const [shorter, setShorter] = useState<{ language: Language; line: number; text: string } | null>(null)
   const work = useRef<AbortController | null>(null)
@@ -65,7 +67,8 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
     const task = work.current = new AbortController()
     setBusy(what)
     setNotice('')
-    try { await job(task.signal) } catch (cause) { if (!task.signal.aborted) setNotice(cause instanceof Error && ('file' in cause || cause.name === 'Error' && !('code' in cause) && !('status' in cause)) ? cause.message : versionProblem(cause)) }
+    setRefused(null)
+    try { await job(task.signal) } catch (cause) { if (!task.signal.aborted) { setRefused(cause); setNotice(cause instanceof Error && ('file' in cause || cause.name === 'Error' && !('code' in cause) && !('status' in cause)) ? cause.message : versionProblem(cause)) } }
     finally { if (!task.signal.aborted) { setBusy(''); end() } }
   }
   async function pick(file: File | undefined) {
@@ -242,6 +245,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
       {money && <p className="muted">Translations and suggestions share a limit of {smallUsd(money.smallDailyMicro)} a day.</p>}
       {busy && <p role="status">{busy}</p>}
       {notice && <p role="alert">{notice}</p>}
+      {notice && <StudioReleaseItems films={films} cause={refused} />}
     </aside>
   </div>
 }

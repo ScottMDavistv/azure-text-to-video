@@ -170,3 +170,27 @@ def test_the_gateway_refuses_anything_else():
     for bad in ({"item": "x"}, {"kind": "film"}, {"text": "x"}, {"category": None, "level": None}):
         assert gw._where([{**row, **bad}]) == {}
     assert timedelta(0) < cs.VIEWING <= timedelta(minutes=30)
+
+
+def test_a_finding_beside_a_part_that_could_not_be_checked_is_not_releasable_until_all_is_checked(on, signed):  # noqa: F811
+    st = on
+    signed.who = st.s.bearers[OWNER_H["Authorization"]]
+    st.bad_frame, st.azure_safe.found = 3, {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 4}
+    real, lost = cs.Client.image, [True]
+
+    def image(me, data):
+        if lost and BAD.encode() not in data:
+            raise cs.NoAnswer
+        return real(me, data)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(cs.Client, "image", image)
+        state(st)
+        assert st.look()["state"] == "ready"
+        got = wish(st).json()
+        assert (got["state"], got["may_release"], got["incomplete"]) == ("refused", [], True)
+        assert code(st.s.play(st.quote_id)) == (409, "content_held")
+        lost.clear()
+        st.bad_frame = None                                            # even if the next look finds nothing: what was refused stays refused
+        assert state(st, again=True) == "checking" and st.look()["state"] == "ready"
+    got = wish(st).json()
+    assert got["state"] == "refused" and len(got["may_release"]) == 1 and got["incomplete"] is False and got["findings"]

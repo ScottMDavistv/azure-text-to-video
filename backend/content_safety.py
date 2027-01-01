@@ -40,9 +40,9 @@ PASSED, REFUSED, UNCHECKED = "passed", "refused", "unchecked"
 class SafetyRefused(Exception):
     """A fixed code and where: [{"field", "number", "category", "level"}]. Never the words themselves."""
 
-    def __init__(self, code, where=()):
+    def __init__(self, code, where=(), *, gap=False):
         super().__init__(code)
-        self.where = list(where)
+        self.where, self.gap = list(where), gap                  # gap: beside the refusal, something could not be checked
 
 
 class NoAnswer(Exception):
@@ -145,32 +145,14 @@ class Item:
     def __init__(self, field, number, data, language=None):
         self.field, self.number, self.data, self.language = field, number, data, language
         self.kind = "text" if type(data) is str else "image"
+        if self.kind == "image" and not (type(data) is bytes and 0 < len(data) <= MAX_IMAGE):
+            # Azure takes no larger one, and nothing here opens or shrinks a picture: no new use of Pillow
+            raise SafetyRefused("picture_too_large_to_check", [{"field": field, "number": number, "language": language, "category": None, "level": None}])
         self.sha = sha256(data.encode() if self.kind == "text" else data).hexdigest()
-        self.parts = pieces(data) if self.kind == "text" else [_small(data)]
+        self.parts = pieces(data) if self.kind == "text" else [data]
 
     def cost(self, conf):
         return -(-len(self.parts) * conf[self.kind] // 1000)
-
-
-def _small(data):
-    """What is sent to Azure: the picture itself, or the same picture smaller when it is over Azure's limit. The decision
-    always belongs to the original bytes."""
-    if type(data) is bytes and 0 < len(data) <= MAX_IMAGE:
-        return data
-    from io import BytesIO
-
-    from PIL import Image
-    try:
-        with Image.open(BytesIO(data)) as im:
-            im = im.convert("RGB")
-            im.thumbnail((1600, 1600))
-            out = BytesIO()
-            im.save(out, "JPEG", quality=88)
-    except Exception:                                           # Pillow raises many types
-        raise SafetyRefused("safety_unavailable") from None
-    if not 0 < out.tell() <= MAX_IMAGE:
-        raise SafetyRefused("safety_unavailable")
-    return out.getvalue()
 
 
 def _said(reason):
@@ -180,6 +162,10 @@ def _said(reason):
 def _worst(findings):
     """{category: the highest level} of every finding, also of those that are too many to list."""
     return {c: max([f["level"] for f in findings if f["category"] == SHOWN[c]], default=0) for c in CATEGORIES}
+
+
+def final(verdict):
+    return verdict.get("state") == PASSED or (verdict.get("state") == REFUSED and verdict.get("whole") is True)
 
 
 class Store:
@@ -253,6 +239,16 @@ class Store:
                 return
         raise SafetyRefused("safety_unavailable")
 
+    def keep_text(self, project, script, language):
+        """These exact words passed in their own language and in English again. Written before they are spoken."""
+        key = f"words:{project}:{POLICY}:{script}:{language}"
+        if not self._write(key, {"project": project, "policy": POLICY, "sha256": script, "language": language, "at": self.clock().isoformat()}, None) and not self.text_passed(project, script, language):
+            raise SafetyRefused("safety_unavailable")
+
+    def text_passed(self, project, script, language):
+        doc, _ = self._read(f"words:{project}:{POLICY}:{script}:{language}")
+        return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256"), doc.get("language")) == (project, POLICY, script, language)
+
     # ---- finished files: one row for the exact bytes of each MP4
     def verdict(self, project, sha):
         """{"state", "findings"} of exactly this file, or None: not looked at yet. A row that does not agree with itself is None."""
@@ -262,14 +258,17 @@ class Store:
         except (KeyError, TypeError):
             return None
 
-    def keep_verdict(self, project, sha, state, findings=()):
-        """Passed and refused are final. Only "could not be checked" may be followed by another look. Returns what counts."""
-        key = f"file:{project}:{POLICY}:{sha}"
+    def keep_verdict(self, project, sha, state, findings=(), *, whole=True):
+        """Passed is final, and refused when everything was checked. Otherwise another look may follow, and what was refused
+        once stays refused. Returns what counts."""
+        key, worst = f"file:{project}:{POLICY}:{sha}", _worst(findings)
         for _ in range(8):
             have, etag = self._read(key)
-            if have is not None and have.get("state") in (PASSED, REFUSED):
+            if have is not None and final(have):
                 return have["state"]
-            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "worst": _worst(findings), "at": self.clock().isoformat()}, etag):
+            if have is not None and have.get("state") == REFUSED:
+                state, findings, worst = REFUSED, findings or have["findings"], {c: max(worst[c], have["worst"][c]) for c in CATEGORIES}
+            if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "worst": worst, "whole": whole, "at": self.clock().isoformat()}, etag):
                 return state
         raise SafetyRefused("safety_unavailable")
 
@@ -278,7 +277,7 @@ class Store:
         have = self.verdict(project, sha)
         if have is None or have["state"] != REFUSED:
             return None
-        found = have["worst"] if "worst" in have else None
+        found = have.get("worst") if final(have) else None             # a part that could not be checked is never released
         return found if found is not None and overridable(found) else None
 
     def release(self, project, sha, *, who, reason):
@@ -369,9 +368,10 @@ def _named(item, offence=None, may=False):
     return {**({"item": item.sha, "kind": item.kind} if may else {}), "field": item.field, "number": item.number, "language": item.language, "category": SHOWN[offence[0]] if offence else None, "level": offence[1] if offence else None}
 
 
-def check(items, *, project, store, client, conf, ask=True):
+def check(items, *, project, store, client, conf, ask=True, passed=()):
     """Every item has passed, or SafetyRefused names each one that has not: ``content_refused`` if any was refused, else
-    ``content_unchecked``. ``ask`` False: only decisions that exist count, and nothing is asked or paid."""
+    ``content_unchecked``. ``ask`` False: only decisions that exist count, and nothing is asked or paid. ``passed``:
+    [(script, language)] that is on record as checked when, and only when, every item here passed."""
     if not 0 < len(items) <= MAX_ITEMS:
         raise SafetyRefused("safety_unavailable")
     found, open_ = {}, {}
@@ -402,9 +402,11 @@ def check(items, *, project, store, client, conf, ask=True):
         elif judged(have)[0] == REFUSED and not (overridable(have) and store.item_released(project, item.kind, item.sha)):
             refused.append(_named(item, judged(have)[1], conf.get("override", False) and overridable(have)))
     if refused:
-        raise SafetyRefused("content_refused", refused)
+        raise SafetyRefused("content_refused", refused, gap=bool(unchecked))
     if unchecked:
         raise SafetyRefused("content_unchecked", unchecked)
+    for script, language in passed:
+        store.keep_text(project, script, language)
 
 
 # ------------------------------------------------------------------------------- what is checked before paid work
@@ -435,9 +437,10 @@ def script_items(script, languages):
 
 # ------------------------------------------------------------------------------- finished videos (R197, R198)
 # what Azure's sound recognition lists for its fast model. The others cannot be heard again, so their sound stays "could not
-# be checked" until ADMIN decides otherwise
+# be checked", unless the exact words that were spoken passed all three text checks (ADMIN, December 31, 2026)
 HEARD = {"en": "en-US", "fr": "fr-FR", "de": "de-DE", "it": "it-IT", "ja": "ja-JP", "zh": "zh-CN", "ko": "ko-KR", "es": "es-ES"}
 TRANSCRIBE = "2025-10-15"
+BY_TEXT = frozenset({"uk", "sv", "ar"})
 MOST_FRAMES = 240
 
 
@@ -472,16 +475,16 @@ def transcribe(post, token, host, sound, language):
     return heard(data)
 
 
-def look_at(sha, frames, sound, seconds, language, *, project, store, client, conf, listen):
+def look_at(sha, frames, sound, seconds, language, *, script=None, project, store, client, conf, listen):
     """The verdict of one finished file. ``frames``: [(second, JPEG)]; ``sound``: FLAC bytes; ``listen(sound, language)``: the
-    words. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
+    words; ``script``: what was spoken, for the languages that nobody can hear. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
     unchecked if anything could not be checked."""
     have = store.verdict(project, sha)
-    if have is not None and have["state"] in (PASSED, REFUSED):
+    if have is not None and final(have):
         return have["state"]
     if not frames or len(frames) > MOST_FRAMES:
         raise SafetyRefused("safety_unavailable")
-    findings, gap = [], False
+    findings, gap, conf = [], False, {**conf, "override": False}     # a file is released as a whole, never one second of it
 
     def part(items):
         nonlocal gap
@@ -491,15 +494,17 @@ def look_at(sha, frames, sound, seconds, language, *, project, store, client, co
             if str(no) not in ("content_refused", "content_unchecked"):
                 raise
             findings.extend(no.where if str(no) == "content_refused" else [])
-            gap = gap or str(no) == "content_unchecked"
+            gap = gap or no.gap or str(no) == "content_unchecked"
     part([Item("frame", at + 1, jpeg) for at, jpeg in frames])
     try:
-        if language is not None and language not in HEARD:
+        by_text = language in BY_TEXT and script is not None and store.text_passed(project, script, language)
+        if language is not None and language not in HEARD and not by_text:
             raise NoAnswer
-        store.spend(project, -(-seconds * conf["sound"] // 3600), conf["daily"])
-        words = listen(sound, language)
+        if not by_text:
+            store.spend(project, -(-seconds * conf["sound"] // 3600), conf["daily"])
+        words = "" if by_text else listen(sound, language)
         if words:
             part([Item("sound", None, words, language)])
     except NoAnswer:
         gap = True
-    return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings)
+    return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings, whole=not gap)

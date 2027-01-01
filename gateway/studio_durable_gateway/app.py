@@ -426,7 +426,7 @@ LV_REASON_CODES = frozenset({
     "not_ready", "not_idle", "not_stopped", "challenge_stale", "activation_missing", "activation_exists",
     "activation_invalid", "activation_expired", "activation_mismatch", "activation_revoked", "evidence_incomplete",
     "operation_conflict", "conflict_unresolved", "bill_anomaly_unresolved", "keys_unverified", "keys_mismatch",
-    "content_refused", "content_unchecked", "safety_unavailable", "safety_limit_reached",                     # 5.5 (R257)
+    "content_refused", "content_unchecked", "picture_too_large_to_check", "safety_unavailable", "safety_limit_reached",                     # 5.5 (R257)
 })
 
 
@@ -454,7 +454,7 @@ def _lv_reason(response):
         return None
     # 5.4 part 3: which line or shot of the owner's own script it is about, as a small number only
     return {"code": code, **{k: detail[k] for k in ("line", "shot") if type(detail.get(k)) is int and 0 < detail[k] <= 999},
-            **(_where(detail.get("where")) if code in ("content_refused", "content_unchecked") else {})}
+            **(_where(detail.get("where")) if code in ("content_refused", "content_unchecked", "picture_too_large_to_check") else {})}
 
 
 def _body_limit(name):

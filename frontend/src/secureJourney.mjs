@@ -238,8 +238,10 @@ export class OwnerSignInError extends Error {
   constructor() { super('Owner sign-in did not finish. Nothing was sent.') }
 }
 
+const released = (d, item) => { if (d?.released !== true || d.item !== item) throw new Error('The answer could not be read.') }
+
 export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false,
-  r184Ledger = false, ownerTokenProvider, r184Setup = false } = {}) {
+  r184Ledger = false, ownerTokenProvider, freshTokenProvider, r184Setup = false } = {}) {
   if (r184Ledger && typeof ownerTokenProvider !== 'function') throw new Error('Owner token provider required')
   if (r184Setup && !r184Ledger) throw new Error('Ledger setup needs the capacity ledger')
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
@@ -259,11 +261,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, file, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, traceId } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, file, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, freshToken, traceId } = {}) {
     if (ownerToken !== undefined && (typeof ownerToken !== 'string' || ownerToken.length > 8192 || !OWNER_TOKEN.test(ownerToken))) {
       throw new VideoApiError(401, 'Owner sign-in for the ledger is required.')
     }
-    const token = await tokenProvider(interactive)
+    const token = freshToken ?? await tokenProvider(interactive)           // R259: the token of the new sign-in itself
     if (typeof token !== 'string' || !token.trim()) {
       throw new VideoApiError(401, 'Microsoft API permission is required.')
     }
@@ -621,6 +623,16 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         },
         describe: async (quoteId, signal) => readVersion(await post('film-descriptions', { quote_id: validateProjectId(quoteId) }, signal)),
         check: async (quoteId, versionId, again, signal) => readFilmCheck(await post('film-checks', { quote_id: validateProjectId(quoteId), version_id: versionId && validateProjectId(versionId), again }, signal), quoteId, versionId),
+        // R259. ``fresh``: the token of a new sign-in, used for this one step and kept nowhere
+        signInAgain: async () => { if (typeof freshTokenProvider !== 'function') throw new Error('not available'); return freshTokenProvider() },
+        releaseItem: async ({ kind, item, reason }, fresh, signal) => { released(await request(root + 'content-overrides', { method: 'POST', body: { kind, item, reason }, freshToken: fresh, signal, interactive: false }), item) },
+        beginViewing: async (quoteId, versionId, item, fresh, signal) => {
+          const d = await request(root + 'film-viewings', { method: 'POST', body: { quote_id: validateProjectId(quoteId), version_id: versionId && validateProjectId(versionId), item }, freshToken: fresh, signal, interactive: false })
+          if (d?.item !== item) throw new Error('The answer could not be read.')
+          return { id: validateProjectId(d.viewing_id), endsAt: d.ends_at }
+        },
+        viewing: (id, signal) => request(root + 'film-viewings/' + validateProjectId(id) + '/video', { videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000, signal, interactive: false }),
+        releaseFilm: async (id, item, reason, fresh, signal) => { released(await request(root + 'film-viewings/' + validateProjectId(id) + '/release', { method: 'POST', body: { item, reason }, freshToken: fresh, signal, interactive: false }), item) },
         words: async (id, signal) => readWords(await get(one(id) + '/words', signal), id),
         captions: async (id, signal) => readCaptions(await get(one(id) + '/captions', signal), id),
         stills: async (id, signal) => readStills(await get(one(id) + '/stills', signal), id),
