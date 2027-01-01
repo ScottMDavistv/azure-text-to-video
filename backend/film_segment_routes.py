@@ -159,12 +159,13 @@ async def from_bin(project_id: UUID, quote_id: UUID, position: int, request: Req
     return JSONResponse(await _run(write), headers=_NO_STORE)
 
 
-def _may_be_seen(client, quote):
+def _may_be_seen(client, quote, clip):
     """5.5 (R199): a clip has no check of its own. It was looked at as a part of its finished video, every second and both edges
-    of each shot, and its sound too if that video has the shots' sound. So it goes out only when that video may."""
+    of each shot, and its sound too if that video has the shots' sound. So it goes out only when that video passed. A release of
+    the video is for that one file and lets no clip go."""
     final = seg._ledger(client, "final", {"approval_id": quote.quote_id})
     heard = final is not None and not quote.silent
-    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], quote.issued_at)
+    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], lv.finished_at(quote, clip.get("committedAt") or ""), released=False)
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/file")
@@ -183,7 +184,7 @@ async def segment_file(project_id: UUID, quote_id: UUID, position: int, request:
         mark = _bin().read(qid, position)[0]
         seg._need(mark is None or mark["state"] != seg.BINNED, "segment_in_bin")
         seg._need(mark is None or mark["state"] not in seg.OUT, "segment_gone")
-        _may_be_seen(client, quote)
+        _may_be_seen(client, quote, clip)
         with ExitStack() as resources:
             container = resources.enter_context(lv._saved_videos())
             found = PublishedVideo(pid, quote.owner_id, qid, clip["sizeBytes"], clip["sha256"], clip["blobEtag"], clip["blobKey"])

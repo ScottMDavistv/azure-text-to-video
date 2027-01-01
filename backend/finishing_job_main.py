@@ -183,13 +183,20 @@ def _look(version, source, films, outputs, *, root, deadline, inspect, keep, go)
     """5.5 (R197, R198): finished files are read under their fingerprints, then their pictures and their sound are checked. The
     verdicts are kept by the check itself, for the exact bytes. Nothing is changed, spoken or rendered."""
     want, base = version["settings"]["check"], version["base"]
-    said = None
+    said, scene, aside = None, None, f"film:{base['quote_id']}" if want["version"] is None else f"version:{want['version']}"
     if want["version"] is not None:
         try:
             made = source(want["version"])
-            kept, said = {f["name"]: f for f in made["receipt"]["files"]}, (made["settings"].get("voice") or {}).get("script")
+            spoken = made["settings"].get("voice") or {}
+            kept, said = {f["name"]: f for f in made["receipt"]["files"]}, spoken.get("script")
+            under = spoken.get("scene_percent", 0) > 0
         except (fv.VersionRefused, KeyError, TypeError):
             raise fm.MediaRefused("film_changed") from None
+    from content_safety import BY_TEXT
+    if said is not None and under and {f["language"] for f in want["files"]} & BY_TEXT:
+        go()                                                     # the original sound goes on under a voice that nobody can hear again
+        _film(films, base, root / "scene.mp4")
+        scene = fm.sound_of(root / "scene.mp4", root=root, deadline=deadline)
     for n, f in enumerate(want["files"]):
         go()
         path = root / f"look-{n}.mp4"
@@ -203,7 +210,7 @@ def _look(version, source, films, outputs, *, root, deadline, inspect, keep, go)
                 raise fm.MediaRefused("film_changed")
             _film(outputs, {"size_bytes": f["size_bytes"], "sha256": f["sha256"], "blob_key": have["key"], "blob_etag": have["etag"]}, path)
         frames, heard = fm.samples_of(path, base["seconds"], base["shots"], root=root, deadline=deadline)
-        inspect(version["project"], f["sha256"], frames, heard, base["seconds"], f["language"], said)
+        inspect(version["project"], f["sha256"], frames, heard, base["seconds"], f["language"], said, scene, aside)
         path.unlink()
     done = root / "check.json"
     done.write_text(json.dumps({"files": len(want["files"])}), encoding="utf-8")
@@ -222,7 +229,7 @@ def _also_in_english(spoken, script, services, check):
     by_text = sorted({r["language"] for r in spoken["languages"]} & cs.BY_TEXT)
     items += cs.script_items(script, sorted({script["source"], *by_text})) if by_text else []
     try:
-        check(items, [(spoken["script"], code) for code in by_text])
+        check(items, [(spoken["script"], code, script["source"]) for code in by_text])
     except cs.SafetyRefused as refused:
         if str(refused) == "content_refused":
             raise voice.VoiceRefused("content_refused") from None
@@ -492,7 +499,7 @@ def _safety(env, cred):
     if conf is None:
         return None
     client = cs.Client(conf, lambda: cred.get_token(fs.SCOPE).token, fs.post_once)
-    return lambda project, items, passed=(): cs.check(items, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf, passed=passed)
+    return lambda project, items, passed=(): cs.check(items, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf, passed=passed, most=2 * cs.MAX_ITEMS)      # what passed before the approval, and as much again in English
 
 
 def _inspect(env, cred):
@@ -503,9 +510,9 @@ def _inspect(env, cred):
         return None
     token, host = (lambda: cred.get_token(fs.SCOPE).token), "https://" + urlsplit(env["STUDIO_SPEECH_URL"]).hostname
     client = cs.Client(conf, token, fs.post_once)
-    return lambda project, sha, frames, heard, seconds, language, said: cs.look_at(
-        sha, frames, heard, seconds, language, script=said, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf,
-        listen=lambda data, code: cs.transcribe(fs.post_once, token, host, data, code))
+    return lambda project, sha, frames, heard, seconds, language, said, scene, aside: cs.look_at(
+        sha, frames, heard, seconds, language, script=said, scene=scene, aside=aside, project=project, store=cs.Store(fv.open_table(env, cred)), client=client, conf=conf,
+        listen=lambda data, code: cs.transcribe(fs.post_once, token, host, data, code, seconds))
 
 
 def _production(env):

@@ -642,7 +642,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           return { id: validateProjectId(d.viewing_id), endsAt: d.ends_at }
         },
         viewing: (id, signal) => request(root + 'film-viewings/' + validateProjectId(id) + '/video', { videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000, signal, interactive: false }),
-        releaseFilm: async (id, item, reason, fresh, signal) => { released(await request(root + 'film-viewings/' + validateProjectId(id) + '/release', { method: 'POST', body: { item, reason }, freshToken: fresh, signal, interactive: false }), item) },
+        releaseFilm: async (id, item, reason, signal) => { released(await request(root + 'film-viewings/' + validateProjectId(id) + '/release', { method: 'POST', body: { item, reason, looked: true }, signal, interactive: false }), item) },
         words: async (id, signal) => readWords(await get(one(id) + '/words', signal), id),
         captions: async (id, signal) => readCaptions(await get(one(id) + '/captions', signal), id),
         stills: async (id, signal) => readStills(await get(one(id) + '/stills', signal), id),

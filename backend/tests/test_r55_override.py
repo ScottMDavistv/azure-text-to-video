@@ -6,7 +6,7 @@ _sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))      
 
 import sys
 from datetime import timedelta
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -24,13 +24,14 @@ WHY = "A kite, not a weapon."
 def signed(monkeypatch):
     """Lane 3's check, as a stand-in with the agreed shape."""
     mod = ModuleType("fresh_sign_in")
-    mod.NotFresh, mod.who = type("NotFresh", (Exception,), {}), None
+    mod.NotFresh, mod.who, mod.times, mod.same = type("NotFresh", (Exception,), {}), None, 0, False
 
-    def proven(project, headers):
+    def proven_sign_in(project, headers):
         if mod.who is None:
             raise mod.NotFresh
-        return mod.who
-    mod.proven = proven
+        mod.times += not mod.same                                  # ``same``: the page sends the token of the last sign-in again
+        return mod.who, SimpleNamespace(sign_in_id=f"sign-in {mod.times}")
+    mod.proven_sign_in = proven_sign_in
     monkeypatch.setitem(sys.modules, "fresh_sign_in", mod)
     monkeypatch.setenv("STUDIO_SAFETY_OVERRIDE", "1")
     return mod
@@ -56,8 +57,8 @@ def view(st, item=None, headers=OWNER_H, version=None):
     return got
 
 
-def let_go(st, viewing, item=None, reason=WHY, headers=OWNER_H):
-    return st.s.api.post(st.url(f"film-viewings/{viewing}/release"), json={"item": item or st.item, "reason": reason}, headers=headers)
+def let_go(st, viewing, item=None, reason=WHY, headers=OWNER_H, looked=True):
+    return st.s.api.post(st.url(f"film-viewings/{viewing}/release"), json={"item": item or st.item, "reason": reason, "looked": looked}, headers=headers)
 
 
 def test_two_steps_release_exactly_the_file_that_was_looked_at(held):
@@ -70,20 +71,22 @@ def test_two_steps_release_exactly_the_file_that_was_looked_at(held):
     one = begun.json()["viewing_id"]
     assert code(let_go(st, one)) == (422, "override_not_allowed")                                        # nothing was looked at yet
     assert view(st, headers=OTHER_H).status_code == 403 == st.get(f"film-viewings/{one}/video", headers=OTHER_H).status_code
+    assert st.get(f"film-viewings/{one}/video", Range="bytes=0-99").status_code == 206
+    assert code(let_go(st, one)) == (422, "override_not_allowed")                                        # only a part of it was sent
     seen = st.get(f"film-viewings/{one}/video")
     assert seen.status_code == 200 and "no-store" in seen.headers["cache-control"] and cs.sha256(seen.content).hexdigest() == st.item
-    assert st.get(f"film-viewings/{one}/video", Range="bytes=0-99").status_code == 206
     assert code(s.play(st.quote_id)) == (409, "content_held")                                            # looking releases nothing
     for reason in ("", "  ", "ab", "x" * 301, "a\nb", 5, None):
         assert code(let_go(st, one, reason=reason)) == (422, "override_not_allowed")
     assert code(let_go(st, one, item="0" * 64)) == (422, "override_not_allowed")
-    st.signed.who = None
-    assert code(let_go(st, one)) == (422, "sign_in_again")
-    st.signed.who = st.owner
+    for word in (False, None, 1, "yes"):
+        assert code(let_go(st, one, looked=word)) == (422, "override_not_allowed")                       # without ADMIN's word
+    st.signed.who = None                                                                                 # the sign-in that opened it covers this step
     done = let_go(st, one)
-    assert done.status_code == 200 and gwv.receipt("lv-film-release", done.json(), {"item": st.item, "reason": WHY})
+    assert done.status_code == 200 and gwv.receipt("lv-film-release", done.json(), {"item": st.item, "reason": WHY, "looked": True})
     assert code(let_go(st, one)) == (409, "viewing_over") == code(st.get(f"film-viewings/{one}/video"))  # once, and then it is over
     assert s.play(st.quote_id).status_code == 200 and state(st) == "released"
+    st.signed.who = st.owner
     assert code(view(st)) == (422, "override_not_allowed")                                               # there is nothing left to release
     assert (s.money(), s.fal.posts) == (money, posts)
     row = st.store._read(f"release:{st.url('').split('/')[2]}:{cs.POLICY}:{st.item}")[0]
@@ -168,7 +171,9 @@ def test_what_could_not_be_checked_has_no_override(world):  # noqa: F811
 def test_the_gateway_refuses_anything_else():
     item = "a" * 64
     assert gwv.payload_ok("lv-item-release", {"kind": "text", "item": item, "reason": WHY}) and not gwv.payload_ok("lv-item-release", {"kind": "film", "item": item, "reason": WHY})
-    for bad in ({"item": "x", "reason": WHY}, {"item": item, "reason": ""}, {"item": item, "reason": WHY, "who": "me"}, {"item": item}):
+    assert gwv.payload_ok("lv-film-release", {"item": item, "reason": WHY, "looked": True})
+    for bad in ({"item": "x", "reason": WHY, "looked": True}, {"item": item, "reason": "", "looked": True}, {"item": item, "reason": WHY, "looked": True, "who": "me"}, {"item": item, "looked": True}, {"item": item, "reason": WHY},
+                {"item": item, "reason": WHY, "looked": False}, {"item": item, "reason": WHY, "looked": 1}):
         assert not gwv.payload_ok("lv-film-release", bad)
     row = {"field": "shot", "number": 1, "language": None, "category": "hate", "level": 2, "item": item, "kind": "text"}
     assert gw._where([row]) == {"where": [row]}

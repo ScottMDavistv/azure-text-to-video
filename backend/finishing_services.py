@@ -130,7 +130,10 @@ class Services:
                               {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8"},
                               json.dumps([{"Text": t} for t in batch], ensure_ascii=False).encode(), MAX_JSON, "translation_refused")
             try:
-                got = [voice.clean(row["translations"][0]["text"]) for row in json.loads(data)]
+                rows = [row["translations"] for row in json.loads(data)]
+                if not all(len(r) == 1 and r[0]["to"] == voice.LANGUAGES[target][0] for r in rows):       # one text each, in the language that was asked for
+                    raise MediaRefused("translation_refused")
+                got = [voice.clean(r[0]["text"]) for r in rows]
             except (ValueError, KeyError, IndexError, TypeError, voice.VoiceRefused):
                 raise MediaRefused("translation_refused") from None
             if len(got) != len(batch) or not all(got):

@@ -76,7 +76,7 @@ def test_an_odd_or_incomplete_answer_never_passes_and_is_no_refusal(world, raw):
 @pytest.mark.parametrize("broken", [TimeoutError(), OSError("https://secret"), (429, b""), (500, b""), (401, b""), (302, b"")])
 def test_a_service_that_does_not_answer_passes_nothing_and_its_cost_stays_counted(world, broken):
     assert refused(lambda: run(world, Azure(broken=broken), cs.Item("look", None, "a kite")))[0] == "content_unchecked"
-    assert world.store.spent("p") == 380
+    assert world.store.spent() == 380
 
 
 def test_everything_that_is_wrong_is_said_at_once_without_the_words(world, caplog):
@@ -104,7 +104,7 @@ def test_a_refusal_is_never_replaced_by_a_milder_answer(world):
     item = cs.Item("shot", 1, BAD)
     refused(lambda: run(world, Azure(), item))
     assert refused(lambda: run(world, Azure({"Violence": 0}), item))[0] == "content_refused"
-    assert world.store.keep("p", item, SAFE)["Violence"] == 4
+    assert world.store.keep("p", item, SAFE)[0]["Violence"] == 4
 
 
 def test_a_changed_row_counts_as_no_decision(world):

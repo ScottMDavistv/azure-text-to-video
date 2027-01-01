@@ -93,6 +93,8 @@ def create_one_clip_job(project_id: UUID, request: OneClipRequest,
                         authorization: str | None = Header(default=None)):
     if not intake_enabled():
         raise HTTPException(503, "One-clip intake is disabled")
+    from long_video_routes import closed_while_checked
+    closed_while_checked()
     pid = str(project_id)
     try:
         table = get_jobs_table_client()

@@ -373,7 +373,12 @@ def legacy_receipt(env, project_id, quote_id):
 
 
 def delivery_receipt(client, env, project_id, quote_id):
-    """5.3: the receipt to serve a final video under. The ledger's write-once ``final`` row, recorded by
+    return delivery(client, env, project_id, quote_id)[0]
+
+
+def delivery(client, env, project_id, quote_id):
+    """(receipt, when the ledger recorded the finished file; None for a video published before 5.3).
+    5.3: the receipt to serve a final video under. The ledger's write-once ``final`` row, recorded by
     the adopter, comes first; the settings table is only for videos published before 5.3. The ledger being
     unreadable is never treated as "no receipt"."""
     got = client.read("final", {"approval_id": quote_id})
@@ -382,10 +387,10 @@ def delivery_receipt(client, env, project_id, quote_id):
         if (r["approvalId"] != quote_id or r["project"] != project_id
                 or r["blobKey"] != f"long-videos/{project_id}/{quote_id}/final.mp4"):
             raise StudioHeld("export_publication_unverified")
-        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}
+        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}, r.get("committedAt")
     if got.kind != REFUSED or got.code != "not_found":
         raise StudioHeld("ledger_unavailable")
-    return final_receipt(env, project_id, quote_id)
+    return final_receipt(env, project_id, quote_id), None
 
 
 def verified_final(client, container, quote, receipt, *, max_bytes):
@@ -457,4 +462,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]

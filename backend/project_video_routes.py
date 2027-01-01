@@ -1101,6 +1101,8 @@ def queue_project_job(project_id: UUID, job_id: UUID,
 
 def queue_studio_one_clip(table, project_id, job_id, actor, job):
     from finance_controls import AmbiguousCommit, FinanceDenied, load
+    from long_video_routes import closed_while_checked
+    closed_while_checked()
     hosted_job = hosted.is_hosted(job)
     if hosted.TRANSPORT_FIELD in job and not hosted.approved_row(job, "api"):
         raise HTTPException(403, "Exact hosted job, prompt, price and window approval required")

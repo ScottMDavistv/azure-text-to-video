@@ -6,6 +6,8 @@ never passes, and it is no refusal either; the same thing can be checked again. 
 
 Money: checks have a daily limit of their own. The most a check can cost is counted, in one conditional write, before
 its first request, and it stays counted whatever becomes of the request. So an unclear one is never free and never lost.
+There is one limit for the whole installation. What the check of a result can cost is set aside when the paid work is
+approved, so finished work never waits for money; what was set aside counts on the day of the approval.
 No text, picture or address is logged, stored or put into an error: only fingerprints, categories and levels.
 
 Off unless ``STUDIO_CONTENT_SAFETY=1``. A half or oddly configured check is not "off": then nothing passes.
@@ -57,21 +59,28 @@ def settings(env):
         whole = {k: int(env[n]) for k, n in (("text", "STUDIO_SAFETY_TEXT_MICRO_PER_THOUSAND"), ("image", "STUDIO_SAFETY_IMAGE_MICRO_PER_THOUSAND"), ("daily", "STUDIO_SAFETY_DAILY_MICRO"), ("sound", "STUDIO_SAFETY_SOUND_MICRO_PER_HOUR"))
                  if re.fullmatch(r"[1-9][0-9]{0,8}", env.get(n, ""))}
         host, read = env.get("STUDIO_SAFETY_HOST", ""), datetime.fromisoformat(env["STUDIO_SAFETY_PRICES_READ"]).replace(tzinfo=timezone.utc)
-        if env["STUDIO_CONTENT_SAFETY"] != "1" or len(whole) != 4 or since(env) is None or not HOST.fullmatch(host):
+        if env["STUDIO_CONTENT_SAFETY"] != "1" or len(whole) != 4 or since(env) in (None, EVER) or not HOST.fullmatch(host):
             raise ValueError
     except (KeyError, ValueError):
         raise SafetyRefused("safety_unavailable") from None
     return {**whole, "host": host, "read": read, "override": env.get("STUDIO_SAFETY_OVERRIDE") == "1"}
 
 
+EVER = datetime(1970, 1, 1, tzinfo=timezone.utc)                  # stands for a date that cannot be read: then nothing is "from before"
+
+
 def since(env):
-    """When the check of finished videos began, or None: never. It is set once, with the first switch-on, and stays when the
-    check is switched off again, so nothing that is held back is ever released by a switch."""
-    try:
-        at = datetime.fromisoformat(env.get("STUDIO_SAFETY_SINCE", ""))
-        return at if at.utcoffset() is not None else None
-    except ValueError:
+    """When the check of finished videos began, or None: it was never installed. It is set once, with the first switch-on, and
+    stays when the check is switched off again, so nothing that is held back is ever released by a switch. A damaged date, or
+    none although the check is configured, releases nothing either (``EVER``)."""
+    raw = env.get("STUDIO_SAFETY_SINCE", "")
+    if not raw and env.get("STUDIO_CONTENT_SAFETY", "") in ("", "0"):
         return None
+    try:
+        at = datetime.fromisoformat(raw)
+        return at if at.utcoffset() is not None else EVER
+    except ValueError:
+        return EVER
 
 
 # ------------------------------------------------------------------------------- what Azure is asked and what it says
@@ -158,8 +167,18 @@ class Item:
         return -(-len(self.parts) * conf[self.kind] // 1000)
 
 
+def fresh(conf, now):
+    """Before every paid request and before money is set aside: a price that was read within the last 30 days."""
+    if not timedelta(0) <= now - conf["read"] <= timedelta(days=30):
+        raise SafetyRefused("price_too_old")
+
+
 def _said(reason):
     return type(reason) is str and 3 <= len(reason.strip()) <= 300 and reason.isprintable()
+
+
+def _sound(found):
+    return type(found) is dict and set(found) == set(CATEGORIES) and all(type(v) is int and v in LEVELS for v in found.values())
 
 
 def _worst(findings):
@@ -189,12 +208,18 @@ class Store:
 
     def _write(self, key, doc, etag):
         """True, or False when somebody else was first."""
+        return self._commit((key, doc, etag))
+
+    def _commit(self, *writes):
+        """All of them or none."""
         from azure.core import MatchConditions
         from azure.core.exceptions import AzureError, HttpResponseError
-        row = {"PartitionKey": PARTITION, "RowKey": key, "project": doc["project"], "doc": json.dumps(doc, sort_keys=True, separators=(",", ":"))}
-        op = ("create", row) if etag is None else ("update", row, {"mode": "replace", "etag": etag, "match_condition": MatchConditions.IfNotModified})
+        ops = []
+        for key, doc, etag in writes:
+            row = {"PartitionKey": PARTITION, "RowKey": key, "project": doc["project"], "doc": json.dumps(doc, sort_keys=True, separators=(",", ":"))}
+            ops.append(("create", row) if etag is None else ("update", row, {"mode": "replace", "etag": etag, "match_condition": MatchConditions.IfNotModified}))
         try:
-            self.t.submit_transaction([op], retry_total=0)
+            self.t.submit_transaction(ops, retry_total=0)
             return True
         except HttpResponseError as exc:
             if getattr(exc, "status_code", None) in (409, 412):
@@ -208,49 +233,117 @@ class Store:
         return f"decision:{project}:{POLICY}:{item.kind}:{item.sha}"
 
     def known(self, project, item):
-        """The complete levels of exactly this, or None. A row that does not agree with itself counts as none."""
-        return self._levels(project, item.kind, item.sha)
+        """(levels, whole) of exactly this, or None. ``whole`` False: what was found so far, while a part is still unchecked.
+        A row that does not agree with itself counts as none."""
+        return self._decision(project, item.kind, item.sha)[0]
+
+    def _decision(self, project, kind, sha):
+        doc, etag = self._read(f"decision:{project}:{POLICY}:{kind}:{sha}")
+        try:
+            ok = doc is not None and (doc["project"], doc["policy"], doc["kind"], doc["sha256"]) == (project, POLICY, kind, sha) and _sound(doc["levels"]) and type(doc["whole"]) is bool
+        except (KeyError, TypeError):
+            ok = False
+        return ((doc["levels"], doc["whole"]) if ok else None), etag
 
     def _levels(self, project, kind, sha):
-        doc, _ = self._read(f"decision:{project}:{POLICY}:{kind}:{sha}")
+        """The levels when every part was checked, else None."""
+        have = self._decision(project, kind, sha)[0]
+        return have[0] if have is not None and have[1] else None
+
+    def keep(self, project, item, found, whole=True):
+        """Joined with what is on record: the higher level of each category counts, whoever was first. So a finding is never
+        lost to a part without an answer, and two answers that differ never give the milder one. Returns (levels, whole)."""
+        for _ in range(8):
+            have, etag = self._decision(project, item.kind, item.sha)
+            if have is None and etag is not None:
+                raise SafetyRefused("safety_unavailable")
+            new = (found, whole) if have is None else ({c: max(found[c], have[0][c]) for c in CATEGORIES}, whole or have[1])
+            if new == have or self._write(self._key(project, item), {"project": project, "policy": POLICY, "kind": item.kind, "sha256": item.sha, "levels": new[0], "whole": new[1], "at": self.clock().isoformat()}, etag):
+                return new
+        raise SafetyRefused("safety_unavailable")
+
+    # ---- money: one daily limit for the whole installation
+    def _day(self):
+        doc, etag = self._read("budget")
+        day = self.clock().date().isoformat()
+        return (doc if doc is not None and doc["day"] >= day else {"project": "installation", "day": day, "spent": 0}), etag
+
+    def spend(self, project, micro, conf, aside=None):
+        """Counts ``micro`` before anything is asked: first what was set aside under ``aside``, the rest for today. It is
+        never given back, and an old price pays for nothing."""
+        for _ in range(8):
+            fresh(conf, self.clock())
+            kept, ketag = self._read("aside:" + aside) if aside else (None, None)
+            have = kept["left"] if kept is not None and kept["project"] == project else 0
+            rest, writes = micro - min(have, micro), []
+            if have and micro:
+                writes.append(("aside:" + aside, {**kept, "left": have - min(have, micro)}, ketag))
+            if rest:
+                doc, etag = self._day()
+                if doc["spent"] + rest > conf["daily"]:
+                    raise SafetyRefused("safety_limit_reached")
+                writes.append(("budget", {**doc, "spent": doc["spent"] + rest}, etag))
+            if not writes or self._commit(*writes):
+                return
+        raise SafetyRefused("safety_unavailable")
+
+    def set_aside(self, key, project, micro, conf, *, write=True):
+        """Before paid work is approved: the most that checking its result can cost is counted today and kept for it. Pressed
+        twice it counts once. ``write`` False: only whether it could be done now, for a price that is shown."""
+        for _ in range(8):
+            have, etag = self._read("aside:" + key)
+            if have is not None:
+                if have["project"] != project:
+                    raise SafetyRefused("safety_unavailable")
+                return
+            fresh(conf, self.clock())
+            doc, betag = self._day()
+            if doc["spent"] + micro > conf["daily"]:
+                raise SafetyRefused("safety_limit_reached")
+            if not write or self._commit(("aside:" + key, {"project": project, "left": micro, "at": self.clock().isoformat()}, None), ("budget", {**doc, "spent": doc["spent"] + micro}, betag)):
+                return
+        raise SafetyRefused("safety_unavailable")
+
+    def keep_text(self, project, script, language, levels, checked):
+        """These exact words were checked whole: in the script's own language, in the language that is spoken and in English again.
+        Written before they are spoken, with the levels that were really found, also when ADMIN had released one of them: a
+        released text says nothing about the finished sound. ``checked``: the fingerprints of everything that was read."""
+        key = f"words:{project}:{POLICY}:{script}:{language}"
+        for _ in range(8):
+            have, etag = self._read(key)
+            if have is not None:
+                old = self.text_levels(project, script, language)
+                if old is None:
+                    raise SafetyRefused("safety_unavailable")
+                levels = {c: max(levels[c], old[c]) for c in CATEGORIES}
+                if levels == old and have["checked"] == checked:
+                    return
+            if self._write(key, {"project": project, "policy": POLICY, "sha256": script, "language": language, "levels": levels, "checked": checked, "at": self.clock().isoformat()}, etag):
+                return
+        raise SafetyRefused("safety_unavailable")
+
+    def text_levels(self, project, script, language):
+        """What those checks found, or None: they are not on record for exactly these words."""
+        doc, _ = self._read(f"words:{project}:{POLICY}:{script}:{language}")
         try:
-            ok = doc is not None and (doc["project"], doc["policy"], doc["kind"], doc["sha256"]) == (project, POLICY, kind, sha) \
-                and set(doc["levels"]) == set(CATEGORIES) and all(type(v) is int and v in LEVELS for v in doc["levels"].values())
+            ok = (doc["project"], doc["policy"], doc["sha256"], doc["language"]) == (project, POLICY, script, language) and _sound(doc["levels"]) and bool(SHA.fullmatch(doc["checked"]))
         except (KeyError, TypeError):
             ok = False
         return doc["levels"] if ok else None
 
-    def keep(self, project, item, found):
-        """Written once; a decision is never replaced by a milder one. Returns what counts."""
-        doc = {"project": project, "policy": POLICY, "kind": item.kind, "sha256": item.sha, "levels": found, "at": self.clock().isoformat()}
-        if self._write(self._key(project, item), doc, None):
-            return found
-        have = self.known(project, item)
-        if have is None:
-            raise SafetyRefused("safety_unavailable")
-        return have
-
-    def spend(self, project, micro, daily):
-        """Counts ``micro`` for today before anything is asked. It is never given back."""
+    def cutover(self, at):
+        """The date from which finished videos need a check, kept for good with the first use. The earlier one counts, so a
+        setting that is changed later never releases anything."""
+        if at == EVER:
+            return at
         for _ in range(8):
-            doc, etag = self._read("budget:" + project)
-            day = self.clock().date().isoformat()
-            doc = doc if doc is not None and doc["day"] >= day else {"project": project, "day": day, "spent": 0}
-            if doc["spent"] + micro > daily:
-                raise SafetyRefused("safety_limit_reached")
-            if self._write("budget:" + project, {**doc, "spent": doc["spent"] + micro}, etag):
-                return
+            doc, etag = self._read("cutover")
+            have = at if doc is None else since({"STUDIO_SAFETY_SINCE": str(doc.get("at")) or "x"})
+            if doc is not None and have <= at:
+                return have
+            if self._write("cutover", {"project": "installation", "at": at.isoformat()}, etag):
+                return at
         raise SafetyRefused("safety_unavailable")
-
-    def keep_text(self, project, script, language):
-        """These exact words passed in their own language and in English again. Written before they are spoken."""
-        key = f"words:{project}:{POLICY}:{script}:{language}"
-        if not self._write(key, {"project": project, "policy": POLICY, "sha256": script, "language": language, "at": self.clock().isoformat()}, None) and not self.text_passed(project, script, language):
-            raise SafetyRefused("safety_unavailable")
-
-    def text_passed(self, project, script, language):
-        doc, _ = self._read(f"words:{project}:{POLICY}:{script}:{language}")
-        return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256"), doc.get("language")) == (project, POLICY, script, language)
 
     # ---- finished files: one row for the exact bytes of each MP4
     def verdict(self, project, sha):
@@ -262,15 +355,16 @@ class Store:
             return None
 
     def keep_verdict(self, project, sha, state, findings=(), *, whole=True):
-        """Passed is final, and refused when everything was checked. Otherwise another look may follow, and what was refused
-        once stays refused. Returns what counts."""
+        """What was refused once stays refused, whoever was first and also after a pass; the highest levels count. Passed is
+        final otherwise, and refused when everything was checked. Returns what counts."""
         key, worst = f"file:{project}:{POLICY}:{sha}", _worst(findings)
         for _ in range(8):
             have, etag = self._read(key)
-            if have is not None and final(have):
+            if have is not None and final(have) and (state != REFUSED or (have["state"] == REFUSED and all(worst[c] <= have["worst"][c] for c in CATEGORIES))):
                 return have["state"]
             if have is not None and have.get("state") == REFUSED:
                 state, findings, worst = REFUSED, findings or have["findings"], {c: max(worst[c], have["worst"][c]) for c in CATEGORIES}
+                whole = whole or have.get("whole") is True
             if self._write(key, {"project": project, "policy": POLICY, "sha256": sha, "state": state, "findings": list(findings)[:60], "worst": worst, "whole": whole, "at": self.clock().isoformat()}, etag):
                 return state
         raise SafetyRefused("safety_unavailable")
@@ -291,31 +385,53 @@ class Store:
             raise SafetyRefused("override_not_allowed")
         self._let_go(f"release:{project}:{POLICY}:{sha}", project, sha, found, who, reason)
 
+    def copied(self, project, sha, parts):
+        """The verdict of a file that holds only exact copies of ``parts``, each already checked; the job compared every copied
+        track before it stored the file. Kept as the file's own: a release of a part is no release of it. False: a part has
+        no final verdict yet."""
+        have = [self.verdict(project, p) for p in parts]
+        if not have or not all(v is not None and final(v) for v in have):
+            return False
+        found = [f for v in have for f in v["findings"] if v["state"] == REFUSED]
+        self.keep_verdict(project, sha, REFUSED if found else PASSED, found)
+        return True
+
     def _let_go(self, key, project, sha, found, who, reason):
         doc = {"project": project, "policy": POLICY, "sha256": sha, "who": who, "reason": reason.strip(), "levels": found, "at": self.clock().isoformat()}
-        if not self._write(key, doc, None) and not self._gone(key, project, sha):
+        if not self._write(key, doc, None) and not self._gone(key, project, sha, found):
             raise SafetyRefused("safety_unavailable")
 
-    def _gone(self, key, project, sha):
+    def _gone(self, key, project, sha, found):
+        """It was released, and nothing worse was found since."""
         doc, _ = self._read(key)
-        return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256")) == (project, POLICY, sha)
+        return doc is not None and (doc.get("project"), doc.get("policy"), doc.get("sha256")) == (project, POLICY, sha) and _sound(doc.get("levels")) and all(found[c] <= doc["levels"][c] for c in CATEGORIES)
 
     def released(self, project, sha):
-        return self._gone(f"release:{project}:{POLICY}:{sha}", project, sha)
+        found = self._file_levels(project, sha)
+        return found is not None and self._gone(f"release:{project}:{POLICY}:{sha}", project, sha, found)
 
     def release_item(self, project, kind, sha, *, who, reason):
         """The same for one text or picture before paid work, by the levels that are on record for exactly it."""
-        found = self._levels(project, kind, sha)
+        found = self._levels(project, kind, sha)               # None as well while a part could not be checked
         if found is None or not overridable(found) or not _said(reason):
             raise SafetyRefused("override_not_allowed")
         self._let_go(f"allowed:{project}:{POLICY}:{kind}:{sha}", project, sha, found, who, reason)
 
-    def item_released(self, project, kind, sha):
-        return self._gone(f"allowed:{project}:{POLICY}:{kind}:{sha}", project, sha)
+    def item_released(self, project, kind, sha, found):
+        return self._gone(f"allowed:{project}:{POLICY}:{kind}:{sha}", project, sha, found)
 
     def may_be_released(self, project, sha):
         """Refused, not released yet, and below every fixed limit."""
         return self._file_levels(project, sha) is not None and not self.released(project, sha)
+
+    def use_sign_in(self, project, sign_in, purpose, *, who):
+        """One new sign-in is for one text, one picture, or looking at and releasing one video. Pressed again for the same
+        thing it still counts; for anything else it is used up."""
+        key, doc = "sign-in:" + sha256(sign_in.encode()).hexdigest(), {"project": project, "purpose": purpose, "who": who}
+        if not self._write(key, {**doc, "at": self.clock().isoformat()}, None):
+            have, _ = self._read(key)
+            if have is None or {k: have.get(k) for k in doc} != doc:
+                raise SafetyRefused("sign_in_again")
 
     # ---- the private look at a file that is held back, before it may be released
     def begin_viewing(self, project, sha, *, who, quote, version):
@@ -323,7 +439,7 @@ class Store:
             raise SafetyRefused("override_not_allowed")
         now, vid = self.clock(), str(uuid4())
         doc = {"project": project, "id": vid, "sha256": sha, "who": who, "quote": quote, "version": version, "began": now.isoformat(),
-               "ends": (now + VIEWING).isoformat(), "looks": [], "used": None}
+               "ends": (now + VIEWING).isoformat(), "looks": [], "arrived": None, "used": None}
         if not self._write(f"viewing:{project}:{vid}", doc, None):
             raise SafetyRefused("safety_unavailable")
         return doc
@@ -344,26 +460,34 @@ class Store:
                 return doc
         raise SafetyRefused("safety_unavailable")
 
-    def use_viewing(self, project, vid, *, who, sha, reason):
-        """The session is used up first, so that two presses can never release twice or something else."""
+    def arrived(self, project, vid, *, who):
+        """The whole file, from its first to its last byte, was sent in one answer."""
+        for _ in range(8):
+            doc, etag = self._viewing(project, vid, who)
+            if doc["arrived"] is not None or self._write(f"viewing:{project}:{vid}", {**doc, "arrived": self.clock().isoformat()}, etag):
+                return
+
+    def use_viewing(self, project, vid, *, who, sha, reason, looked):
+        """The session is used up first, so that two presses can never release twice or something else. ``looked``: ADMIN's own
+        word; without it, or before the whole file was sent, nothing is released."""
         doc, etag = self._viewing(project, vid, who)
-        if doc["sha256"] != sha or not doc["looks"] or not _said(reason) or not self.may_be_released(project, sha):
+        if doc["sha256"] != sha or doc["arrived"] is None or looked is not True or not _said(reason) or not self.may_be_released(project, sha):
             raise SafetyRefused("override_not_allowed")
         if not self._write(f"viewing:{project}:{vid}", {**doc, "used": self.clock().isoformat()}, etag):
             raise SafetyRefused("viewing_over")
         self.release(project, sha, who=who, reason=reason)
 
-    def may_be_seen(self, project, shas):
-        """Every one of these files has passed or was released; else a refusal that names the state."""
+    def may_be_seen(self, project, shas, *, released=True):
+        """Every one of these files has passed or was released; else a refusal that names the state. ``released`` False: for a
+        file that has no verdict of its own, only a pass of the whole counts."""
         for sha in shas:
             have = self.verdict(project, sha)
             state = have["state"] if have else None
-            if state != PASSED and not (state == REFUSED and self.released(project, sha)):
+            if state != PASSED and not (state == REFUSED and released and self.released(project, sha)):
                 raise SafetyRefused("content_held" if state == REFUSED else "content_not_checked")
 
-    def spent(self, project):
-        doc, _ = self._read("budget:" + project)
-        return doc["spent"] if doc is not None and doc["day"] >= self.clock().date().isoformat() else 0
+    def spent(self):
+        return self._day()[0]["spent"]
 
 
 def _named(item, offence=None, may=False):
@@ -371,45 +495,54 @@ def _named(item, offence=None, may=False):
     return {**({"item": item.sha, "kind": item.kind} if may else {}), "field": item.field, "number": item.number, "language": item.language, "category": SHOWN[offence[0]] if offence else None, "level": offence[1] if offence else None}
 
 
-def check(items, *, project, store, client, conf, ask=True, passed=()):
+def check(items, *, project, store, client, conf, ask=True, passed=(), releases=True, most=MAX_ITEMS, aside=None):
     """Every item has passed, or SafetyRefused names each one that has not: ``content_refused`` if any was refused, else
     ``content_unchecked``. ``ask`` False: only decisions that exist count, and nothing is asked or paid. ``passed``:
-    [(script, language)] that is on record as checked when, and only when, every item here passed."""
-    if not 0 < len(items) <= MAX_ITEMS:
+    [(script, language, its source)] that is on record as checked when, and only when, nothing here is refused or open.
+    ``releases`` False: for finished files, where what ADMIN released before the work decides nothing."""
+    if not 0 < len(items) <= most:
         raise SafetyRefused("safety_unavailable")
     found, open_ = {}, {}
     for item in items:
-        if (item.kind, item.sha) not in found and (item.kind, item.sha) not in open_:
+        key = (item.kind, item.sha)
+        if key not in found and key not in open_:
             have = store.known(project, item)
-            (found if have is not None else open_)[(item.kind, item.sha)] = have if have is not None else item
+            if have is not None:
+                found[key] = have
+            if have is None or not have[1]:
+                open_[key] = item
     if open_ and ask:
-        if not timedelta(0) <= store.clock() - conf["read"] <= timedelta(days=30):
-            raise SafetyRefused("price_too_old")
-        store.spend(project, sum(item.cost(conf) for item in open_.values()), conf["daily"])
+        store.spend(project, sum(item.cost(conf) for item in open_.values()), conf, aside)
         def asked(item):
-            try:
-                return [getattr(client, item.kind)(part) for part in item.parts]
-            except NoAnswer:
-                return None                                     # the others are still asked: the owner sees everything at once
+            out = []
+            for part in item.parts:
+                try:
+                    out.append(getattr(client, item.kind)(part))
+                except NoAnswer:
+                    out.append(None)                            # the others are still asked: the owner sees everything at once
+            return out
         with ThreadPoolExecutor(AT_ONCE) as pool:
             answers = list(pool.map(asked, open_.values()))
         for (key, item), seen in zip(open_.items(), answers, strict=True):
-            if seen is None:
-                continue
-            found[key] = store.keep(project, item, {c: max(s[c] for s in seen) for c in CATEGORIES})
+            some = [s for s in seen if s is not None]
+            if some:
+                found[key] = store.keep(project, item, {c: max(s[c] for s in some) for c in CATEGORIES}, len(some) == len(seen))
     refused, unchecked = [], []
     for item in items:
-        have = found.get((item.kind, item.sha))
-        if have is None:
+        have, whole = found.get((item.kind, item.sha), (None, False))
+        bad = have is not None and judged(have)[0] == REFUSED
+        if bad and not (whole and releases and overridable(have) and store.item_released(project, item.kind, item.sha, have)):
+            refused.append(_named(item, judged(have)[1], whole and conf.get("override", False) and overridable(have)))
+        elif not whole:
             unchecked.append(_named(item))
-        elif judged(have)[0] == REFUSED and not (overridable(have) and store.item_released(project, item.kind, item.sha)):
-            refused.append(_named(item, judged(have)[1], conf.get("override", False) and overridable(have)))
-    if refused:
-        raise SafetyRefused("content_refused", refused, gap=bool(unchecked))
+    if refused:                                                  # what could not be checked is named too, without a category
+        raise SafetyRefused("content_refused", refused + unchecked, gap=bool(unchecked) or not all(found[(i.kind, i.sha)][1] for i in items if (i.kind, i.sha) in found))
     if unchecked:
         raise SafetyRefused("content_unchecked", unchecked)
-    for script, language in passed:
-        store.keep_text(project, script, language)
+    for script, language, source in passed:
+        about = [i for i in items if i.language in (language, source)]
+        store.keep_text(project, script, language, {c: max(found[(i.kind, i.sha)][0][c] for i in about) for c in CATEGORIES},
+                        sha256("".join(i.sha for i in about).encode()).hexdigest())
 
 
 # ------------------------------------------------------------------------------- what is checked before paid work
@@ -424,7 +557,7 @@ def quote_items(quote, picture, shrink=None):
         prompt, place = shot.prompt.strip(), places.get(n, n)
         out.append(Item("shot", place, prompt))
         if brief:
-            out.append(Item("shot", place, brief + "\n" + prompt))
+            out.append(Item("shot", place, brief + "\n\n" + prompt))         # as ``provider_text`` joins them
         out.extend(Item("picture", place, picture(r), shrink=shrink) for r in shot.references or ())
     return out
 
@@ -438,7 +571,16 @@ def script_items(script, languages):
     return [Item("line", n, line["text"][c], c) for c in languages for n, line in enumerate(script["lines"], 1)]
 
 
+def cost_of_result(conf, seconds, shots, *, films=1, scene=False):
+    """The most that checking finished films of this length can cost: a picture for every second and both edges of every shot,
+    the sound, and the text of what was heard. ``scene``: the original sound under a voice that nobody can hear again."""
+    each = -(-conf["text"] // 1000)
+    heard_ = -(-seconds * conf["sound"] // 3600) + (1 + seconds * SPEECH // (PIECE // 2)) * each
+    return films * (min(seconds + 2 * shots, MOST_FRAMES) * -(-conf["image"] // 1000) + heard_) + (heard_ if scene else 0)
+
+
 # ------------------------------------------------------------------------------- finished videos (R197, R198)
+SPEECH = 30                                                     # characters a second: more than anybody speaks
 # what Azure's sound recognition lists for its fast model. The others cannot be heard again, so their sound stays "could not
 # be checked", unless the exact words that were spoken passed all three text checks (ADMIN, December 31, 2026)
 HEARD = {"en": "en-US", "fr": "fr-FR", "de": "de-DE", "it": "it-IT", "ja": "ja-JP", "zh": "zh-CN", "ko": "ko-KR", "es": "es-ES"}
@@ -447,21 +589,44 @@ BY_TEXT = frozenset({"uk", "sv", "ar"})
 MOST_FRAMES = 240
 
 
-def heard(raw):
-    """The words of one answer, "" for a sound without speech, or NoAnswer."""
+NEAR = 1000                                                     # ms: as far as two lengths of the same sound may differ
+
+
+def length_of(sound):
+    """The milliseconds of sound in a FLAC file, from its own first block (STREAMINFO), or NoAnswer."""
+    if len(sound) < 42 or sound[:4] != b"fLaC" or sound[4] & 0x7F != 0:
+        raise NoAnswer
+    block = int.from_bytes(sound[18:26], "big")                 # 20 bits rate, 3 channels, 5 bits a sample, 36 samples
+    rate, samples = block >> 44, block & (1 << 36) - 1
+    if not rate or not samples:
+        raise NoAnswer
+    return samples * 1000 // rate
+
+
+def heard(raw, length):
+    """The words of one answer, "" for a sound without speech, or NoAnswer. Only an answer about the whole sound counts: it names
+    the length that was really sent, every phrase lies inside it, and the joined text and the phrases agree."""
     try:
         doc = json.loads(raw)
-        words = [p["text"] for p in doc["combinedPhrases"]]
-        if type(doc["durationMilliseconds"]) is not int or doc["durationMilliseconds"] <= 0 or not all(type(w) is str for w in words):
+        words, phrases, said = [p["text"] for p in doc["combinedPhrases"]], doc["phrases"], doc["durationMilliseconds"]
+        spans = [(p["offsetMilliseconds"], p["durationMilliseconds"]) for p in phrases]
+        if type(said) is not int or abs(said - length) > NEAR or not all(type(w) is str for w in words) or not all(type(p["text"]) is str and p["text"].strip() for p in phrases) \
+                or not all(type(a) is int and type(n) is int and a >= 0 and n >= 0 and a + n <= length + NEAR for a, n in spans):
+            raise ValueError
+        whole = " ".join(w.strip() for w in words if w.strip())
+        if sorted("".join(whole.split())) != sorted("".join("".join(p["text"].split()) for p in phrases)):
             raise ValueError
     except (ValueError, KeyError, TypeError, RecursionError):
         raise NoAnswer from None
-    return " ".join(w.strip() for w in words if w.strip())
+    return whole
 
 
-def transcribe(post, token, host, sound, language):
-    """What is said in a finished video. ``language`` None: whatever language it is."""
+def transcribe(post, token, host, sound, language, seconds):
+    """What is said in a finished video of ``seconds``. ``language`` None: whatever language it is."""
     if language is not None and language not in HEARD:
+        raise NoAnswer
+    length = length_of(sound)
+    if abs(length - seconds * 1000) > NEAR:                     # a part of the sound proves nothing about the rest
         raise NoAnswer
     mark = sha256(sound).hexdigest()
     ask = json.dumps({"locales": [HEARD[language]] if language else [], "profanityFilterMode": "None"}).encode()
@@ -475,13 +640,15 @@ def transcribe(post, token, host, sound, language):
         raise NoAnswer from None
     if status != 200:
         raise NoAnswer
-    return heard(data)
+    return heard(data, length)
 
 
-def look_at(sha, frames, sound, seconds, language, *, script=None, project, store, client, conf, listen):
+def look_at(sha, frames, sound, seconds, language, *, script=None, scene=None, aside=None, project, store, client, conf, listen):
     """The verdict of one finished file. ``frames``: [(second, JPEG)]; ``sound``: FLAC bytes; ``listen(sound, language)``: the
-    words; ``script``: what was spoken, for the languages that nobody can hear. Everything it may cost is counted first. A finding outweighs a gap: refused if anything was refused, else
-    unchecked if anything could not be checked."""
+    words; ``script``: what was spoken, for the languages that nobody can hear: then the record of their text checks decides, and
+    ``scene``, the original sound that is still under the voice, is listened to by itself. Everything it may cost is counted first,
+    from what was set aside under ``aside`` before today's money. What ADMIN released before the work decides nothing here.
+    A finding outweighs a gap: refused if anything was refused, else unchecked if anything could not be checked."""
     have = store.verdict(project, sha)
     if have is not None and final(have):
         return have["state"]
@@ -492,22 +659,24 @@ def look_at(sha, frames, sound, seconds, language, *, script=None, project, stor
     def part(items):
         nonlocal gap
         try:
-            check(items, project=project, store=store, client=client, conf=conf)
+            check(items, project=project, store=store, client=client, conf=conf, releases=False, aside=aside)
         except SafetyRefused as no:
             if str(no) not in ("content_refused", "content_unchecked"):
                 raise
-            findings.extend(no.where if str(no) == "content_refused" else [])
+            findings.extend(w for w in no.where if w["category"] is not None)
             gap = gap or no.gap or str(no) == "content_unchecked"
     part([Item("frame", at + 1, jpeg) for at, jpeg in frames])
     try:
-        by_text = language in BY_TEXT and script is not None and store.text_passed(project, script, language)
-        if language is not None and language not in HEARD and not by_text:
+        said = store.text_levels(project, script, language) if language in BY_TEXT and script is not None else None
+        if language is not None and language not in HEARD and said is None:
             raise NoAnswer
-        if not by_text:
-            store.spend(project, -(-seconds * conf["sound"] // 3600), conf["daily"])
-        words = "" if by_text else listen(sound, language)
-        if words:
-            part([Item("sound", None, words, language)])
+        if said is not None and judged(said)[0] == REFUSED:      # a released text: the finished sound needs a release of its own
+            findings.append(_named(Item("sound", None, "-", language), judged(said)[1]))
+        listened, code = (sound, language) if said is None else (scene, None)
+        if listened is not None:
+            store.spend(project, -(-seconds * conf["sound"] // 3600), conf, aside)
+            if words := listen(listened, code):
+                part([Item("sound", None, words, language)])
     except NoAnswer:
         gap = True
     return store.keep_verdict(project, sha, REFUSED if findings else UNCHECKED if gap else PASSED, findings, whole=not gap)

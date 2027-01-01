@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { heldItems } from './contentSafety.mjs'
+import { heldItems, timeLeft } from './contentSafety.mjs'
 import type { Releasable } from './contentSafety.mjs'
 import { LANGUAGES, versionProblem } from './filmVersions.mjs'
 import type { Language } from './filmVersions.mjs'
@@ -32,16 +32,20 @@ export function StudioReleaseItems({ films, cause }: { films: FilmsApi; cause: u
   const { busy, notice, step } = useStep()
   const items = heldItems(cause)
   if (!items.length) return null
+  // one sign-in lets go of one text or one picture; a place with more of them, like a prompt alone and with the look, asks again
+  const next = (one: Releasable) => one.items.find(x => !done.includes(x.item))
   const release = (one: Releasable) => step(async signal => {
+    const mine = next(one)
+    if (!mine) return
     const fresh = await films.signInAgain()                        // straight from the click, or the browser blocks the window
-    for (const { kind, item } of one.items) await films.releaseItem({ kind, item, reason: reason.trim() }, fresh, signal)
-    setDone(now => [...now, one.place])
+    await films.releaseItem({ ...mine, reason: reason.trim() }, fresh, signal)
+    setDone(now => [...now, mine.item])
   })
   return <details className="studio-release"><summary>This is a false alarm</summary>
     <p className="muted">You can release one item at a time, after a new sign-in. It counts only for exactly these words or this picture, and it stays on record with your reason.</p>
     <Reason value={reason} change={setReason} />
-    <ul>{items.map(one => <li key={one.place}>{one.place}{' '}{done.includes(one.place) ? <strong>Released. Try again.</strong>
-      : <button type="button" className="secondary" disabled={busy || !enough(reason)} onClick={() => void release(one)}>Sign in again and release</button>}</li>)}</ul>
+    <ul>{items.map(one => <li key={one.place}>{one.place}{' '}{!next(one) ? <strong>Released. Try again.</strong>
+      : <button type="button" className="secondary" disabled={busy || !enough(reason)} onClick={() => void release(one)}>Sign in again and release{one.items.length > 1 ? ` (${one.items.indexOf(next(one)!) + 1} of ${one.items.length})` : ''}</button>}</li>)}</ul>
     {notice && <p role="alert">{notice}</p>}
   </details>
 }
@@ -50,21 +54,34 @@ export function StudioReleaseItems({ films, cause }: { films: FilmsApi; cause: u
 export function StudioReleaseFilm({ films, quote, version, files, onReleased }: {
   films: FilmsApi; quote: string; version: string | null; files: readonly { item: string; language: string | null }[]; onReleased: () => void
 }) {
-  const [look, setLook] = useState<{ id: string; item: string; url: string } | null>(null), [reason, setReason] = useState('')
+  const [look, setLook] = useState<{ id: string; item: string; url: string; askedAt: number } | null>(null), [reason, setReason] = useState('')
+  const [looked, setLooked] = useState(false), [over, setOver] = useState(false)
   const { busy, notice, step } = useStep()
-  const url = look?.url
+  const url = look?.url, askedAt = look?.askedAt
   useEffect(() => () => { if (url) URL.revokeObjectURL(url) }, [url])
+  // the video leaves the page when its time is over, and when the page is left or put away; signing out takes the whole page down
+  useEffect(() => {
+    if (askedAt === undefined) return
+    const end = () => { setLook(null); setOver(true) }
+    const timer = window.setTimeout(end, timeLeft(askedAt, Date.now()))
+    const back = () => { if (timeLeft(askedAt, Date.now()) === 0) end() }        // the computer slept meanwhile
+    window.addEventListener('pagehide', end)
+    document.addEventListener('visibilitychange', back)
+    return () => { window.clearTimeout(timer); window.removeEventListener('pagehide', end); document.removeEventListener('visibilitychange', back) }
+  }, [askedAt])
   const see = (item: string) => step(async signal => {
+    setOver(false)
+    setLooked(false)
     const fresh = await films.signInAgain()
-    const begun = await films.beginViewing(quote, version, item, fresh, signal)
+    const askedAt = Date.now(), begun = await films.beginViewing(quote, version, item, fresh, signal)
     const video = await films.viewing(begun.id, signal)
-    signal.throwIfAborted()
-    setLook({ id: begun.id, item, url: URL.createObjectURL(video) })
+    signal.throwIfAborted()                                       // only the whole file gets here
+    if (timeLeft(askedAt, Date.now()) === 0) { setOver(true); return }
+    setLook({ id: begun.id, item, url: URL.createObjectURL(video), askedAt })
   })
   const release = () => step(async signal => {
-    if (!look) return
-    const fresh = await films.signInAgain()
-    await films.releaseFilm(look.id, look.item, reason.trim(), fresh, signal)
+    if (!look || !looked) return
+    await films.releaseFilm(look.id, look.item, reason.trim(), signal)        // the sign-in of the private look covers this step
     setLook(null)
     onReleased()
   })
@@ -72,13 +89,15 @@ export function StudioReleaseFilm({ films, quote, version, files, onReleased }: 
     {look ? <>
       <p><strong>Private look.</strong> Only you can see this, for at most 20 minutes. It is not saved and nothing is released by looking.</p>
       <video controls controlsList="nodownload noremoteplayback" disablePictureInPicture preload="metadata" src={look.url} aria-label="Held-back video, private look" onContextMenu={event => event.preventDefault()} />
+      <label><input type="checkbox" checked={looked} disabled={busy} onChange={event => setLooked(event.target.checked)} /> I have looked at it</label>
       <Reason value={reason} change={setReason} />
-      <div className="studio-choices"><button type="button" className="primary" disabled={busy || !enough(reason)} onClick={() => void release()}>Sign in again and release this video</button>
+      <div className="studio-choices"><button type="button" className="primary" disabled={busy || !looked || !enough(reason)} onClick={() => void release()}>Release this video</button>
         <button type="button" className="secondary" disabled={busy} onClick={() => setLook(null)}>Keep it held back</button></div>
     </> : <>
       <p className="muted">If this is a false alarm, you can look at it privately after a new sign-in, and then release exactly this file.</p>
       <div className="studio-choices">{files.map(f => <button key={f.item} type="button" className="secondary" disabled={busy} onClick={() => void see(f.item)}>
-        {busy ? 'One moment…' : `Sign in again and look at it${f.language ? `, ${LANGUAGES[f.language as Language]}` : ''}`}</button>)}</div>
+        {busy ? 'One moment…' : `Sign in again and look at it${f.language ? `, ${LANGUAGES[f.language as Language]}` : files.length > 1 ? ', all languages in one file' : ''}`}</button>)}</div>
+      {over && <p role="status">The private look is over, and the video is gone from this page. Nothing was released. You can start it again.</p>}
     </>}
     {notice && <p role="alert">{notice}</p>}
   </div>

@@ -378,7 +378,8 @@ def test_a_clip_of_a_video_that_is_held_back_or_not_checked_is_not_given(lib, mo
     monkeypatch.setenv("STUDIO_SAFETY_SINCE", (st.s.clock() - timedelta(days=1)).isoformat())
     monkeypatch.setattr(fvr, "_versions_table", lambda: st.table)
 
-    def may(self, project, shas):
+    def may(self, project, shas, *, released):
+        assert released is False                                   # a release of the whole video lets no clip go
         answers.append(list(shas))
         raise cs.SafetyRefused("content_held")
     final = json.loads(json.dumps(syn.st.delivery_receipt(st.s.client(syn.ROLE_API), {}, PROJECT, st.quote_id)))
@@ -386,7 +387,7 @@ def test_a_clip_of_a_video_that_is_held_back_or_not_checked_is_not_given(lib, mo
         m.setattr(cs.Store, "may_be_seen", may)
         assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "content_held") and answers == [[final["sha256"]]]
     assert code(get(st, f"/{st.quote_id}/1/file")) == (409, "content_not_checked")
-    monkeypatch.setattr(cs.Store, "may_be_seen", lambda self, project, shas: None)
+    monkeypatch.setattr(cs.Store, "may_be_seen", lambda self, project, shas, *, released: None)
     assert get(st, f"/{st.quote_id}/1/file").status_code == 200
 
 
