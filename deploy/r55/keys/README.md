@@ -6,7 +6,7 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the fil
 |---|---|
 | `steps.json` | The keys' part of the rollout, in the form of the plans: `parts`, `probes`, `stages`. Changes only settings of programs that are installed already |
 | `check.py` | The check of these steps. It only reads and never sees a key |
-| `old_entries.ps1` | R258: takes the four old entries out of use, in three steps. A dry run unless `-Apply`. Not part of the rollout |
+| `old_entries.ps1` | R258: takes the four old entries out of use, in three steps. A dry run unless `-Apply`. Not part of the rollout. Each change needs the one line of `check.py stops`, run in the settlement job (`job-r184-settlement`) not more than 30 minutes before |
 
 ## Before the first stage: new things, each with its own approval
 1. `sign_in_claims.ps1`, and the live proof of the sign-in (`v5.5-R208-live-proof.md`), and ADMIN's decision about the second factor. **Without these, the whole part stays out.**
@@ -25,6 +25,9 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the fil
 
 ## Between the two stages
 ADMIN opens the Fal keys page once: "Show the keys in use", compares the four end dates with Fal, then "Sign in and confirm". Without that, the jobs refuse to work after the second stage's first step.
+
+## After the second stage: no key can be replaced yet
+The ledger refuses every replacement (`keys_not_adopted`) until each of the four jobs has loaded its key and named it to the ledger, and Fal's own list has confirmed account, rights and end date of all four. The balance reader asks for that by itself, one key a run. The page shows "Written down. Not confirmed yet" until then. Nothing has to be pressed.
 
 ## Way back
 First the jobs: take `LEDGER_KEY_VERSIONS` out, rendering job first. **If a key was replaced on the page,** the job's own version setting must first get the new version, because the old one is switched off. Then Studio, then the API. The writer's switch stays on: a key change that is not finished holds Resume, also when the switch is off, and only the writer with the switch can finish it.

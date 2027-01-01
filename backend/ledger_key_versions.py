@@ -424,6 +424,7 @@ class KeyVersions:
         _need(self._now() - _utc(row["checkedAt"]) <= CHECK_LIFE, "key_check_stale")
         slot = self._slot(row["purpose"])
         _need(slot is not None, "keys_not_started")
+        self._all_adopted(row["purpose"])                # said before ADMIN is asked to sign in
         return {"checkId": check_id, "purpose": row["purpose"], "entry": ENTRIES[row["purpose"]], "keyIdFp": row["keyIdFp"],
                 "expiresAt": json.loads(row["effective"])["expiresAt"], "replaces": self._part(slot, "active")["version"],
                 **({"itself": True} if row.get("itself") is True else {})}
