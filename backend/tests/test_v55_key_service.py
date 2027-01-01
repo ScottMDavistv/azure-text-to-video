@@ -24,7 +24,7 @@ URL = "https://kv-made-up.vault.azure.net"
 class Port:
     """What ``LedgerClient`` gives, over the real commands."""
     NAMES = {"use_key_permit": "use_permit", "record_key_saved": "record_saved", "record_key_unclear": "record_unclear",
-             "record_key_switched": "record_switched", "key_permit": "read_permit", "key_switch_off": "read_switch_off",
+             "record_key_switched": "record_switched", "key_permit": "read_permit", "key_switch_off": "read_switch_off", "key_switch_off_begin": "begin_switch_off",
              "key_notices": "read_notices", "record_key_notice": "record_notice"}
 
     def __init__(self, w):
@@ -198,11 +198,17 @@ def test_only_the_replaced_version_is_switched_off_and_only_after_the_proof(s):
     save(s, permit(s))
     assert s.service.tidy({}) == {"off": 0}
     new = s.w.slot("billing")["candidate"]["version"]
+    s.w.take_over()
     uid = s.w.use("billing", version=new, fp=FP)
-    s.w.full_run()
+    s.w.full_run(claimed=True)
     assert s.w.k.record_proof(s.w.collector, use_id=uid, worked=True) == {"state": "active"}
     s.secrets.fail = http(503)
     assert s.service.tidy({}) == {"off": 0}                                  # tried again later
+    assert s.w.acct()["keyFence"] == "retire"                                # and until then nothing can be resumed
+    s.port.lost = {"key_switch_off_begin"}
+    s.secrets.fail = None
+    assert s.service.tidy({}) == {"off": 0} and (ENTRIES["billing"], V["billing"]) not in s.secrets.held  # without the ledger's clear yes the vault is not asked
+    s.port.lost = set()
     s.secrets.fail = None
     assert s.service.tidy({}) == {"off": 1} and s.service.tidy({}) == {"off": 0}
     assert s.secrets.held[(ENTRIES["billing"], V["billing"])]["enabled"] is False

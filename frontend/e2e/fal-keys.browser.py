@@ -228,7 +228,17 @@ try:
         page.get_by_text("The Fal keys page is set up").wait_for()
         page.get_by_role("heading", name="The keys today").wait_for(timeout=60_000)
         assert page.get_by_role("row").count() == 5
+        assert page.get_by_text("Written down. Not confirmed yet").count() == 4              # no job has shown its key yet
         shot("1-the-keys")
+
+        # before every job has taken over and Fal has confirmed all four, no key is replaced
+        enter("billing", make("billing"))
+        until("The first set-up is not finished yet")                                       # said before any sign-in
+        shot("1a-not-adopted")
+        assert not p.secrets.held
+        with lock:
+            w.adopt()
+        page.get_by_text("Written down. Not confirmed yet").first.wait_for(state="hidden", timeout=40_000)
 
         # mistakes, each before anything is saved
         sent = len(seen)
@@ -260,9 +270,10 @@ try:
         new = next(v for (n, v) in p.secrets.held if n == ENTRIES["billing"])
         with lock:
             reader, fp = p.client(ROLE_COLLECT), sha256(billing.partition(":")[0].encode()).hexdigest()
+            w.take_over()
             use = reader.command("key_use_begin", {"purpose": "billing", "version": new, "key_id_fp": fp, "proof": True}).result["useId"]
             w.clock.held = w.clock.t
-            w.full_run()
+            w.full_run(claimed=True)
             w.clock.held = None
             assert reader.command("record_key_proof", {"use_id": use, "worked": True}).result == {"state": "active"}
             p.service.tidy({})

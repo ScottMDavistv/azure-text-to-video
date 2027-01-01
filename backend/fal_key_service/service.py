@@ -191,6 +191,9 @@ class KeyService:
             raise Refused("unavailable")
         off = 0
         for old in got.result["versions"]:
+            # first the ledger holds Resume, then the vault is asked; without its clear yes nothing is switched off
+            if self.ledger.command("key_switch_off_begin", {"purpose": old["purpose"], "version": old["version"]}).kind != COMMITTED:
+                continue
             try:
                 self.vault.switch_off(old["entry"], old["version"])
             except (VaultRefused, VaultUnclear):

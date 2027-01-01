@@ -31,12 +31,12 @@ PURPOSES = ("render", "billing", "requests", "clip")
 REFUSED_KEY = ("key_not_from_account", "key_wrong_rights", "key_without_end_date", "key_lasts_too_long", "key_ends_too_soon", "key_already_in_use",
                "key_rights_unknown", "key_other_end_date")
 REASONS = frozenset({
-    "keys_not_started", "keys_started", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use", "key_save_open",
+    "keys_not_started", "keys_started", "keys_not_adopted", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use", "key_save_open",
     "key_unreadable", "key_not_the_checked_one", "vault_refused", "key_service_unavailable", "key_outcome_unknown",
     "sign_in_used", "sign_in_wrong_account", "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable",
     "sign_in_not_new", "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing"})
-STATES = ("in_use", "can_return", "recorded", "ended", "wrong_key", "proving", "waiting_for_activation", "waiting_for_first_run")
-_KEY = {"purpose", "version", "program", "expiresAt", "daysLeft", "warn", "state", "failedRuns", "oldStillOn", "candidateVersion", "endOldInFalSince",
+STATES = ("in_use", "not_confirmed", "can_return", "recorded", "ended", "wrong_key", "proving", "waiting_for_activation", "waiting_for_first_run")
+_KEY = {"purpose", "version", "program", "expiresAt", "usableUntil", "daysLeft", "warn", "state", "failedRuns", "oldStillOn", "candidateVersion", "endOldInFalSince",
         "replacedAt", "savedBy", "seenAt", "checkedAt", "checksItself", "refusedWhy"}
 
 
@@ -81,7 +81,7 @@ def _program(p):
 
 def _key(k):
     _need(type(k) is dict and set(k) == _KEY and k["purpose"] in PURPOSES and _is(HEX32, k["version"]) and _maybe(_program, k["program"])
-          and _time(k["expiresAt"]) and type(k["daysLeft"]) is int and 0 <= k["daysLeft"] <= 4000 and k["state"] in STATES
+          and _time(k["expiresAt"]) and _time(k["usableUntil"]) and type(k["daysLeft"]) is int and 0 <= k["daysLeft"] <= 4000 and k["state"] in STATES
           and type(k["failedRuns"]) is int and 0 <= k["failedRuns"] <= 9 and all(type(k[x]) is bool for x in ("warn", "oldStillOn", "checksItself")) and _maybe(lambda v: v in REFUSED_KEY, k["refusedWhy"])
           and _maybe(lambda v: _is(r"(?:ADMIN|unknown) \([0-9a-f]{4}\)", v), k["savedBy"])
           and _maybe(lambda v: _is(HEX32, v), k["candidateVersion"]) and all(_maybe(_time, k[x]) for x in ("endOldInFalSince", "replacedAt", "seenAt", "checkedAt")))

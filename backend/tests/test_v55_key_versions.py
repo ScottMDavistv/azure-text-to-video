@@ -27,6 +27,7 @@ class World(V3World):
         self.ledger.bind_sends, self.ledger._key_may_return = True, self.k.may_return
         if started:
             self.start()
+            self.adopt()
 
     def effective(self, **over):
         """What Fal reports about one key does not move with the clock."""
@@ -41,6 +42,15 @@ class World(V3World):
     def start(self, versions=None):
         versions = versions or self.versions()
         return self.k.start(self.api, self.token("keyStart", ["keyslots"], {"versions": versions}), operation_id=self.op(), versions=versions)
+
+    def adopt(self):
+        """The first runs of every job after the set-up: each has loaded its key, and Fal's list confirms all four."""
+        for p in PURPOSES:
+            self.use(p, version=V[p], fp=FP[p], proof=False)
+        while (cid := self.k.check_first(self.collector)["checkId"]) is not None:
+            p = self.row("keycheck:" + cid)["purpose"]
+            self.k.record_check(self.collector, check_id=cid, found=True, key_list_digest=H("l"), team_fp=ACCOUNT, key_id_fp=FP[p],
+                                effective=self.fal(p, expiresAt=json.loads(self.row("keyslot:" + p)["active"])["expiresAt"]))
 
     def rights(self, purpose):
         return RENDER_PERMS if purpose == "render" else next(
@@ -78,11 +88,22 @@ class World(V3World):
         who = who or {"clip": self.adopter, "render": self.lane}.get(purpose, self.collector)
         return self.k.begin_use(who, purpose=purpose, version=version, key_id_fp=fp, proof=proof)["useId"]
 
-    def full_run(self, **over):
-        """One complete run of the balance reader: its rows, in the ledger."""
-        row = self.collector_tick(publish=False, **over)
+    def take_over(self):
+        """A new run of the balance reader begins: its claim, before it loads any key."""
+        self.clock.step(seconds=1)
+        self.ledger.collector_claim(self.collector, expected=self.claim)
+
+    def full_run(self, proof=None, claimed=False, **over):
+        """What one complete run of the balance reader publishes under its own claim. Gives the ID of its proof."""
+        with pytest.MonkeyPatch.context() as m:
+            if claimed:
+                m.setattr(self.ledger, "collector_claim", lambda *a, **k: None)
+            row = self.collector_tick(publish=False, **over)
+        uid = self.use(proof) if proof else None
+        self.clock.step(seconds=1)
         self.recon()
         self.publish(row)
+        return uid
 
     def archived(self, item="item:a1:000"):
         """A clip that was saved just now."""
@@ -92,11 +113,15 @@ class World(V3World):
 
     def prove(self, purpose, worked=True):
         """One whole proof run of the job of this key."""
-        uid = self.use(purpose)
         if purpose == "clip":
+            uid = self.use(purpose)
             return self.k.record_proof(self.adopter, use_id=uid, worked=worked, **({"item": self.archived("item:p" + uid[:6] + ":000")} if worked else {}))
-        self.full_run() if worked else None
+        uid = self.full_run(proof=purpose) if worked else self.use(purpose)
         return self.k.record_proof(self.collector, use_id=uid, worked=worked)
+
+    def switch_off(self, purpose, version):
+        assert self.k.begin_switch_off(self.keys, purpose=purpose, version=version) == {"go": True}
+        return self.k.record_switched(self.keys, purpose=purpose, version=version)
 
     def confirmed(self, command, objects, values):
         return self.token(command, objects, values, oid=OWNER)
@@ -334,7 +359,8 @@ def test_a_read_key_is_used_by_the_proof_run_only_and_then_by_everything(w, purp
     assert w.k.read_switch_off(w.keys) == {"versions": [{"purpose": purpose, "entry": ENTRIES[purpose], "version": V[purpose]}]}
     assert next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == purpose)["oldStillOn"] is True
     refused("key_version_changed", w.k.record_switched, w.keys, purpose=purpose, version=NEW)
-    w.k.record_switched(w.keys, purpose=purpose, version=V[purpose])
+    refused("key_version_changed", w.k.record_switched, w.keys, purpose=purpose, version=V[purpose])       # the vault was never asked
+    w.switch_off(purpose, V[purpose])
     assert w.k.record_switched(w.keys, purpose=purpose, version=V[purpose]) == {"off": True}
     assert w.k.read_switch_off(w.keys) == {"versions": []}
 
@@ -358,8 +384,8 @@ def test_one_run_counts_once_however_often_it_is_reported(w):
 
 def test_an_interrupted_run_says_nothing_and_cannot_speak_for_the_next_one(w):
     w.saved("billing")
-    first, second = w.use("billing"), w.use("billing")
-    w.full_run()
+    first = w.use("billing")
+    second = w.full_run(proof="billing")
     refused("key_version_changed", w.k.record_proof, w.collector, use_id=first, worked=True)
     assert w.k.record_proof(w.collector, use_id=second, worked=True) == {"state": "active"}
     assert w.k.record_proof(w.collector, use_id=second, worked=True) == {"state": "active"}
@@ -403,7 +429,6 @@ def test_a_clip_proof_names_a_clip_that_this_run_saved(w):
 def test_another_key_in_the_vault_than_the_recorded_one_stops_the_job_and_is_shown(w, purpose):
     who = w.adopter if purpose == "clip" else w.collector
     status = lambda: next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == purpose)     # noqa: E731
-    assert status()["state"] == "recorded" and status()["seenAt"] is None                           # written down is not seen
     right, wrong = dict(version=V[purpose], key_id_fp=FP[purpose]), dict(version=V[purpose], key_id_fp=H("other"))
     assert w.k.begin_use(who, purpose=purpose, proof=False, **wrong) == {"state": "wrong_key", "useId": None}
     assert status()["state"] == "wrong_key"
@@ -462,7 +487,7 @@ def test_every_way_out_of_a_change_opens_the_fence(w, end):
 
 def test_a_new_render_key_holds_resume_until_exactly_it_is_activated_and_others_keep_that(w):
     w.saved("render", H("r2"))
-    assert w.acct()["keyFence"] == "activate:" + NEW
+    assert w.acct()["keyFence"] == f"activate:{NEW}:{H('r2')}"
     refused("key_change_unfinished", w.permit, w.check("clip", H("n3")))
     replace_render(w, saved=True)
     w.ledger._key_fence(w.acct())                                                 # the activated one: open
@@ -470,7 +495,7 @@ def test_a_new_render_key_holds_resume_until_exactly_it_is_activated_and_others_
     w.k.use_permit(w.keys, permit=permit, key_id_fp=H("n3"))
     assert w.acct()["keyFence"] == "write"
     w.k.record_saved(w.keys, permit=permit, version="e" * 32)
-    assert w.acct()["keyFence"] == "activate:" + NEW
+    assert w.acct()["keyFence"] == f"activate:{NEW}:{H('r2')}"
     row = w.row("activation:" + w.acct()["activationId"])
     row["vaultVersion"] = V["render"]                                             # another key than the saved one
     refused("key_change_unfinished", w.ledger._key_fence, w.acct())
@@ -495,7 +520,7 @@ def test_each_saved_version_has_one_notice_also_when_it_was_found_later(w):
         assert w.k.record_notice(w.collector, notice="billing-000001") == {"said": True}
     assert w.k.read_notices(w.collector) == {"notices": []}
     w.prove("billing")
-    w.k.record_switched(w.keys, purpose="billing", version=V["billing"])
+    w.switch_off("billing", V["billing"])
     _, mark = unclear(w, "requests", H("n2"))
     w.clock.step(minutes=10)
     w.k.settle_unclear(w.collector, mark=mark, versions=["e" * 32])
@@ -599,6 +624,12 @@ def test_the_render_key_is_proven_by_the_first_finished_paid_shot_only(w):
     w.row(att["RowKey"])["vaultVersion"] = V["render"]
     assert w.k.prove_render(w.adopter) == {"state": "waiting"}                                   # a shot of another version proves nothing
     w.row(att["RowKey"])["vaultVersion"] = NEW
+    for row, field, other in [("bind:" + item, "attemptId", "attempt:a1:000:09"), ("bind:" + item, "requestId", "another"), ("archive:" + item, "bindId", "another"),
+                              (att["RowKey"], "state", "unknown"), (att["RowKey"], "keyIdFp", H("r")), (item, "conflict", True)]:
+        held = w.row(row).get(field)
+        w.row(row)[field] = other                                                                 # every link of the chain counts
+        assert w.k.prove_render(w.adopter) == {"state": "waiting"}, (row, field)
+        w.row(row)[field] = held
     assert w.k.prove_render(w.adopter) == {"state": "active"}
     assert w.k.read_switch_off(w.keys) == {"versions": []}                                        # not while anything is built
     w.stop()
@@ -633,7 +664,7 @@ def test_a_saved_render_key_can_be_discarded_before_it_is_activated(w):
     w.discard("render")
     assert w.slot("render")["active"]["version"] == V["render"]
     assert w.k.read_switch_off(w.keys)["versions"][0]["version"] == NEW
-    w.k.record_switched(w.keys, purpose="render", version=NEW)
+    w.switch_off("render", NEW)
     w.permit(w.check("render", H("r3")))                                         # paste another key
 
 
@@ -744,3 +775,101 @@ def test_a_shot_that_fal_failed_holds_no_key_change(w):
     assert w.ledger._idle(w.acct()) is False                                                # without key versions: as in 5.4.4
     w.ledger.bind_sends = True
     assert w.ledger._idle(w.acct()) is True and w.permit(w.check("clip", H("zz")))
+
+
+# ---------------------------------------------------------------- WorkSpace, V11 round 2
+def test_no_key_is_replaced_before_every_job_has_taken_over_and_fal_has_confirmed_all_four():
+    w = World(started=False)
+    w.start()
+    status = lambda p: next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == p)           # noqa: E731
+    assert {status(p)["state"] for p in PURPOSES} == {"recorded"} and status("clip")["seenAt"] is None  # written down is not in use
+    cid = w.check("billing")
+    for p in PURPOSES:
+        refused("keys_not_adopted", w.permit, cid)
+        w.use(p, version=V[p], fp=FP[p], proof=False)
+    refused("keys_not_adopted", w.permit, cid)                                    # all loaded, but Fal has not been asked yet
+    assert status("billing")["state"] == "recorded"
+    w.adopt()
+    assert {status(p)["state"] for p in PURPOSES} == {"in_use"} and w.k.check_first(w.collector) == {"checkId": None}
+    w.permit(w.check("billing"))
+
+
+def test_what_the_install_wrote_down_is_replaced_by_fals_own_word():
+    w = World(started=False)
+    w.start()
+    status = lambda p: next(k for k in w.k.read_status(w.api)["keys"] if k["purpose"] == p)           # noqa: E731
+    for p in PURPOSES:
+        w.use(p, version=V[p], fp=FP[p], proof=False)
+    cid = w.k.check_first(w.collector)["checkId"]
+    p = w.row("keycheck:" + cid)["purpose"]
+    assert w.k.check_first(w.collector) == {"checkId": None}                      # one at a time
+    said = dict(check_id=cid, key_list_digest=H("l"), team_fp=ACCOUNT, key_id_fp=FP[p])
+    w.k.record_check(w.collector, found=True, effective=w.fal(p, permissions=["ALL"]), **said)
+    assert status(p)["state"] == "not_confirmed"
+    while (cid := w.k.check_first(w.collector)["checkId"]) is not None:           # the others go on; this one is not asked for ever
+        q = w.row("keycheck:" + cid)["purpose"]
+        assert q != p
+        w.k.record_check(w.collector, found=True, effective=w.fal(q), **{**said, "check_id": cid, "key_id_fp": FP[q]})
+    refused("keys_not_adopted", w.permit, w.check("billing" if p != "billing" else "requests"))
+    soon = (w.clock() + timedelta(days=5)).isoformat()
+    w.check(p, FP[p], effective=w.fal(p, expiresAt=soon))                         # ADMIN corrected it in Fal and asks again
+    assert status(p)["state"] == "in_use" and status(p)["expiresAt"] == soon and status(p)["warn"] is True
+
+
+def test_a_proof_belongs_to_the_run_that_loaded_the_key(w):
+    w.saved("billing")
+    w.take_over()
+    uid = w.use("billing")
+    w.full_run()                                                                  # a good run, but of another claim
+    assert w.k.record_proof(w.collector, use_id=uid, worked=True) == {"state": "candidate"}
+    assert w.prove("billing") == {"state": "active"}
+
+
+def test_resume_waits_from_before_the_vault_is_asked_until_its_answer_is_written_down(w):
+    w.saved("billing")
+    w.prove("billing")
+    assert w.acct()["keyFence"] == ""
+    off = dict(purpose="billing", version=V["billing"])
+    refused("role_denied", w.k.begin_switch_off, w.collector, **off)
+    refused("key_version_changed", w.k.begin_switch_off, w.keys, purpose="billing", version=NEW)
+    refused("key_version_changed", w.k.record_switched, w.keys, **off)            # nothing was begun, so nothing can be reported
+    for _ in range(2):                                                            # the vault did not answer: asked again, still held
+        w.k.begin_switch_off(w.keys, **off)
+        assert w.acct()["keyFence"] == "retire"
+        refused("key_change_unfinished", w.resume, vault=V["render"])
+    w.check("billing", H("new"))                      # a look at the key in use lifts nothing
+    assert w.acct()["keyFence"] == "retire"
+    w.k.record_switched(w.keys, **off)
+    assert w.acct()["keyFence"] == ""
+    w.resume(vault=V["render"])
+    refused("key_version_changed", w.k.begin_switch_off, w.keys, **off)           # and never while something may be sent
+
+
+def test_another_change_never_lifts_the_hold_of_a_switch_off(w):
+    w.saved("clip")
+    w.prove("clip")
+    w.saved("render", H("r2"), version="e" * 32)
+    w.k.begin_switch_off(w.keys, purpose="clip", version=V["clip"])
+    refused("key_change_unfinished", w.permit, w.check("billing", H("n9")))      # nor does a further change begin
+    w.discard("render", "e" * 32)
+    assert w.acct()["keyFence"] == "retire"
+    w.switch_off("render", "e" * 32)
+    assert w.acct()["keyFence"] == "retire"
+    w.switch_off("clip", V["clip"])
+    assert w.acct()["keyFence"] == ""
+
+
+def test_an_old_version_stays_on_until_the_new_one_was_really_loaded(w):
+    w.saved("billing")
+    w.prove("billing")
+    w.row("keyslot:billing")["seenVersion"] = V["billing"]
+    refused("key_version_changed", w.k.begin_switch_off, w.keys, purpose="billing", version=V["billing"])
+
+
+def test_the_earlier_end_of_fal_and_the_vault_counts_everywhere(w):
+    fal_end, vault_end = ((w.clock() + timedelta(days=d)).isoformat() for d in (80, 9))
+    w.row("keyslot:clip")["active"] = json.dumps({**w.slot("clip")["active"], "expiresAt": fal_end, "vaultEnd": vault_end})
+    doc = w.k.read_status(w.api)
+    clip = next(k for k in doc["keys"] if k["purpose"] == "clip")
+    assert (clip["expiresAt"], clip["usableUntil"], clip["warn"]) == (fal_end, vault_end, True) and clip["daysLeft"] in (8, 9)
+    assert doc["endsFirst"] == vault_end == w.k.read_keys_end()

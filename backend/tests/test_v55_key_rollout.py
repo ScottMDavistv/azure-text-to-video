@@ -135,3 +135,23 @@ def connect(env):
     assert code == 1 and said["requests"] == "keys_not_started"
     for args in (("recorded",), ("other",), ("recorded", "odd")):
         assert check(*args, **env)[0] == 1
+
+
+def test_the_ledgers_own_word_about_its_stops(tmp_path):
+    (tmp_path / "ledger_identity.py").write_text('''
+import os
+from types import SimpleNamespace as N
+def connect(env):
+    def read(name, args):
+        assert (name, args) == ("account", {})
+        off = os.environ.get("OFF")
+        if off == "away":
+            return N(kind="unavailable", code=None, result=None)
+        return N(kind="committed", code=None, result={"asOf": "2027-01-01T00:00:00+00:00", "balanceNano": "1", "planOpen": off == "open", "admissionStopped": True, "dispatchStopped": off != "sending"})
+    return N(read=read)
+''')
+    env = {"PYTHONPATH": str(tmp_path), "CONTAINER_APP_JOB_EXECUTION_NAME": "job-1"}
+    code, said = check("stops", **env)
+    assert code == 0 and said == {"check": "keys-stops", "run": "job-1", "pass": True, "asOf": "2027-01-01T00:00:00+00:00", "admissionStopped": True, "dispatchStopped": True, "planOpen": False}
+    for off in ("away", "open", "sending"):
+        assert check("stops", **env, OFF=off)[0] == 1
