@@ -5,8 +5,8 @@ but its pages do not promise it. So each start first takes the one turn, a row i
 write. A start that does not get it ends at once: it reads no message, claims no version and pays for nothing.
 
 - A turn lasts longer than Azure lets a start live, so a start that was killed never shares it. The next one waits it out.
-- A start that ended well gives the turn back at once. One that broke keeps it for five minutes: a fault that comes
-  back every time is tried as often as with the look every five minutes, not every minute.
+- A start that ended well gives the turn back at once. One that broke, or ended with a code other than 0, keeps it for five
+  minutes: a fault that comes back every time is tried as often as with the look every five minutes, not every minute.
 - If the table's answer was lost, the row is read again. Only a row with this start's own number is a turn.
 
 The turn is no permission: every version is claimed, and its money reserved, exactly as before. It lives in a partition of
@@ -23,7 +23,7 @@ import film_versions as fv
 SETTING = "STUDIO_FINISHING_ONE_AT_A_TIME"
 PARTITION, ROW = "finishing-turn-v1", "turn"
 LASTS = fv.LEASE                                 # Azure ends a start at fv.RUN_SECONDS, two minutes earlier
-REST = timedelta(seconds=300)                    # after a start that broke
+REST = timedelta(seconds=300)                    # after a start that broke or failed
 
 
 class TurnUnknown(RuntimeError):
@@ -104,5 +104,5 @@ def one_at_a_time(env, table, say, work, **kw):
     except BaseException:
         turn.give_back(REST)
         raise
-    turn.give_back()
+    turn.give_back(timedelta(0) if code == 0 else REST)
     return code

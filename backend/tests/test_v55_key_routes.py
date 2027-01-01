@@ -1,5 +1,10 @@
 """R205 to R212, R244: the API's addresses for the Fal keys page, with every request and answer held to the gateway's shapes.
 Behind them the real writer, client and key service of test_v55_key_path."""
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "gateway"))               # GitHub's run has only the backend on its path
+
 import json
 import time
 from types import SimpleNamespace
