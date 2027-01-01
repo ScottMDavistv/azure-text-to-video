@@ -675,6 +675,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {holding && <div className="long-video-ledger" aria-label="Build approval">
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
           <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
+          {holding.basis && <details><summary>What this amount rests on</summary><ul>{holding.basis.map(line => <li key={line}>{line}</li>)}</ul></details>}
           {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS.insufficient_capacity} {shortText(account)}</p>}
           {readiness?.keyEnds && approval === 'idle' && <p role="status">{keyEndsText(readiness.keyEnds)}</p>}
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}

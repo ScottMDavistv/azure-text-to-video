@@ -211,7 +211,21 @@ export function readLedgerPreview(value, projectId, quote) {
     // Display only: nano-USD as a whole-cent ceiling (rounded up).
     maxChargeCents: Number((BigInt(value.max_charge_nano) + 9999999n) / 10000000n),
     shotCount: value.shot_count, shotSeconds: value.shot_seconds,
+    ...(value.price_basis === undefined ? {} : { basis: priceBasis(value.price_basis, value.shot_count) }),
   }
+}
+
+// 5.5 (R248): what the maximum rests on, in words. To read only; what is approved is covered by ``confirm``.
+function priceBasis(rows, shots) {
+  const say = v => typeof v === 'string' && v.length > 0 && v.length <= 200
+  const day = v => new Date(v).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' })
+  const dollars = nano => '$' + (Number((BigInt(nano) + 9999999n) / 10000000n) / 100).toFixed(2)
+  if (!Array.isArray(rows) || !rows.length || rows.reduce((n, r) => n + (wholeCount(r?.shots) ? r.shots : NaN), 0) !== shots ||
+      !rows.every(r => [r.endpoint, r.resolution, r.unit, r.usd_per_unit, r.source].every(say) && wholeCount(r.units) && NANO.test(r.estimate_nano) && NANO.test(r.shot_max_nano) &&
+        !Number.isNaN(Date.parse(r.checked_at)) && !Number.isNaN(Date.parse(r.expires_at)))) {
+    throw new Error('The ledger preview did not match this quote. Nothing was approved.')
+  }
+  return rows.map(r => `${r.shots} ${r.shots === 1 ? 'shot' : 'shots'} of ${r.units} ${r.unit}${r.units === 1 ? '' : 's'} in ${r.resolution}, at most ${dollars(r.shot_max_nano)} each. Our price card: $${r.usd_per_unit} a ${r.unit}, checked ${day(r.checked_at)}, valid until ${day(r.expires_at)} (${r.source}). Fal’s own estimate: ${dollars(r.estimate_nano)} a shot. Model: ${r.endpoint}.`)
 }
 
 export function readLedgerApproval(value, projectId, quote) {
