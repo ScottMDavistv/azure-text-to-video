@@ -31,7 +31,7 @@ _WORDS = {'service','route','command','predicate','outcome','read_status','stage
 # Allow only identifiers of known shape; schema fields never include user-prompt text.
 _WORD = re.compile(r'[a-z][a-z0-9_-]{0,70}')
 # R249: every refusal the list below missed, why a send was not authorized, and how a send ended. Fixed words of ours, never Fal's.
-_SEND_REASONS = ['absence_not_proven', 'approval_inactive', 'approval_not_complete', 'billing_mismatch', 'build_not_prepared', 'build_unconfirmed', 'dispatch_stopped', 'fal_refused', 'fence_not_owned',
+_SEND_REASONS = ['absence_not_proven', 'approval_inactive', 'approval_not_complete', 'approval_stored_late', 'approval_time_unknown', 'billing_mismatch', 'build_not_prepared', 'build_unconfirmed', 'dispatch_stopped', 'fal_refused', 'fence_not_owned',
                  'final_exists', 'final_path_invalid', 'not_due', 'not_recoverable', 'not_stalled', 'quote_not_expired',
                  'payload_field_type', 'payload_malformed', 'payload_mismatch', 'payload_unknown_field', 'price_changed', 'price_stale',
                  'send_unconfirmed', 'spec_changed']
