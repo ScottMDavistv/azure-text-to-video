@@ -443,15 +443,16 @@ def payload_digests(quote):
         raise PlanRejected("effective_prompt_too_long") from None
 
 
-def admit_quote(quote, limits, *, bound=False):
+def admit_quote(quote, limits, *, bound=False, offered_terms=False):
     """Today's rules for a quote that is about to lead to paid work: every mint, redo, preview, approval and re-entry.
     Refuses what today's limits, offered lengths, text limits or terms would no longer allow as a new quote.
-    ``bound``: whether quotes with their words and payloads in the digest (v3) are switched on."""
+    ``bound``: whether quotes with their words and payloads in the digest (v3) are switched on. ``offered_terms``: a
+    replacement shot already offered at its own frozen price keeps that price; only today's limits are asked."""
     _checked(limits)
     if quote.pricing_version == _HAPPYWAN_V3:
         if not bound or quote.sound_text != SOUND_SENTENCE.get(quote.sound) or quote.payloads != payload_digests(quote):
             raise PlanRejected("quote_pricing_invalid")
-    elif quote.pricing_version != _current_version(quote.model_id):
+    elif not offered_terms and quote.pricing_version != _current_version(quote.model_id):
         raise PlanRejected("quote_pricing_invalid")        # other words or prices need a new quote and a new approval
     if quote.per_shot:
         _words_unchanged()
