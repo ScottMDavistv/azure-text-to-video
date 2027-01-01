@@ -38,6 +38,7 @@ class Both(World):
         super().__init__(started=started)
         import jwt.api_jwt
         outer = self
+        patch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", RUN["billing"])          # Azure's own name of this run
 
         class Time(datetime):
             @classmethod
