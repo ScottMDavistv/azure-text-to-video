@@ -21,7 +21,12 @@ try:
                 return o.result
             time.sleep(3)
         raise RuntimeError("no answer about " + kind)
-    account, act, fence = read("account"), read("activation"), read("fence")
+    for _ in range(5):                                                # one state: nothing moved between the first and the last read
+        account, act, fence = read("account"), read("activation"), read("fence")
+        if read("account") == account and read("activation") == act and read("fence") == fence:
+            break
+    else:
+        raise RuntimeError("the ledger moves")
     out["account"] = client.account
     out["plan"] = "none" if fence is None else "under way"
     out["activation"] = "none" if act is None else f"{act.get('activationId')} {act.get('state')} {act.get('vaultVersion')}"

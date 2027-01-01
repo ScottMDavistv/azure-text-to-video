@@ -5,7 +5,8 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | File | What |
 |---|---|
 | `Rollout.psm1` | The engine. Knows nothing about one release |
-| `rollout.ps1` | Starts it. The only file that is called |
+| `rollout.ps1` | Starts it |
+| `read_start.ps1` | Reads how every part is now, for the sealing. Only reads |
 | `plans/1-mp4.json` | First part: voice job, API, Studio; then the switches for the one file, the HD voices and the look every minute |
 | `plans/2-ledger-and-jobs.json` | Second part: ledger writer, settlement, balance reader, clip-saving job, rendering job |
 | `plans/3-saved-clips.json` | The library, when it is to be switched on |
@@ -17,16 +18,22 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 ## Before the first run
 1. Images are built, tested and imported; their receipt is reviewed.
 2. What makes something new or gives a right has its own script and approval. It is not part of a plan.
-3. Read, with approval: the present images, the API's present revision, the voice job's JSON, the log workspace's ID. Put them into `values.json`, one file for each plan. No secret belongs there.
-4. `python tools/rollout/seal_plan.py deploy/r55/plans/1-mp4.json values.json 1-mp4.sealed.json --job voice-job.json`. Parts that stay off: `--leave-out <step>`.
+3. Read, with approval: `read_start.ps1 -Plan plans\1-mp4.json -Subscription <id> -Out start-1.json`. It holds every part whole: settings, identity, profile, network, start rule, active revisions, visitors. Put images, addresses and the log workspace's ID into `values.json`, one file for each plan. No secret belongs there.
+4. `python tools/rollout/seal_plan.py deploy/r55/plans/1-mp4.json values.json 1-mp4.sealed.json --start start-1.json`. Parts that stay off: `--leave-out <step>`. Sealing refuses if a new switch is already there, or if a step that stays needs one that is left out and not installed.
 5. ADMIN presses Stop for the voice services and both stops of the ledger are set. The script proves this; it never presses or lifts a stop.
-6. `rollout.ps1 … -CheckOnly`. It changes nothing.
+6. `rollout.ps1 … -CheckOnly`, with its own approval. It changes nothing, but starts two short runs of existing jobs. It shows that the script works there. **It is no proof for an install days later;** the install proves everything again.
+
+**Each plan is read and sealed when its turn comes,** because its start is the end of the one before. So each plan needs its own approval of its hash.
 
 **Order of the plans:** 1, 2, 3, then the keys. In plan 3 `KEYS_ANSWER` is what the API answers a stranger on the keys page: `404 not_found` while it is off, `401 identity_required` once it is on.
 
 ## What it guarantees
-- **One change at a time, each sent once.** A lost answer is looked up. A change that never arrived stops the run; only `-SendAgain <step>` with ADMIN's word sends it a second and last time.
-- **Right before each change:** the ledger is stopped, idle and unchanged, the voice services are stopped and empty (both proven within the last five minutes, counted from the start of the proof), every part is as this run left it, no run of the job is at work, the registry is private, the way back is saved.
+- **It begins only from the approved state,** whole, not only from the approved images.
+- **One change at a time, each sent once.** A lost answer is looked up. A change that never arrived stops the run and is never sent again: what is left becomes a new plan, sealed from a new look, with `--leave-out` for the steps that are done.
+- **New programs and settings are tried first:** a job's new image and settings run once as a check that only reads, before the job itself gets them. A new API revision is checked before it gets visitors.
+- **A replaced revision is proven stopped twice, five minutes apart, before the next step.** Only Studio's old page is proven once, as the last step of its stage: old Studio and new API work side by side.
+- **Azure's list of runs is not simply believed.** Microsoft confirmed in June 2026 that it can hide new runs. It counts only while it shows a run that the script started itself a moment ago.
+- **Right before each change:** the ledger is stopped, idle and unchanged, the voice services are stopped and empty (both proven within the last five minutes, counted from the start of the proof), every part is as this run left it, no run of the job is at work, the registry is private, the way back is saved. The last look at all parts is at most 60 seconds old when the change is sent; if writing the checkpoint took longer, the change is withdrawn and everything is looked at again.
 - **After each change:** exactly the planned settings, the new revision healthy with the right share of visitors, its checks, the ledger again.
 - **A stop** names its cause and the last checkpoint. Going on needs `-Continue <that hash>`; everything that was done is compared with Azure first.
 - **Not kept:** secrets, prompts, keys, whole logs. Evidence holds only the fields that the plan names.
@@ -35,4 +42,4 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 `back-<step>.json` holds each part exactly as it was. Going back is never automatic. It is its own decision and its own plan, because some steps have no safe way back (`v5.5-design.md`, section 4): the ledger writer never goes back, and Studio and API not to plain 5.4.4 once a video with the one file exists.
 
 ## Time
-Measured at 5.4.4 (Dec 31, 2026): 69 minutes for four changes, about 20 check runs one after another. Here the two checks run together, one proof serves the end of a step and the start of the next, and the five quiet minutes of the old API overlap the next step. **The goal of 30 minutes is not proven before the install**; the receipt shows the time of each phase, and apart from it what was waiting for Azure.
+Measured at 5.4.4 (Dec 31, 2026): 69 minutes for four changes, about 20 check runs one after another. Here the two checks run together, and one proof serves the end of a step and the start of the next. Since review V14 the quiet minutes no longer overlap the next step: the first plan has two such pauses, so ten minutes of its time are fixed. **The goal of 30 minutes is not proven before the install and has become harder**; the receipt shows for each phase what was waiting, what were calls to Azure, and what was the script's own time.
