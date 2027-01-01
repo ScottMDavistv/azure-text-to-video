@@ -305,6 +305,10 @@ def _rows(v):
     return type(v) is list and 1 <= len(v) <= MAX_EVIDENCE_ROWS and all(type(r) is dict for r in v)
 
 
+def _facts(v):
+    return type(v) is list and len(v) <= 90 and all(type(f) is list for f in v)      # the ledger checks each one
+
+
 def _bool(v):
     return type(v) is bool
 
@@ -385,6 +389,7 @@ COMMANDS = {
     "collector_claim": ((ROLE_COLLECT,), False, {"expected": N}, {}, False),
     "collector_start": ((ROLE_COLLECT,), False, {"claim": N}, {}, False),
     "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows, "claim": N}, {}, False),
+    "record_coverage": ((ROLE_COLLECT,), False, {"epoch": N, "claim": N, "gen": _int, "read": _obj, "facts": _facts}, {}, False),  # 5.5
     "attest_key_policy": ((ROLE_COLLECT,), False,
                           {"challenge_id": S, "nonce": S, "found": B, "key_list_digest": _sha, "obs_gen": _int},
                           {"team_fp": S, "key_id_fp": _sha, "effective": _obj, "key_ends": _obj}, False),
@@ -611,7 +616,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=F
 
     @app.post("/v1/commands/{name}")
     async def command(name: str, request: Request):
-        if name not in COMMANDS:
+        if name not in COMMANDS or (name == "record_coverage" and ledger.coverage is None):      # off: as a 5.4.4 writer
             return reply(404, {"code": "unknown_command"})
         raw = await request.body()
 
@@ -688,7 +693,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=F
 
     @app.post("/v1/read/{kind}")
     async def read(kind: str, request: Request):
-        if kind not in READ_ROLES:
+        if kind not in READ_ROLES or (kind == "coverage" and ledger.coverage is None):
             return reply(404, {"code": "unknown_read"})
         raw = await request.body()
 
@@ -906,6 +911,7 @@ V3_READS = {
     "build": _keyed(lambda l: l.read_build, "approval_id"),
     "open_challenge": _empty(lambda l: l.read_open_challenge),
     "tag_floor": _empty(lambda l: l.read_tag_floor),
+    "coverage": _empty(lambda l: l.read_coverage),                     # 5.5
     "key_policy": _empty(lambda l: l.read_key_policy),                 # 5.4
 }
 
@@ -923,6 +929,7 @@ READ_ROLES = {
     "pending_finals": (ROLE_ADOPT_LONG,),
     "builds": (ROLE_API,),
     "tag_floor": (ROLE_COLLECT,),
+    "coverage": (ROLE_COLLECT, ROLE_API),
     "key_policy": (ROLE_API,),
     "build": (ROLE_API,),
     "open_challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),

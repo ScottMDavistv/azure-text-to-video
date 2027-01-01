@@ -53,7 +53,9 @@ def build_app():
     ledger = Ledger(table, account=cfg.account, environment=cfg.environment,
                     clock=lambda: datetime.now(timezone.utc), shapes=json.loads(os.environ["LEDGER_SHAPES"]),
                     owner_oids=list(cfg.owner_oids), tag_secret=secret,
-                    cards=price_cards(os.environ["LEDGER_PRICE_CARDS"]) if "LEDGER_PRICE_CARDS" in os.environ else None)
+                    cards=price_cards(os.environ["LEDGER_PRICE_CARDS"]) if "LEDGER_PRICE_CARDS" in os.environ else None,
+                    coverage=os.environ.get("LEDGER_COVERAGE"),        # set but empty is refused, as any other wrong value
+                    residual_accepted=os.environ.get("LEDGER_COVERAGE_RESIDUAL"))      # the terms the read ``coverage`` names; anything else is refused
     init = os.environ.get("LEDGER_INIT_ACCOUNT")
     if init is not None:
         if init != cfg.account:
