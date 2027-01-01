@@ -19,7 +19,7 @@ import re
 import secrets
 
 from studio_owner_gateway import pins, routes
-from . import billing, fal_keys, money, segments, timeline, versions
+from . import billing, fal_keys, money, segments, timeline, versions, work
 from studio_owner_gateway.app import SECURITY_HEADERS, OwnerGateway
 from studio_owner_gateway.config import OwnerBinding, canonical_uuid
 from studio_owner_gateway.tokens import (
@@ -1030,6 +1030,7 @@ class DurableOwnerGateway(OwnerGateway):
         self.film_versions = self.r184_ledger and environ.get("STUDIO_ENABLE_FILM_VERSIONS") == "true"      # 5.4 part 2
         self.segments = self.film_versions and environ.get("STUDIO_ENABLE_SEGMENT_LIBRARY") == "true"               # 5.5 (R220)
         self.fal_keys = self.r184_setup and environ.get("STUDIO_ENABLE_FAL_KEYS") == "true"                # 5.5 (R205)
+        self.work_ids = self.r184_ledger and environ.get("STUDIO_ENABLE_WORK_IDS") == "true"                # 5.5 (R242)
         self.money_apart = self.r184_ledger and environ.get("STUDIO_ENABLE_MONEY_APART") == "true"          # 5.5 (R188)
         self.wake_at_start = environ.get("STUDIO_WAKE_API_AT_START") == "true"                                   # 5.5 (R238)
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
@@ -1053,6 +1054,8 @@ class DurableOwnerGateway(OwnerGateway):
             read_routes += fal_keys.READS
         if self.money_apart:
             read_routes += (money.ROUTE,)
+        if self.work_ids:
+            read_routes += work.READS
         return routes.match(method, path, query, read_routes=read_routes)
 
     def _video_limit(self, route):
@@ -1090,6 +1093,14 @@ class DurableOwnerGateway(OwnerGateway):
                 answer = money.read(await asyncio.to_thread(_response_object, response), self.binding.project_id)
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Amounts unavailable.")
+                return route.name, 502, "upstream-unexpected"
+            await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+            return route.name, 200, "forwarded"
+        if route.name in work.NAMES:                                                                           # 5.5 (R242)
+            try:
+                answer = work.read(route.name, await asyncio.to_thread(_response_object, response), self.binding.project_id)
+            except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+                await self._deny(send, 502, "Work unavailable.")
                 return route.name, 502, "upstream-unexpected"
             await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
             return route.name, 200, "forwarded"
