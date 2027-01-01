@@ -20,7 +20,10 @@ One replacement:
 
 Rows, all in the ledger's one partition, so that every step is one conditional write with the account row:
     keyslot:<purpose>   active, candidate, retiring: {version, keyIdFp, expiresAt, at}, a counter, what was last seen at work
-    keyruns:<purpose>   the runs that have loaded a key and have not said that they are over
+    keyrun:<use>        one row for each loading of a key, kept for good: purpose, version, fingerprint, job, execution, identity, when, and how it ended
+    keyopen:<purpose>:<n>   which of them are not known to be over. Nothing leaves this list by its age or its length
+    keyrunend:<execution>   Azure's own record of a run that ADMIN ended here, kept for good
+    keyhandover         ADMIN's word that the install's receipt shows the end of every older run
     keycheck:<id>, keypermit:<id>, keyuse:<id>, keyhist:<purpose>:<n>, keynotice:<id>, signin:<sign-in id>
     account.keyFence    "" | "write" | "retire" | "proof" | "activate:<version>:<fingerprint>": while it stands, nobody can press Resume
 
@@ -29,9 +32,11 @@ Safe by construction:
 - an unclear write is settled only by finding the permit's mark in the vault. Not finding it proves nothing: it stays
   unclear, and nothing else can be saved, until ADMIN has looked in Azure and ends it with a new sign-in;
 - a proof names one run of one version, is judged by the ledger's own rows, and counts once;
-- every run is written down before it uses a key, and says when it is over. The old version is switched off only after the
-  proof, only while nothing is built, only when no run that loaded it is left, and only the version that the proven one
-  replaced. Once it is replaced no further run can be written down with it. A proven key is never taken back.
+- every run is written down before it uses a key, under Azure's name of this run of the one approved job (``LEDGER_KEY_JOBS``) and
+  under the identity that signed in. Evidence counts only if it names exactly such a row; anything missing proves nothing;
+- a run is over when it says so, or when ADMIN gives Azure's own record of its end. Time alone ends none. The old version is
+  switched off only after the proof, only while nothing is built, only when no run that loaded it is left, and only the version that the
+  proven one replaced. Once it is replaced no further run can be written down with it. A proven key is never taken back.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -57,13 +62,16 @@ PERMIT_LIFE = timedelta(minutes=5)
 SETTLE_AFTER = timedelta(minutes=10)              # an unclear write can still arrive for a while
 CLOSE_AFTER, CLOSE_LOOKS = timedelta(hours=1), 3  # before ADMIN may end an unclear write, and how often it was looked for
 SEEN_LIFE = timedelta(hours=24)                   # how long "seen at work" is said without a new look
-RUN_LIMIT = timedelta(hours=24)                   # a run that never said it is over. Azure itself ends each of these jobs within an hour
-MAX_RUNS = 50
+PAGE = 200                                        # so many open runs in one row of the list; then another row begins
+SKEW = timedelta(minutes=5)                       # between Azure's clock and ours
 RENDER_LIFE = timedelta(days=30)
 MIN_LEFT = {"render": timedelta(days=1), "billing": timedelta(days=7), "requests": timedelta(days=7), "clip": timedelta(days=7)}
 WARN = timedelta(days=14)
 MAX_FAILED = 2
 ID_RE = re.compile(r"[0-9a-f]{32}")
+_JOB_OF = {"render": "render", "billing": "reader", "requests": "reader", "clip": "clip"}
+ENDED = ("Succeeded", "Failed", "Stopped")        # Azure's words for a run that is over. Any other word is not an end
+_FACTS = {"use": "keyUse", "version": "keyVersion", "keyIdFp": "keyIdFp", "execution": "keyExecution", "job": "keyJob", "byOid": "keyOid"}
 NOTICE_RE = re.compile(r"(?:render|billing|requests|clip)-[0-9]{6}|unclear-[0-9a-f]{32}")
 
 
@@ -92,8 +100,9 @@ def _match(pattern, v):
 
 
 class KeyVersions:
-    def __init__(self, ledger):
-        self.l = ledger
+    def __init__(self, ledger, jobs):
+        """``jobs``: the full Azure names of the three approved jobs, {"render", "reader", "clip"} (``ledger_key_writer.key_jobs``)."""
+        self.l, self.jobs = ledger, jobs
 
     # ------------------------------------------------------------------ small helpers
     def _slot(self, purpose):
@@ -234,13 +243,40 @@ class KeyVersions:
             return [self._put(slot, active={**active, "no": reason})]
         return [self._put(slot, active={k: v for k, v in active.items() if k not in ("first", "no")} | {"expiresAt": effective["expiresAt"]})]
 
+    def _adopted(self, purpose=None):
+        """Every job has taken over its version from the ledger, and Fal has confirmed every key that the install wrote down. Without a
+        billing key that works Fal can confirm nothing; then only a new billing key may come before that."""
+        slots, blind = [self._slot(p) for p in PURPOSES], purpose == "billing" and self._slot("billing") is not None and self._billing_gone()
+        return all(s is not None and s.get("adopted") is True and self._part(s, "active").get("vaultRead") is True
+                   and (self._part(s, "active").get("first") is not True or blind) for s in slots)
+
     def _all_adopted(self, purpose):
-        """No key is replaced before every job has taken over its version from the ledger, and Fal has confirmed every key that the
-        install wrote down. Only a billing key that has ended may go first, because without it Fal confirms nothing."""
-        for p in PURPOSES:
-            slot = self._slot(p)
-            _need(slot is not None and slot.get("adopted") is True and self._part(slot, "active").get("vaultRead") is True, "keys_not_adopted")
-            _need(self._part(slot, "active").get("first") is not True or (purpose == "billing" and self._billing_gone()), "keys_not_adopted")
+        """No key is replaced before that, and before ADMIN has said that the install's receipt shows the end of every older run: those
+        never wrote themselves down here."""
+        _need(self._adopted(purpose), "keys_not_adopted")
+        _need(self.l._get("keyhandover") is not None, "keys_not_handed_over")
+
+    def _handover(self, receipt):
+        _need(all(self._slot(p) is not None for p in PURPOSES), "keys_not_started")
+        _need(self._adopted("billing"), "keys_not_adopted")
+        _need(self.l._get("keyhandover") is None, "keys_handed_over")
+        return {"receipt": _fp(receipt), "jobs": dict(self.jobs)}
+
+    def read_handover_preview(self, caller, *, receipt):
+        self.l._role(caller, ROLE_API)
+        values = self._handover(receipt)
+        return {"values": values, "confirm": confirm_hash("keyHandover", self.l.account, self.l.env, ["keyhandover"], values)}
+
+    def hand_over(self, caller, token, *, receipt, sign_in):
+        """Once, after the install's second part. Its script has proven, before it changed each job, that no older run of it was left; its
+        receipt with the result PASS says so. ``receipt``: that file's SHA-256. Kept for good, with what each job had loaded by then."""
+        acct, values = self.l._begin(), self._handover(receipt)
+        uti = self._owner_once(caller, token, "keyHandover", ["keyhandover"], values)
+        once = self._fresh_once(token, sign_in, started_at=None, used="keyHandover")
+        loaded = {p: self._slot(p).get("seenUse") or "" for p in PURPOSES}
+        self.l._finish(acct, uti + once + [self.l._new("keyhandover", receipt=receipt, jobs=_canon_json(self.jobs), loaded=_canon_json(loaded), at=_iso(self._now()), ownerOid=token.oid),
+                                           self.l._audit("keyHandover", caller, receipt=receipt, uti=token.uti)])
+        return {"done": True}
 
     # ------------------------------------------------------------------ the billing key has ended: nothing can look a key up
     def record_refused(self, caller, *, version):
@@ -655,9 +691,10 @@ class KeyVersions:
         return {"entry": ENTRIES[purpose], "version": got["version"], "keyIdFp": got["keyIdFp"],
                 "seen": self._seen(slot, got["version"]) is not None, "checksItself": got.get("itself") is True}
 
-    def _confirmed(self, slot, part):
-        """Really used lately, with the right key in it, and both end dates known from Fal and from the vault."""
-        return self._seen(slot, part["version"]) is not None and part.get("first") is not True and part.get("vaultRead") is True and not part.get("no")
+    def _confirmed(self, slot, purpose, part):
+        """Really used lately by the approved job, with the right key in it, and both end dates known from Fal and from the vault."""
+        return (self._seen(slot, part["version"]) is not None and part.get("first") is not True and part.get("vaultRead") is True and not part.get("no")
+                and (slot.get("seenUse") or "") != "" and self._facts_of(purpose, slot["seenUse"], part) is not None)
 
     # ------------------------------------------------------------------ R211, R244: what was really loaded, and the proof
     def _seen(self, slot, version):
@@ -665,16 +702,17 @@ class KeyVersions:
         at = slot.get("seenAt") if slot.get("seenVersion") == version else None
         return at if at and self._now() - _utc(at) <= SEEN_LIFE else None
 
-    def begin_use(self, caller, *, purpose, version, key_id_fp, proof, vault_end=None, execution=None):
+    def begin_use(self, caller, *, purpose, version, key_id_fp, proof, execution, vault_end=None):
         """A job has read this version from the vault and worked out which key it holds. Another key than the ledger's own record
         stops the job, and Studio shows it. For a new key this opens the one named proof run; a run that was opened before and
-        never reported is over and says nothing. Each run is written down before it uses the key, in both cases, and
-        ``end_use`` takes it off again. ``vault_end``: the end date that the vault itself gave together with the key."""
+        never reported says nothing. Each run is written down before it uses the key, in every case, also a render key that is only
+        loaded to be attested; ``end_use`` says that it is over. ``execution``: Azure's name of this run, which has to be one of the
+        approved job. ``vault_end``: the end date that the vault itself gave together with the key."""
         _purpose(purpose)
         self.l._role(caller, _USER[purpose])
         _match(VERSION_RE, version), _fp(key_id_fp)
-        _need(type(proof) is bool and not (proof and purpose == "render"))
-        _need(execution is None or (type(execution) is str and 0 < len(execution) <= 200))
+        _need(type(proof) is bool)
+        _need(self._run_of(purpose, execution), "key_job_unknown")
         if vault_end is not None:
             try:
                 vault_end = _iso(_utc(vault_end))
@@ -683,103 +721,210 @@ class KeyVersions:
         acct = self.l._begin()
         slot = self._slot(purpose)
         _need(slot is not None, "keys_not_started")
-        want = self._part(slot, "candidate") if proof else self._in_use(purpose, slot, self.l._activation(acct))
+        attest = proof and purpose == "render"
+        want = (self.read_version(caller, purpose="render", use="proof") if attest else
+                self._part(slot, "candidate") if proof else self._in_use(purpose, slot, self.l._activation(acct)))
         _need(want is not None and want["version"] == version, "key_version_changed")
         if not hmac.compare_digest(want["keyIdFp"], key_id_fp):
             self.l._finish(acct, [self._put(slot, wrongVersion=version), self.l._audit("keyWrong", caller, purpose=purpose, version=version)])
             return {"state": "wrong_key", "useId": None}
-        seen = dict(seenVersion=version, seenAt=_iso(self._now()), **({"wrongVersion": ""} if slot.get("wrongVersion") == version else {}))
-        seen |= dict(seenBy=caller.oid, seenExecution=execution or "")
+        uid, now = secrets.token_hex(16), _iso(self._now())
+        mine = purpose in _ONE_RUN
+        claim, epoch = (str(acct.get("collectorClaim", "0")), int(acct.get("collectorEpoch", 0))) if mine else ("", 0)
+        run = [self.l._new("keyrun:" + uid, purpose=purpose, version=version, keyIdFp=key_id_fp, job=self._job(purpose), execution=execution,
+                           byOid=caller.oid, at=now, claim=claim, epoch=epoch, lane="", state="open", endedAt=""),
+               *self._open_ops(purpose, {uid: [version, claim]})]
+        if attest:                                       # only to be attested: nothing is sent with it, and it is not "at work"
+            self.l._finish(acct, run)
+            return {"state": "right_key", "useId": uid}
+        seen = dict(seenVersion=version, seenAt=now, seenBy=caller.oid, seenExecution=execution, seenUse=uid,
+                    **({"wrongVersion": ""} if slot.get("wrongVersion") == version else {}))
         if vault_end is not None:                        # both dates are kept, each from the one who knows it; the earlier counts
             name = "candidate" if self._part(slot, "candidate") == want else "active"
             seen[name] = {**want, "vaultEnd": vault_end, "vaultRead": True}
             seen["adopted"] = True
-        uid = secrets.token_hex(16)
-        run = self._run_ops(purpose, {uid: {"version": version, "keyIdFp": key_id_fp, "at": seen["seenAt"], "byOid": caller.oid, "execution": execution or "",
-                                            "claim": str(acct.get("collectorClaim", "0")) if purpose in _ONE_RUN else ""}})
         if not proof:
             self.l._finish(acct, [self._put(slot, **seen), *run])
             return {"state": "right_key", "useId": uid}
         self.l._finish(acct, [*run, self._put(slot, proofId=uid, **seen), self.l._audit("keyProofOpen", caller, purpose=purpose, version=version),
-                              self.l._new("keyuse:" + uid, purpose=purpose, version=version, keyIdFp=key_id_fp, at=seen["seenAt"],
-                                          byOid=caller.oid, state="open", claim=str(acct.get("collectorClaim", "0")) if purpose != "clip" else "",
-                                          epoch=int(acct.get("collectorEpoch", 0)) if purpose != "clip" else 0, execution=execution or "")])
+                              self.l._new("keyuse:" + uid, purpose=purpose, version=version, keyIdFp=key_id_fp, at=now,
+                                          byOid=caller.oid, state="open", claim=claim, epoch=epoch)])
         return {"state": "right_key", "useId": uid}
 
-    def _runs(self, purpose):
-        row = self.l._get("keyruns:" + purpose)
-        return row, json.loads(row["runs"]) if row is not None else {}
+    # ------------------------------------------------------------------ the runs: whose, and when they are over
+    def _job(self, purpose):
+        return self.jobs[_JOB_OF[purpose]]
 
-    def _run_ops(self, purpose, new=None, over=()):
-        row, runs = self._runs(purpose)
-        runs = {u: r for u, r in runs.items() if u not in over and self._now() - _utc(r["at"]) <= RUN_LIMIT} | (new or {})
-        lost = (row or {}).get("lostUntil") or ""
-        if len(runs) > MAX_RUNS:                         # many runs died: the oldest is forgotten, and nothing is switched off for a day
-            runs.pop(min(runs, key=lambda u: runs[u]["at"]))
-            lost = _iso(self._now() + RUN_LIMIT)
-        new_row = dict(runs=json.dumps(runs), lostUntil=lost)
-        return [self.l._new("keyruns:" + purpose, **new_row) if row is None else self.l._upd(row, **new_row)]
+    def _run_of(self, purpose, execution):
+        """Azure names each run after its job, with a short ending of its own."""
+        name = self._job(purpose).rsplit("/", 1)[1]
+        return type(execution) is str and re.fullmatch(re.escape(name) + r"-[a-z0-9]{1,20}", execution) is not None
+
+    def _facts_of(self, purpose, uid, part=None):
+        """The six facts of one use, from its own lasting row: whole, of the approved job, and, if asked, of exactly this key. Else None."""
+        row = self.l._get("keyrun:" + uid) if type(uid) is str and ID_RE.fullmatch(uid) else None
+        if row is None or row["purpose"] != purpose or row["job"] != self._job(purpose) or not self._run_of(purpose, row["execution"]) or not row["byOid"]:
+            return None
+        if part is not None and (row["version"], row["keyIdFp"]) != (part["version"], part["keyIdFp"]):
+            return None
+        return {"use": uid, **{k: row[k] for k in _FACTS if k != "use"}}
+
+    def _named(self, purpose, row, part):
+        """A row of the ledger that names, in its own columns, one whole use of exactly this key; then that use's facts."""
+        facts = self._facts_of(purpose, (row or {}).get("keyUse"), part)
+        return facts if facts is not None and {k: row.get(c) for k, c in _FACTS.items()} == facts else None
+
+    def _open(self, purpose):
+        return {u: v for row in self.l._rows(f"keyopen:{purpose}:") for u, v in json.loads(row["runs"]).items()}
+
+    def _open_ops(self, purpose, new=None, over=(), tags=None):
+        """The list of open runs after this commit. A use leaves it only by name."""
+        ops, todo, pages = [], dict(new or {}), self.l._rows(f"keyopen:{purpose}:")
+        for row in pages:
+            was = json.loads(row["runs"])
+            runs = {u: [v[0], (tags or {}).get(u, v[1])] for u, v in was.items() if u not in over}
+            if todo and len(runs) < PAGE:
+                runs, todo = runs | todo, {}
+            if runs != was:
+                ops.append(self.l._upd(row, runs=json.dumps(runs)))
+        if todo:
+            ops.append(self.l._new(f"keyopen:{purpose}:{len(pages):06d}", runs=json.dumps(todo)))
+        return ops
 
     def _held_by_runs(self, purpose, version):
-        """Runs that loaded this version and have not said that they are over. One that never will is over when Azure has ended it."""
-        row, runs = self._runs(purpose)
-        if row is not None and row["lostUntil"] and self._now() < _utc(row["lostUntil"]):
-            return ["unknown"]
-        return [u for u, r in runs.items() if r["version"] == version and self._now() - _utc(r["at"]) <= RUN_LIMIT]
+        """Runs that loaded this version and are not known to be over. However old they are, each of them holds it."""
+        return [u for u, v in self._open(purpose).items() if v[0] == version]
+
+    def _still(self, purpose, uid, caller):
+        """This caller's own use, and still open."""
+        row = self.l._get("keyrun:" + _match(ID_RE, uid))
+        _need(row is not None and row["purpose"] == purpose and row["byOid"] == caller.oid and row["state"] == "open", "key_version_changed")
+        return row
 
     def end_use(self, caller, *, use_ids):
-        """These runs hold no key any more. Said again, it changes nothing."""
+        """These runs hold no key any more. Said again, or after ADMIN has ended them, it changes nothing."""
         self.l._role(caller, *set(_USER.values()))
         _need(type(use_ids) is list and 1 <= len(use_ids) <= 10 and all(type(u) is str and ID_RE.fullmatch(u) for u in use_ids))
-        acct, ops = self.l._begin(), []
-        for p in PURPOSES:
-            mine = [u for u, r in self._runs(p)[1].items() if u in use_ids and r["byOid"] == caller.oid] if _USER[p] == caller.role else []
-            ops += self._run_ops(p, over=mine) if mine else []
-        if ops:
-            self.l._finish(acct, ops)
+        acct = self.l._begin()
+        rows = [r for r in (self.l._get("keyrun:" + u) for u in set(use_ids)) if r is not None and r["state"] == "open"
+                and r["byOid"] == caller.oid and _USER[r["purpose"]] == caller.role]
+        if rows:
+            self.l._finish(acct, self._close(rows, "over"))
         return {"ended": True}
 
+    def _close(self, rows, state):
+        gone = {r["RowKey"][7:] for r in rows}
+        return [*(self.l._upd(r, state=state, endedAt=_iso(self._now())) for r in rows),
+                *(op for p in sorted({r["purpose"] for r in rows}) for op in self._open_ops(p, over=gone))]
+
+    def bind_lane(self, caller, *, use_id):
+        """The rendering job, once it holds the lane: this is the key that its sends will use. Only the holder of the lane can say it."""
+        acct = self.l._begin()
+        lane = self.l._lane_held(caller, "long-video")["executionId"]
+        row = self._still("render", use_id, caller)
+        _need(row["lane"] in ("", lane), "key_version_changed")
+        if not row["lane"]:
+            self.l._finish(acct, [self.l._upd(row, lane=lane), *self._open_ops("render", tags={use_id: lane})])
+        return {"bound": True}
+
+    def sending(self, caller, version, key_id_fp):
+        """For ``mark_sending``: which use of the key this send belongs to. Once the rendering job works with the ledger's versions, a send
+        that names none is refused, and nothing goes out. Before that, as in 5.4.4, it names none."""
+        slot = self._slot("render")
+        if slot is None or slot.get("adopted") is not True:
+            return {}
+        mine = [u for u, v in self._open("render").items() if v[1] and v[1] == caller.execution_id]
+        facts = self._facts_of("render", mine[0], {"version": version, "keyIdFp": key_id_fp}) if len(mine) == 1 else None
+        _need(facts is not None and facts["byOid"] == caller.oid, "key_job_unknown")
+        return {c: facts[k] for k, c in _FACTS.items()}
+
+    # ------------------------------------------------------------------ a run that never said it is over: ADMIN gives Azure's record
+    def _ended_runs(self, record):
+        """``record``: what Azure itself says about one run: {"id", "name", "status", "startTime", "endTime"}. It has to be a run of an
+        approved job that is still open here, and really over. Gives the clean record and the uses that it ends."""
+        _need(type(record) is dict and set(record) == {"id", "name", "status", "startTime", "endTime"}
+              and all(type(v) is str and 0 < len(v) <= 400 for v in record.values()), "key_run_record")
+        job = next((j for j in self.jobs.values() if record["id"].lower() == f"{j}/executions/{record['name']}".lower()), None)
+        _need(job is not None, "key_run_other")
+        _need(record["status"] in ENDED, "key_run_not_over")
+        try:
+            start, end = _utc(record["startTime"]), _utc(record["endTime"])
+        except (TypeError, ValueError):
+            _refuse("key_run_record")
+        rows = [r for p in PURPOSES if self._job(p) == job for u in self._open(p) if (r := self.l._get("keyrun:" + u))["execution"] == record["name"]]
+        _need(rows, "key_run_other")
+        _need(all(start - SKEW <= _utc(r["at"]) <= end + SKEW for r in rows) and start <= end <= self._now() + SKEW, "key_run_record")
+        return {**record, "id": f"{job}/executions/{record['name']}", "startTime": _iso(start), "endTime": _iso(end)}, rows
+
+    def read_run_end_preview(self, caller, *, record):
+        self.l._role(caller, ROLE_API)
+        clean, rows = self._ended_runs(record)
+        values = {"record": clean, "uses": sorted(r["RowKey"][7:] for r in rows)}
+        return {"values": values, "confirm": confirm_hash("keyRunEnd", self.l.account, self.l.env, ["keyrunend:" + clean["name"]], values)}
+
+    def end_run(self, caller, token, *, record, sign_in):
+        """ADMIN has looked at exactly this run in Azure, and it is over. His sign-in and Azure's record stay here for good."""
+        acct = self.l._begin()
+        values = self.read_run_end_preview(caller, record=record)["values"]
+        clean, rows = self._ended_runs(record)
+        uti = self._owner_once(caller, token, "keyRunEnd", ["keyrunend:" + clean["name"]], values)
+        once = self._fresh_once(token, sign_in, started_at=None, used="keyRunEnd")
+        text, name = _canon_json(clean), "keyrunend:" + clean["name"]
+        prior = self.l._get(name)                        # the same run had loaded another key as well: both words are kept
+        row = (self.l._new(name, record=text, digest=sha256(text.encode()).hexdigest(), uses=json.dumps(values["uses"]), ownerOid=token.oid, at=_iso(self._now())) if prior is None
+               else self.l._upd(prior, uses=json.dumps(sorted({*json.loads(prior["uses"]), *values["uses"]}))))
+        self.l._finish(acct, uti + once + [row, *self._close(rows, "ended_by_admin"), self.l._audit("keyRunEnd", caller, execution=clean["name"], status=clean["status"], uti=token.uti)])
+        return {"state": "over"}
+
     def stamp(self, caller, claim):
-        """For the ledger's own evidence rows, in the same write: which key, version and use the run that publishes them has loaded.
-        The claim belongs to one run alone, and that run was written down with it."""
-        uses = {p: {"use": u, "version": r["version"], "keyIdFp": r["keyIdFp"], "execution": r["execution"]} for p in _ONE_RUN
-                for u, r in self._runs(p)[1].items() if r["claim"] == str(int(claim)) and r["byOid"] == caller.oid}
+        """R211: for a row of the balance reader: which loaded keys its run uses, each with the six facts of its use. Worked out here from
+        the run's own claim, never taken from the run. One use for each key, or none is named."""
+        uses = {}
+        for p in _ONE_RUN:
+            mine = [u for u, v in self._open(p).items() if v[1] == str(int(claim))]
+            facts = self._facts_of(p, mine[-1]) if mine else None        # a key that checked itself has loaded twice: the later use is the run's
+            if facts is not None and facts["byOid"] == caller.oid:
+                uses[p] = facts
         return {"keyUses": _canon_json(uses)} if uses else {}
 
     def record_archive(self, caller, *, use_id, bind_id, blob_key, blob_etag, size_bytes, sha256):
-        """The ledger's own record of a saved clip, together with the key that fetched it: this run's use, version and fingerprint."""
+        """The ledger's own record of a saved clip, together with the six facts of the key use that fetched it."""
         self.l._role(caller, ROLE_ADOPT_LONG)
-        run = self._runs("clip")[1].get(_match(ID_RE, use_id))
-        _need(run is not None and run["byOid"] == caller.oid, "key_version_changed")
-        return self.l.record_archive(caller, bind_id=bind_id, blob_key=blob_key, blob_etag=blob_etag, size_bytes=size_bytes, sha256_hex=sha256, key_use={"keyUse": use_id, "keyVersion": run["version"], "keyIdFp": run["keyIdFp"], "keyExecution": run["execution"]})
+        self._still("clip", use_id, caller)
+        facts = self._facts_of("clip", use_id)
+        _need(facts is not None, "key_job_unknown")
+        return self.l.record_archive(caller, bind_id=bind_id, blob_key=blob_key, blob_etag=blob_etag, size_bytes=size_bytes, sha256_hex=sha256, key_use={c: facts[k] for k, c in _FACTS.items()})
 
     def _evidence(self, acct, use, item):
         """The ledger's own row that shows what this run did, or "". Never the job's word alone."""
-        after = _utc(use["at"])
+        after, part = _utc(use["at"]), {"version": use["version"], "keyIdFp": use["keyIdFp"]}
+        mine = self._facts_of(use["purpose"], use["RowKey"][7:], part)
+        if mine is None:
+            return ""
         if use["purpose"] == "clip":
             row = self.l._get("archive:" + item) if type(item) is str and 0 < len(item) <= 200 else None
-            mine = {"keyUse": use["RowKey"][7:], "keyVersion": use["version"], "keyIdFp": use["keyIdFp"], "keyExecution": use["execution"]}
-            return row["RowKey"] if row is not None and _utc(row["committedAt"]) >= after and {k: row.get(k) for k in mine} == mine else ""
+            return row["RowKey"] if row is not None and _utc(row["committedAt"]) >= after and self._named("clip", row, part) == mine else ""
         epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
         if (str(acct.get("collectorClaim", "0")), epoch) != (use["claim"], int(use["epoch"])):
             return ""                                    # another run has taken over since this one loaded the key
-        mine = {"use": use["RowKey"][7:], "version": use["version"], "keyIdFp": use["keyIdFp"], "execution": use["execution"]}
-        tick = self._whole_run(acct, epoch, gen, use["purpose"], mine)                                       # written by this very use
-        whole = tick is not None and tick.get("claim") == str(acct.get("collectorClaim", "0")) and bool(tick.get("committedAt")) and _utc(tick["committedAt"]) >= after
+        tick, facts = self._whole_run(epoch, gen, use["purpose"], part)
+        whole = tick is not None and facts == mine and tick.get("claim") == use["claim"] and bool(tick.get("committedAt")) and _utc(tick["committedAt"]) >= after
         return tick["RowKey"] if whole else ""
 
-    def _whole_run(self, acct, epoch, gen, purpose, mine):
-        """The last row of one run of the balance reader that read everything with this key, or None. The request list counts as read by
+    def _whole_run(self, epoch, gen, purpose, part):
+        """(the last row of one run of the balance reader that read everything with this key, the facts of that use), or two times None. The request list counts as read by
         the run's own list, or by the lasting record's receipt of that run (R246), which is written only after a whole read."""
         tick, obs = self.l._get(f"ev:tick:d-{epoch}-g{gen}"), self.l._get(f"ev:obs:e{epoch:010d}-g{gen:012d}")
         if None in (tick, obs) or obs.get("ok") is not True or tick.get("tagsRead") is not True or (tick.get("accountFp"), tick.get("env")) != (self.l.account, self.l.env):
-            return None
+            return None, None
         rec, receipt = self.l._get(f"ev:recon:r-{epoch}-g{gen}"), getattr(self.l, "_receipt", None)
         rows = [tick, obs, rec] if rec is not None and rec.get("readStatus") == "read" else [tick, obs]
-        if len(rows) == 2 and (receipt is None or not tick.get("claim") or (receipt(acct, obs, epoch, gen) or {}).get("claim") != tick["claim"]):
-            return None                                      # a claim belongs to one run alone, so the receipt is this run's own
-        used = [json.loads(r.get("keyUses") or "{}").get(purpose) or {} for r in rows]
-        return tick if all({k: u.get(k) for k in mine} == mine for u in used) else None
+        if len(rows) == 2 and (receipt is None or not tick.get("claim") or (receipt(self.l._begin(), obs, epoch, gen) or {}).get("claim") != tick["claim"]):
+            return None, None                                      # a claim belongs to one run alone, so the receipt is this run's own
+        used = [json.loads(r.get("keyUses") or "{}").get(purpose) for r in rows]
+        facts = self._facts_of(purpose, (used[0] or {}).get("use"), part)
+        good = facts is not None and all(u == facts for u in used) and tick.get("claim") == self.l._get("keyrun:" + facts["use"])["claim"]
+        return (tick, facts) if good else (None, None)
 
     def _promote(self, slot):
         return self._put(slot, active=self._part(slot, "candidate"), candidate=None, retiring=self._part(slot, "active"), failed=0, proofId="")
@@ -812,8 +957,9 @@ class KeyVersions:
         return {"state": state}
 
     def _paid_shot(self, att, part):
-        """The saved clip of this attempt, if Fal took it with exactly this key, it is saved, and the charge of that very request is there."""
-        if (att.get("vaultVersion"), att.get("keyIdFp"), att["state"]) != (part["version"], part["keyIdFp"], SUBMITTED):
+        """The saved clip of this attempt, if Fal took it with exactly this key in a run that wrote itself down, it is saved, and the charge
+        of that very request is there."""
+        if (att.get("vaultVersion"), att.get("keyIdFp"), att["state"]) != (part["version"], part["keyIdFp"], SUBMITTED) or self._named("render", att, part) is None:
             return None
         item, bind, clip = (self.l._get(k + att["item"]) for k in ("", "bind:", "archive:"))
         good = (item is not None and item.get("lane") == "long-video" and item["state"] == FINAL and item.get("conflict") is not True
@@ -843,23 +989,25 @@ class KeyVersions:
     def read_worked(self, caller, *, purpose):
         """For the rollout and for R258: does the job that asks really use this key, and when did the key last really work? Only from the
         ledger's own rows: billing and requests from the last whole run (of the newest ten), the clip key from a saved clip, the render key from a shot that
-        Fal took, that was saved and billed. None: no such row, so it is not known."""
+        Fal took, that was saved and billed. Each such row names one whole use of the key, and its six facts come with it. None: no such
+        row, so it is not known."""
         _purpose(purpose)
         self.l._role(caller, _USER[purpose])
         acct, slot = self.l._begin(), self._slot(purpose)
         _need(slot is not None, "keys_not_started")
         part = self._in_use(purpose, slot, self.l._activation(acct))
-        mine = {"version": part["version"], "keyIdFp": part["keyIdFp"]}
         if purpose in _ONE_RUN:
             epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
-            runs = (self._whole_run(acct, epoch, g, purpose, mine) for g in range(gen, max(0, gen - _LOOK_BACK), -1))
-            at = [t["committedAt"] for t in [next((r for r in runs if r is not None), None)] if t]
+            runs = (self._whole_run(epoch, g, purpose, part) for g in range(gen, max(0, gen - _LOOK_BACK), -1))
+            tick, facts = next((r for r in runs if r[0] is not None), (None, None))
+            shown = [(tick["committedAt"], tick["RowKey"], facts)] if tick else []
         elif purpose == "clip":
-            at = [r["committedAt"] for r in self.l._rows("archive:") if (r.get("keyVersion"), r.get("keyIdFp")) == (part["version"], part["keyIdFp"])]
+            shown = [(r["committedAt"], r["RowKey"], facts) for r in self.l._rows("archive:") if (facts := self._named("clip", r, part)) is not None]
         else:
-            at = [c["committedAt"] for c in (self._paid_shot(a, part) for a in self.l._rows("attempt:")) if c]
-        return {"version": part["version"], "confirmed": self._confirmed(slot, part) and slot.get("seenBy") == caller.oid,
-                "execution": slot.get("seenExecution") or None, "workedAt": max(at, key=_utc) if at else None}
+            shown = [(c["committedAt"], a["RowKey"], self._named("render", a, part)) for a in self.l._rows("attempt:") if (c := self._paid_shot(a, part))]
+        at, row, facts = max(shown, key=lambda x: _utc(x[0])) if shown else (None, None, {})
+        return {"version": part["version"], "keyIdFp": part["keyIdFp"], "confirmed": self._confirmed(slot, purpose, part) and slot.get("seenBy") == caller.oid,
+                "seenExecution": slot.get("seenExecution") or None, "workedAt": at, "evidence": row, **{k: facts.get(k) for k in ("use", "execution", "job")}, "identity": facts.get("byOid")}
 
     def read_stop_state(self, caller):
         """For R258: is everything stopped, is nothing open, and is it still the same stop as at the last look?"""
@@ -971,8 +1119,8 @@ class KeyVersions:
         for p in PURPOSES:
             slot = self._slot(p)
             if slot is None:
-                return {"started": False, "keys": [], "idle": None, "sendingStopped": None, "endsFirst": None, "unclear": None}
-            active, cand = self._part(slot, "active"), self._part(slot, "candidate")
+                return {"started": False, "keys": [], "idle": None, "sendingStopped": None, "endsFirst": None, "unclear": None, "handedOver": None}
+            cand = self._part(slot, "candidate")
             used = self._in_use(p, slot, act)
             new_in_use = cand is not None and used["version"] == cand["version"]
             left = _utc(self._usable_until(used)) - now
@@ -980,10 +1128,10 @@ class KeyVersions:
             # an activation says what may be used, not that it is: only a run that loaded the key in the last 24 hours says that
             seen = self._seen(slot, used["version"])
             state = ((("proving" if seen else "activated") if new_in_use else "waiting_for_activation" if p == "render" else "waiting_for_first_run") if cand else
-                     "wrong_key" if slot.get("wrongVersion") == used["version"] else "not_confirmed" if used.get("no") else "can_return" if p == "render" and may_return else "ended" if left <= timedelta(0) else "in_use" if self._confirmed(slot, used) else "recorded")
+                     "wrong_key" if slot.get("wrongVersion") == used["version"] else "not_confirmed" if used.get("no") else "can_return" if p == "render" and may_return else "ended" if left <= timedelta(0) else "in_use" if self._confirmed(slot, p, used) else "recorded")
             keys.append({"purpose": p, "version": used["version"], "program": self._program(act) if p == "render" else None, "expiresAt": used["expiresAt"], "usableUntil": self._usable_until(used), "daysLeft": max(left.days, 0), "warn": left <= WARN,
                          "state": state, "seenAt": seen, "checksItself": p == "billing" and self._billing_gone(), "refusedWhy": slot.get("refusedWhy") or None,
-                         "failedRuns": int(slot.get("failed", 0)), "oldStillOn": slot.get("retiring") not in (None, ""),
+                         "failedRuns": int(slot.get("failed", 0)), "oldStillOn": slot.get("retiring") not in (None, ""), "heldBy": self._holding(p, slot),
                          "candidateVersion": cand["version"] if cand and not new_in_use else None,
                          "endOldInFalSince": slot.get("lastOffAt") or None,        # the reminder: ADMIN ends the old key in Fal
                          "replacedAt": hist["savedAt"] if hist else None, "savedBy": self._shown(hist["byOid"]) if hist else None,
@@ -991,7 +1139,14 @@ class KeyVersions:
                          and latest["state"] == "passed" and latest["recheck"] is True else None})
         return {"started": True, "keys": keys, "idle": self.l._idle(acct),
                 "sendingStopped": acct.get("dispatchStopped") is True and acct.get("admissionStopped") is True,
-                "endsFirst": min((k["usableUntil"] for k in keys), key=_utc), "unclear": self._shown_write(acct)}
+                "endsFirst": min((k["usableUntil"] for k in keys), key=_utc), "unclear": self._shown_write(acct),
+                "handedOver": self.l._get("keyhandover") is not None if self._adopted("billing") else None}
+
+    def _holding(self, purpose, slot):
+        """The runs, oldest first, that keep the old version on: Azure's names of the job and of the run, and when it loaded the key."""
+        old = self._part(slot, "retiring")
+        rows = [self.l._get("keyrun:" + u) for u in (self._held_by_runs(purpose, old["version"])[:10] if old else ())]
+        return sorted(({"job": r["job"], "execution": r["execution"], "since": r["at"]} for r in rows), key=lambda x: x["since"])
 
     def _shown(self, oid):
         """Who saved it, without naming a person: the role, and the end of the account's ID."""
@@ -1010,5 +1165,6 @@ METHODS = {
     "record_key_unclear": "record_unclear", "record_key_switched": "record_switched", "settle_key_save": "settle_unclear",
     "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_start_values": "read_start_preview", "key_status": "read_status", "key_check": "read_check",
     "key_permit_values": "read_permit_preview", "key_discard_values": "read_discard_preview", "key_close_values": "read_close_preview",
-    "key_close": "close_unclear", "key_use_begin": "begin_use", "key_use_end": "end_use", "key_record_archive": "record_archive", "key_notices": "read_notices", "record_key_notice": "record_notice", "key_open_check": "read_open_check", "key_permit": "read_permit",
+    "key_close": "close_unclear", "key_use_begin": "begin_use", "key_use_end": "end_use", "key_record_archive": "record_archive", "key_use_lane": "bind_lane", "key_run_end": "end_run", "key_run_end_values": "read_run_end_preview",
+    "key_handover": "hand_over", "key_handover_values": "read_handover_preview", "key_notices": "read_notices", "record_key_notice": "record_notice", "key_open_check": "read_open_check", "key_permit": "read_permit",
     "key_switch_off": "read_switch_off", "key_unclear": "read_unclear", "key_version": "read_version", "key_worked": "read_worked", "key_stop_state": "read_stop_state"}

@@ -27,7 +27,7 @@ from azure.identity import ManagedIdentityCredential
 
 from fal_capacity_ledger import Ledger, price_cards
 from ledger_key_names import ROLE_KEYS
-from ledger_key_writer import switched_on
+from ledger_key_writer import key_jobs, switched_on
 from ledger_writer_service import CachedJwks, WriterConfig, create_app
 
 
@@ -60,7 +60,7 @@ def build_app():
             raise RuntimeError("LEDGER_INIT_ACCOUNT does not name this writer's account")
         print(json.dumps({"ledger": "init-account", "account": cfg.account, "result": ledger.ensure_account()}),
               flush=True)
-    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url), key_versions=keys)
+    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url), key_versions=key_jobs(os.environ) if keys else False)
     diag.startup("writer", started, started_at, stage="initialized")
     return app
 

@@ -3,13 +3,16 @@
 
 The same rules as for the writer's other commands, with the writer's own functions: an app token with exactly one role, this
 ledger's account and environment, strict arguments, ADMIN's token where it is needed, fixed refusals, nothing echoed."""
+import json
+import re
+
 import r184_observability as diag
 from azure.core.exceptions import AzureError
 from fal_capacity_ledger import LedgerAmbiguous, LedgerConflict, LedgerRefused
 from fastapi import Request
 
 import ledger_wire_schema as wire
-from ledger_key_names import KEY_COMMANDS, KEY_READS, NEEDS_NEW_SIGN_IN
+from ledger_key_names import KEY_COMMANDS, KEY_READS, NEEDS_NEW_SIGN_IN, WITH_LANE
 from ledger_key_versions import METHODS, KeyVersions
 
 SWITCH = "LEDGER_KEY_VERSIONS"
@@ -21,6 +24,21 @@ def switched_on(env):
     if value not in ("0", "1"):
         raise RuntimeError(SWITCH + " must be 0 or 1")
     return value == "1"
+
+
+_JOB = re.compile(r"/subscriptions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.App/jobs/[a-z][a-z0-9-]{0,30}[a-z0-9]")
+
+
+def key_jobs(env):
+    """``LEDGER_KEY_JOBS``: the full Azure names of the three approved jobs. Only their runs may use a key. Anything else stops the start."""
+    try:
+        jobs = json.loads(env.get("LEDGER_KEY_JOBS", ""))
+    except ValueError:
+        jobs = None
+    if type(jobs) is not dict or set(jobs) != {"render", "reader", "clip"} or not all(type(j) is str and _JOB.fullmatch(j) for j in jobs.values()) \
+            or len({j.lower() for j in jobs.values()}) != 3:
+        raise RuntimeError("LEDGER_KEY_JOBS must name the three jobs")
+    return jobs
 
 
 def _arguments(body, required, optional, bad):
@@ -60,12 +78,13 @@ def _logged(name, call):
         diag.REPLAYED.reset(replay)
 
 
-def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply):
+def attach(app, ledger, cfg, jwks, *, jobs, svc, bearer, this_ledger, off_loop, reply):
     """Before the writer's general routes, so that only these exact names are answered here."""
-    keys = KeyVersions(ledger)
+    keys = KeyVersions(ledger, jobs)
     ledger.read_keys_end = keys.read_keys_end
     ledger._key_may_return = keys.may_return
     ledger._key_stamp = keys.stamp
+    ledger._key_sending = keys.sending
     ledger.bind_sends = True                       # from now on each send names the key it uses
 
     def add(path, name, roles, owner, required, optional):
@@ -79,7 +98,13 @@ def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply)
                 if caller.role not in roles:
                     raise svc.PermissionDenied("role")
                 this_ledger(request)
-                args = _arguments(svc._parse(raw), required, optional, svc.BadRequest)
+                body = svc._parse(raw)
+                if name in WITH_LANE:
+                    lane = body.pop("execution_id", None) if type(body) is dict else None
+                    if not (type(lane) is str and 1 <= len(lane) <= 64):
+                        raise svc.BadRequest("execution_id")
+                    caller.execution_id = lane
+                args = _arguments(body, required, optional, svc.BadRequest)
                 if not owner:
                     call = lambda: method(caller, **args)                                            # noqa: E731
                     return reply(200, {"result": _logged(name, call) if name in KEY_COMMANDS else call()})

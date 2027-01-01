@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { KEYS, PURPOSES, WORDS, activate, createPaste, mayTryAgain, stateWords, waitForCheck } from './falKeys.mjs'
 import type { FalKey, FalKeysApi, FalKeysStatus, KeyPurpose, KeysStart, Paste } from './falKeys.mjs'
 import { checkDone, confirmChecked, previewChecked, runCheck } from './ledgerResume.mjs'
+import FalKeysAzure from './FalKeysAzure'
 import './StudioPages.css'
 import './FalKeys.css'
 
@@ -172,7 +173,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
   const keys = new Map(status?.keys.map(k => [k.purpose, k]))
   const chosen = keys.get(purpose)
   const alone = purpose === 'billing' && chosen?.checksItself === true      // no key is left that could look this one up
-  const blocked = !!status && (status.idle !== true || status.unclear !== null || !!chosen?.candidateVersion || chosen?.state === 'proving' || chosen?.oldStillOn === true)
+  const blocked = !!status && (status.handedOver === false || status.idle !== true || status.unclear !== null || !!chosen?.candidateVersion || chosen?.state === 'proving' || chosen?.oldStillOn === true)
   return <div className="studio-pages fal-keys">
     <header className="studio-head"><h1>Fal keys</h1><p className="muted">Four keys, each for one purpose. A key is never shown here.</p></header>
     <div className="studio-actions"><button type="button" className="secondary" onClick={onClose}>Back</button>
@@ -207,9 +208,10 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
               <button type="button" className="secondary" disabled={working} aria-label={`Check the ${KEYS[k.purpose].name.toLowerCase()} now`} onClick={() => void checkNow(k)}>{busy === k.purpose ? 'Checking…' : 'Check now'}</button></span></td>
           </tr>)}</tbody></table></div>
         {status.keys.filter(k => k.refusedWhy).map(k => <p key={k.purpose}><strong>The last new {KEYS[k.purpose].name.toLowerCase()} was not taken into use.</strong> {WORDS[k.refusedWhy!] ?? 'Fal’s answer does not fit it.'} End it in Fal and make a new one.</p>)}
-        {status.keys.filter(k => k.oldStillOn).map(k => <p key={k.purpose}>A {KEYS[k.purpose].name.toLowerCase()} that is no longer used is <strong>not switched off yet.</strong> That happens by itself while the ledger is stopped and no video is being built.</p>)}
+        {status.keys.filter(k => k.oldStillOn).map(k => <p key={k.purpose}>A {KEYS[k.purpose].name.toLowerCase()} that is no longer used is <strong>not switched off yet.</strong> {k.heldBy.length ? 'It waits for a run that has not said that it is over; see below.' : 'That happens by itself while the ledger is stopped and no video is being built.'}</p>)}
         {status.keys.filter(k => k.endOldInFalSince).map(k => <p key={k.purpose}>The old or discarded {KEYS[k.purpose].name.toLowerCase()} is off here since {at(k.endOldInFalSince!)}. <strong>End it in Fal too,</strong> if you have not done so. Studio cannot do that.</p>)}
       </section>
+      <FalKeysAzure api={api} signIn={signIn} status={status} working={working || step.at !== 'idle'} say={setNotice} changed={() => void refresh()} />
       <section className="studio-card" aria-labelledby="fal-keys-new"><h2 id="fal-keys-new">Replace a key</h2>
         {status.idle !== true && <p>A key can be replaced only while the ledger is stopped and no video is being built. {status.sendingStopped !== true && <button type="button" className="secondary" disabled={busy !== null} onClick={() => void stop()}>Stop the ledger</button>}</p>}
         <form onSubmit={e => { e.preventDefault(); void check() }} autoComplete="off">
@@ -221,7 +223,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
           </div>
           {step.at === 'idle' && <button type="submit" className="primary" disabled={working || blocked}>Check the key</button>}
         </form>
-        {status.idle === true && blocked && <p className="muted">The last change is not finished yet.</p>}
+        {status.idle === true && status.handedOver !== false && blocked && <p className="muted">The last change is not finished yet.</p>}
         {step.at !== 'idle' && step.text && <p role="status">{step.text}</p>}
         {step.at === 'ready' && <div><h3>{step.itself ? 'This key is not checked yet' : 'This key is right'}</h3>
           <dl className="studio-facts"><div><dt>For</dt><dd>{KEYS[step.purpose].name}</dd></div>{step.itself ? <div><dt>Account, rights and end date</dt><dd>Checked with Fal in its first run</dd></div> : <><div><dt>In the app’s Fal account</dt><dd>Yes</dd></div>

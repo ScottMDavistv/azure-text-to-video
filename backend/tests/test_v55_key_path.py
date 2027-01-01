@@ -1,5 +1,6 @@
 """R205 to R212 together: a pasted key goes the whole way through the real writer over HTTP, the real client, the key
 service and the three jobs' own entry points. Only Microsoft's signature, the vault and Fal are stand-ins."""
+from base64 import b64encode
 import io
 import json
 import time
@@ -25,9 +26,9 @@ from ledger_key_names import ENTRIES, KEY_COMMANDS, KEY_READS, ROLE_KEYS
 from ledger_key_writer import switched_on
 from ledger_writer_service import WriterConfig, create_app
 from provider_errors import classify_http_status
-from test_r184_protocol_v3 import H
+from test_r184_protocol_v3 import DEPLOY, H
 from test_v55_key_service import KEY, FP, URL, Secrets, packet
-from test_v55_key_versions import OWNER, V, World
+from test_v55_key_versions import JOBS, OWNER, RUN, V, World
 
 TENANT, APP, STUDIO = (str(uuid.UUID(int=i)) for i in (1, 2, 3))
 SIGN = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -48,6 +49,8 @@ class Path:
             def get(self, _):
                 return (datetime.now(timezone.utc) + timedelta(days=24)).isoformat()
         monkeypatch.setattr("studio_vault_credentials.ENDS", Ends())
+        named = jobs._loaded_with                                            # each job's own name of its run, as Azure gives it
+        monkeypatch.setattr(jobs, "_loaded_with", lambda purpose, version: {"execution": RUN[purpose], **{k: v for k, v in named(purpose, version).items() if v}})
         self.w = w = World()
         w.ledger.bind_sends = False                                          # only the writer's own switch turns it on
         w.collector, w.adopter = Caller(str(uuid.UUID(int=WHO[ROLE_COLLECT])), ROLE_COLLECT), Caller(str(uuid.UUID(int=WHO[ROLE_ADOPT_LONG])), ROLE_ADOPT_LONG)
@@ -60,7 +63,7 @@ class Path:
         roles = {r: [str(uuid.UUID(int=n))] for r, n in WHO.items() if on or r != ROLE_KEYS}
         cfg = WriterConfig(tenant=TENANT, audience="api://" + APP, studio_client_id=STUDIO, owner_oids=[OWNER], role_oids=roles,
                            account=base.ACCOUNT, environment=base.ENV, inventory=[entry], more_roles=(ROLE_KEYS,) if on else ())
-        self.http = TestClient(create_app(w.ledger, cfg, jwks, key_versions=on))
+        self.http = TestClient(create_app(w.ledger, cfg, jwks, key_versions=JOBS if on else False))
         self.secrets, self.lines = Secrets(), []
         self.service = KeyService(self.client(ROLE_KEYS), KeyVault(URL, None, client=self.secrets),
                                   log=lambda text, flush: self.lines.append(text))
@@ -451,7 +454,7 @@ def test_the_first_saved_clip_proves_the_clip_key(p, monkeypatch):
     p.w.resume(vault=V["render"])                                            # clips are saved while a video is being built
     saved = [{"position": 1, "state": "archived", "detail": "recorded"}]
     assert clips(p, saved, monkeypatch) == (0, new, {"proof": "candidate"})  # said, but the ledger has no such clip
-    assert clips(p, saved, monkeypatch, work=lambda: p.w.archived("item:a1:000", list(json.loads(p.w.row("keyruns:clip")["runs"]))[-1]) and None) == (0, new, {"proof": "active"})
+    assert clips(p, saved, monkeypatch, work=lambda: p.w.archived("item:a1:000", list(p.w.k._open("clip"))[-1]) and None) == (0, new, {"proof": "active"})
     assert clips(p, [], monkeypatch)[1] == new                               # in use at once, also while a video is being built
     assert p.w.slot("clip")["active"]["version"] == new and p.w.k.read_switch_off(p.w.keys) == {"versions": []}
 
@@ -508,6 +511,7 @@ def test_every_run_compares_the_loaded_key_also_right_after_a_good_one(p, monkey
     assert reader_run(p, Source())[0] == 0                                       # seen a moment ago, so nothing is written again
     assert p.client(ROLE_COLLECT).read("key_version", {"purpose": "billing", "use": "work"}).result["seen"] is True
     monkeypatch.undo()
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", RUN["billing"])
     told = reader_run(p, Source(), keys=("another:x", "another:x"))[2]
     assert told["key"] == "not_the_recorded_one"
     assert next(k for k in p.client(ROLE_API).read("key_status").result["keys"] if k["purpose"] == "billing")["state"] == "wrong_key"
@@ -542,7 +546,7 @@ def test_the_rendering_job_shows_its_key_to_the_ledger_before_it_sends(p):
 
 # ---------------------------------------------------------------- WorkSpace, V11 round 3
 def open_runs(p, purpose):
-    return json.loads(p.w.row("keyruns:" + purpose)["runs"])
+    return p.w.k._open(purpose)
 
 
 def test_each_job_is_written_down_while_it_holds_a_key_and_taken_off_after(p, monkeypatch):
@@ -579,10 +583,37 @@ def test_a_saved_clip_is_recorded_with_the_key_that_fetched_it():
 
 
 def test_the_vaults_own_end_date_goes_to_the_ledger(p, monkeypatch):
+    plain = jobs.begin_use
     monkeypatch.setattr("studio_vault_credentials.ENDS", {(ENTRIES["clip"], V["clip"]): "2027-02-02T00:00:00+00:00"})
-    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "job-7")
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "job-clip-seven77")
     clips(p, [], monkeypatch)
     row = p.w.row("keyslot:clip")
-    assert json.loads(row["active"])["vaultEnd"].startswith("2027-02-02") and row["seenExecution"] == "job-7"
+    assert json.loads(row["active"])["vaultEnd"].startswith("2027-02-02") and row["seenExecution"] == "job-clip-seven77"
     got = p.client(ROLE_ADOPT_LONG).read("key_worked", {"purpose": "clip"}).result
-    assert (got["confirmed"], got["execution"], got["workedAt"]) == (True, "job-7", None)
+    assert (got["confirmed"], got["seenExecution"], got["workedAt"], got["execution"]) == (True, "job-clip-seven77", None, None)
+    monkeypatch.delenv("CONTAINER_APP_JOB_EXECUTION_NAME")                        # without Azure's name of this run no key is used
+    monkeypatch.setattr(jobs, "_loaded_with", lambda *a: {"execution": ""})
+    with pytest.raises(jobs.KeyNotTold):
+        plain(p.client(ROLE_ADOPT_LONG), "clip", V["clip"], "3:x", proof=False)
+
+
+def test_the_rendering_job_names_its_key_use_before_its_first_attempt_and_every_send_carries_it(p, monkeypatch):
+    """Through the real client and writer: the use is bound to the lane that this run holds; without a clear yes no attempt is made."""
+    w, lane = p.w, p.client(ROLE_DISPATCH["long-video"])
+    w.resume(vault=V["render"])
+    w.approve("a1", w.shots(1))
+    uses = []
+    monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof, real=jobs.begin_use: _as_recorded(real, client, purpose, version, H("r"), proof))
+    jobs.lane_key(lane, {"STUDIO_FAL_RENDER_SECRET_VERSION": V["render"]}, lambda: "r:secret", uses)()
+    asked = []
+    seen = SimpleNamespace(command=lambda name, *a, **kw: asked.append(name) or lane.command(name, *a, **kw), read=lane.read)
+    named = jobs.lane_client(seen, uses)
+    held = named.command("acquire_lane_lock", {"lane": "long-video"}).result["executionId"]
+    assert named.command("create_intent", {"item_key": "item:a1:000"}, execution_id="0" * 32).code == "lane_not_held" and asked[-1] == "key_use_lane"     # somebody else's lane
+    got = named.command("create_intent", {"item_key": "item:a1:000"}, execution_id=held)
+    assert got.kind == COMMITTED and asked[-2:] == ["key_use_lane", "create_intent"]
+    sent = named.command("mark_sending", {"attempt_key": got.result["attempt"], "command_id": got.result["sendCommandId"], "payload_b64": b64encode(base.P(0)).decode(), "key_id_fp": H("r"),
+                                          "vault_version": V["render"], "deployment": DEPLOY}, execution_id=held)
+    assert sent.kind == COMMITTED and sent.result["state"] == "sending", sent.code
+    row = w.row(got.result["attempt"])
+    assert {c: row[c] for c in w.named(uses[0])} == w.named(uses[0]) and row["keyExecution"] == RUN["render"] and asked.count("key_use_lane") == 2
