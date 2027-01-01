@@ -702,6 +702,14 @@ to be valid for 10 seconds more. Right before its write, `mark_sending` needs th
 approval's cutoff to be valid for the whole life of the send right (20 seconds, unchanged) and 5 seconds more; if not, it
 answers `price_stale` or `cutoff_passed` and gives no right. The quote's own end limits the approval, not a send.
 
+**One maximum.** Studio's API prepares a build only if the ledger's maximum is exactly the quote's own price, which it checked
+against today's spending limit. `approve` holds only the maximum that was prepared and shown; any other is `confirm_mismatch`.
+
+**The real commit decides.** `approve` writes a row `basis:` with the end of its price basis in the same transaction, and never
+changes it. Before every attempt and every send the ledger compares that end with the storage's own time of the row. Later, or
+unknown: `item_not_admitted` for an attempt, `approval_inactive` for a send; never sent, also when the answer to the approval was lost. The hold stays until ADMIN stops the
+video or its cutoff ends it.
+
 A bill above an item's approved maximum is posted in full and sets both stops, as before. It also stops that shape, for work
 with and without a card, as soon as cards are or ever were in use (`priceCardsUsed` on the account): nothing of it is approved or
 sent, also after Resume and also without cards, until a newer card covers the billed amount.

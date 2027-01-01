@@ -133,11 +133,16 @@ def preview(client, quote, now):
         raise StudioHeld(got.code or "refused")
     if got.kind != COMMITTED:
         raise StudioHeld("ledger_unavailable")
+    values = got.result["values"]
+    if "prices" in values and values["maxChargeNano"] != str(quote.estimated_cents * NANO_PER_CENT):
+        # R248: the quote's own price was checked against today's spending limit; what the ledger would hold has to be the same
+        raise StudioHeld("confirm_mismatch")
     # acknowledged first: Build is offered only after this. The maximum lets the account summary say if it fits.
-    _register(client, "prepare_build", quote, max_charge_nano=got.result["values"]["maxChargeNano"])
+    _register(client, "prepare_build", quote, max_charge_nano=values["maxChargeNano"])
     return {**got.result, "cutoff": cutoff}
 
 
+NANO_PER_CENT = 10_000_000
 APPROVE_RETRY_SECONDS = (0.3, 0.7, 1.5)     # 5.3: only after "nothing was written", same operation ID
 
 
@@ -197,14 +202,15 @@ def check_references(rows, images, quote):
 
 def open_build(client, quote):
     """5.3: put this Build on the ledger's record before asking for its approval. None: recorded, go on. An
-    approval that already exists for this quote is answered as approved (pressing Build twice approves once).
+    approval that already exists for this quote is answered as approved (pressing Build twice approves once); one that was
+    stopped is not.
     Anything unclear stops here: no approval was asked for, and the record decides (``decline_build``)."""
     try:
         _register(client, "open_build", quote)
     except StudioHeld as held:
         if str(held) == "approval_exists":
             got = client.read("approval", {"key": "approval:" + quote.quote_id})
-            if got.kind == COMMITTED and got.result.get("quoteDigest") == quote.quote_digest:
+            if got.kind == COMMITTED and got.result.get("quoteDigest") == quote.quote_digest and got.result.get("state") != "cancelled":
                 return {"state": "approved", "approval_id": quote.quote_id}
         raise
     return None
