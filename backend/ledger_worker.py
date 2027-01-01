@@ -489,7 +489,8 @@ MAX_REFUSAL_BYTES = 4096
 _NAMES_A_REQUEST = re.compile(rb"\r\nx-fal-request-id:", re.IGNORECASE)
 # Fal's documented error types name none for a refused account or key. These are the beginnings of Fal's own sentences as
 # its users report them; any other text is not taken for a refusal.
-FAL_REFUSAL_WORDS = {401: ("No user found for Key ID", "Cannot access application"), 403: ("User is locked.", "Cannot access application")}
+FAL_REFUSAL_WORDS = {401: ("No user found for Key ID", "Cannot access application"), 402: ("User is locked.",),
+                     403: ("User is locked.", "Cannot access application")}
 
 
 def fal_said_no(status, body):
