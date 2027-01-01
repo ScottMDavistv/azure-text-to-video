@@ -25,7 +25,7 @@ import r184_observability as diag
 from azure.data.tables import TableServiceClient
 from azure.identity import ManagedIdentityCredential
 
-from fal_capacity_ledger import Ledger
+from fal_capacity_ledger import Ledger, price_cards
 from ledger_writer_service import CachedJwks, WriterConfig, create_app
 
 
@@ -49,7 +49,8 @@ def build_app():
         raise RuntimeError("LEDGER_TAG_SECRET must be at least 32 bytes")
     ledger = Ledger(table, account=cfg.account, environment=cfg.environment,
                     clock=lambda: datetime.now(timezone.utc), shapes=json.loads(os.environ["LEDGER_SHAPES"]),
-                    owner_oids=list(cfg.owner_oids), tag_secret=secret)
+                    owner_oids=list(cfg.owner_oids), tag_secret=secret,
+                    cards=price_cards(os.environ["LEDGER_PRICE_CARDS"]) if os.environ.get("LEDGER_PRICE_CARDS") else None)
     init = os.environ.get("LEDGER_INIT_ACCOUNT")
     if init is not None:
         if init != cfg.account:

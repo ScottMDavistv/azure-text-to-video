@@ -681,3 +681,20 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 Api only (rev 9). Body `{"view": "summary", "project": <id>, "viewer": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity function as `approve`: `countedNano` (the lower of Fal's last two balance readings; a single one, as after a collector restart, counts for no more than `lowestNano`) less `heldNano`, `unmatchedNano`, `recentNano` and `reserveNano`. Writes nothing. `baselineNano`, `lowestNano`, `postedNano` (finished shots at their full maximum) and `billedNano` are history and limit nothing. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
 
 - Fields: `{"admissionStopped": "bool", "asOf": "iso", "balanceNano": "str?", "baselineNano": "str", "baselineSet": "bool", "billedNano": "str?", "capacityNano": "str", "collectorEpoch": "int", "collectorGeneration": "int", "countedNano": "str", "dispatchStopped": "bool", "evidence": "enum:fresh|stale|unavailable", "heldNano": "str", "lowestNano": "str", "observedAt": "iso?", "openBillAnomalies": "int", "openConflicts": "int", "planOpen": "bool", "postedNano": "str", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?", "ready": "bool", "recentNano": "str", "reserveNano": "str", "unmatchedNano": "str"}`.
+
+## 5.5: price cards (R248), off unless the writer has `LEDGER_PRICE_CARDS`
+
+Without cards every rule, answer, row and digest is that of 5.4.4. With cards a shape has a price only when **both** are
+there: a fresh exact estimate from Fal (the collector marks it `"exact": true` in `obs.prices`, switch `LEDGER_PRICE_EXACT=1`)
+and a valid card for the same model, resolution, aspect ratio and unit. A card names its rate, source, the day it was
+checked and its end, at most 30 days later. No exact estimate, no valid card, or a figure of Fal's above the card:
+`price_unavailable` before an approval or an attempt, `price_stale` before a send. A different card than the approved one:
+`price_changed`. No new refusal code exists, so an older client reads each of them as it does today.
+
+`approve` then confirms `cardValues`: today's inputs and `prices`, one entry a shape with the card's digest, rate, source and
+dates, and Fal's rate and estimate. Each item keeps the card's digest and the estimate with its time.
+
+A bill above an item's approved maximum is posted in full and sets both stops, as before. With a card it also stops that
+shape: nothing of it is approved or sent, also after Resume, until a newer card covers the billed amount.
+
+Order of switching on: writer and collector of 5.5 first, then `LEDGER_PRICE_EXACT=1`, then `LEDGER_PRICE_CARDS`.

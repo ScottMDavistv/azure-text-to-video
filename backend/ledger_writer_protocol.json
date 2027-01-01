@@ -888,6 +888,18 @@
    ]
   },
   "approve": {
+   "cardValues": [
+    "cutoff",
+    "endpoint",
+    "freshRender",
+    "lane",
+    "maxChargeNano",
+    "prices",
+    "project",
+    "quoteDigest",
+    "quoteExpiresAt",
+    "shots"
+   ],
    "values": [
     "cutoff",
     "endpoint",
