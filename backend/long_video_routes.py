@@ -122,7 +122,9 @@ async def _read_plan(request, *, max_bytes=_MAX_REQUEST_BYTES):
 
 
 def _model_quote_flags(permit):
-    return {"model_quotes": os.getenv("ENABLE_V51_LONG_VIDEO_MODEL_QUOTES") == "true",
+    from long_video_reservations import words_bound
+    return {**({"bound": True} if words_bound() else {}),
+            "model_quotes": os.getenv("ENABLE_V51_LONG_VIDEO_MODEL_QUOTES") == "true",
             "fixture_model": permit is not None and os.getenv("ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL") == "true"}
 
 
@@ -765,14 +767,15 @@ def _r184_deps():
 
 
 def _r184_quote(project_id, authorization, quote_id, digest=None):
-    """The stored, digest-checked quote (5.2.2 reader), for its owner only."""
+    """The stored, digest-checked quote (5.2.2 reader), for its owner only. 5.5 (R247): by its own frozen terms, so a
+    lowered limit never closes a finished video or a cancel. Anything that leads to paid work asks ``_r184_admitted``."""
     from long_video_reservations import _check_storage_binding, _frozen_snapshot, _read_quote
     from long_video_plan import check_acknowledgment
     with _ledger_tables() as (owners, ledger):
         owner_id = _owner(project_id, authorization, table=owners)
         row = _read_quote(ledger, project_id, owner_id, quote_id)
         _check_storage_binding(row)
-        quote = _frozen_snapshot(row, quote_id=quote_id, project=project_id, owner=owner_id, limits=_limits())
+        quote = _frozen_snapshot(row, quote_id=quote_id, project=project_id, owner=owner_id)
     if digest is not None:
         try:
             check_acknowledgment(quote, project_id=project_id, owner_id=owner_id, quote_digest=digest,
@@ -780,6 +783,12 @@ def _r184_quote(project_id, authorization, quote_id, digest=None):
         except PlanRejected as error:
             raise _problem(422, str(error)) from None
     return quote
+
+
+def _r184_admitted(project_id, authorization, quote_id, digest=None):
+    """The stored quote on its way to paid work (preview, approval, and pressing either again): today's limits too."""
+    from long_video_reservations import admitted
+    return admitted(_r184_quote(project_id, authorization, quote_id, digest), _limits())
 
 
 def _safety(project_id):
@@ -921,7 +930,7 @@ async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
     authorization = _authorization(request)
 
     def run():
-        quote = _r184_quote(str(project_id), authorization, str(quote_id))
+        quote = _r184_admitted(str(project_id), authorization, str(quote_id))
         _safe_quote(str(project_id), quote)                     # before a maximum is shown, so a refused plan is never approved
         client, _ = _r184_deps()
         return ledger_studio.preview(client, quote, datetime.now(timezone.utc))
@@ -940,7 +949,7 @@ async def _r184_approve(project_id, quote_id, request):
         raise _problem(422, "ledger_confirmation_invalid")
 
     def run():
-        quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
+        quote = _r184_admitted(project_id, authorization, quote_id, body["quote_digest"])
         _safe_quote(project_id, quote)
         client, rows = _r184_deps()
         import reference_images

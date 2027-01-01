@@ -221,6 +221,9 @@ def request_digest(command, args):
 OWNER_CONFIRM = {
     "approve": {"values": sorted(["cutoff", "endpoint", "freshRender", "lane", "maxChargeNano", "project",
                                   "quoteDigest", "quoteExpiresAt", "shots"]),
+                # 5.5 (R248): only from a writer that has price cards; the same inputs and the prices behind them
+                "cardValues": sorted(["cutoff", "endpoint", "freshRender", "lane", "maxChargeNano", "prices", "project",
+                                      "quoteDigest", "quoteExpiresAt", "shots"]),
                 "v2Values": sorted(["cutoff", "freshRender", "lane", "maxChargeNano", "project", "shots"])},
     "quietPeriodStart": {"values": ["balanceNano", "freezeId"], "v2Values": ["balanceNano"]},
     "reconcileJob": {"values": ["amounts"]},
@@ -441,6 +444,35 @@ def valid_price(p, spec):
         return None
 
 
+# 5.5 (R248): price cards. Fal's price list names one rate per endpoint and no resolution, so a dearer 720p could go
+# unseen. With cards configured, a shape is priced only by BOTH a fresh exact estimate from Fal and a valid card for the
+# same model, resolution, aspect ratio and unit. Without cards (None) every rule and answer is that of 5.4.4.
+CARD_FIELDS = frozenset({"endpoint", "resolution", "aspectRatio", "unit", "usdPerUnit", "source", "checkedAt", "expiresAt"})
+CARD_MAX_AGE = timedelta(days=30)
+CARD_USD = re.compile(r"(0|[1-9][0-9]?)(\.[0-9]{1,9})?")
+
+
+def price_cards(text):
+    """LEDGER_PRICE_CARDS -> {(endpoint, resolution, aspect ratio, unit): card with its digest}, or ValueError. An expired
+    card is kept: it simply prices nothing. A malformed or doubled one stops the program at its start."""
+    cards = json.loads(text)
+    if type(cards) is not list or not 1 <= len(cards) <= 50:
+        raise ValueError("price cards")
+    out = {}
+    for c in cards:
+        if type(c) is not dict or set(c) != CARD_FIELDS or not all(type(v) is str and 0 < len(v) <= 200 for v in c.values()) \
+                or c["unit"] not in BILLING_UNITS or not CARD_USD.fullmatch(c["usdPerUnit"]) or not Decimal(c["usdPerUnit"]) > 0:
+            raise ValueError("price card")
+        checked, expires = _utc(c["checkedAt"]), _utc(c["expiresAt"])
+        if not checked < expires <= checked + CARD_MAX_AGE:
+            raise ValueError("price card dates")
+        key = (c["endpoint"], c["resolution"], c["aspectRatio"], c["unit"])
+        if key in out:
+            raise ValueError("price card doubled")
+        out[key] = {**c, "digest": sha256(_canon_json(c).encode()).hexdigest()}
+    return out
+
+
 def confirm_hash(command, account, environment, object_ids, values):
     """P7: what the Admin saw. Studio and the writer both compute it. Step-2a High: the hash
     binds the exact Fal account fingerprint as well as the environment, so one owner token and
@@ -466,7 +498,8 @@ class OwnerToken:
 
 class Ledger:
     def __init__(self, table, *, account, environment, clock, shapes,
-                 reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b"", pilot_rules=True):
+                 reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b"", pilot_rules=True,
+                 cards=None):
         """``shapes``: server-owned billing specs (step-1c M4, step-1d H1),
         {shape: {"endpoint": str, "units": int, "billing": {key: exact str value},
                  "allowed": [every permitted payload key]}}.
@@ -488,6 +521,7 @@ class Ledger:
         # activation binding, bind/archive receipts, owner operation receipts. On by default and
         # always on in the writer service; only v2-era unit tests construct a ledger without them.
         self.pilot = pilot_rules is True
+        self.cards = cards                   # 5.5 (R248): ``price_cards``, or None: no card is asked for
 
     # ------------------------------------------------------------------ storage
     def _get(self, key):
@@ -568,7 +602,8 @@ class Ledger:
         v3 / B4: the confirmation inputs are exactly the registered keys (OWNER_CONFIRM), so the
         published contract and the code can never drift apart."""
         spec = OWNER_CONFIRM.get(command)
-        if spec is None or sorted(values) not in (spec["values"], spec.get("v2Values")):
+        if spec is None or sorted(values) not in (
+                spec["values"], spec.get("v2Values"), spec.get("cardValues") if self.cards is not None else None):
             raise AssertionError("unregistered owner confirmation: " + str(command))
         self._role(caller, ROLE_API)
         if token is None or token.oid not in self.owner_oids:
@@ -741,6 +776,8 @@ class Ledger:
                     continue
                 prices[shape] = {"unit": p["unit"], "unitPrice": ok[0], "estimateNano": str(ok[1]),
                                  "receivedAt": _iso(received), "epoch": epoch, "specDigest": p.get("specDigest")}
+                if self.cards is not None and p.get("exact") is True:
+                    prices[shape]["exact"] = True             # Fal's own complete estimate, not its list price
             hist = (hist + [[_iso(received), str(balance), epoch]])[-HISTORY:]
         if last != int(acct.get("lastObsGeneration", 0)):
             text = json.dumps(prices, sort_keys=True)          # ASCII only: one character is one UTF-16 unit
@@ -781,7 +818,32 @@ class Ledger:
             return None
         if self.clock() - _utc(p["receivedAt"]) > max_age:
             return None
+        if self.cards is not None and self._card_for(cur, shape, p) is None:
+            return None
         return p
+
+    def _card(self, shape):
+        """This shape's card while it is valid, or None."""
+        spec = self.shapes.get(shape)
+        b = spec["billing"] if spec is not None else {}
+        card = (self.cards or {}).get((spec and spec["endpoint"], b.get("resolution"), b.get("aspect_ratio"), spec and spec["unit"]))
+        return card if card is not None and _utc(card["checkedAt"]) <= self.clock() < _utc(card["expiresAt"]) else None
+
+    def _card_total(self, card, shape):
+        return shot_bound_nano(self.shapes[shape]["units"], card["usdPerUnit"], 0)
+
+    def _card_for(self, cur, shape, p):
+        """R248: the card that, together with Fal's exact estimate, prices this shape now. None, and so no approval and
+        no send, without an exact estimate, without a valid card, when either of Fal's figures is above the card, or after
+        a bill above the approved maximum (until a newer card covers what was billed)."""
+        card = self._card(shape)
+        if card is None or p.get("exact") is not True or Decimal(p["unitPrice"]) > Decimal(card["usdPerUnit"]) \
+                or int(p["estimateNano"]) > self._card_total(card, shape):
+            return None
+        stop = json.loads(cur.get("stoppedShapes", "{}")).get(shape)
+        if stop is not None and (_utc(card["checkedAt"]) <= _utc(stop["at"]) or self._card_total(card, shape) < _n(stop["billedNano"])):
+            return None
+        return card
 
     def _ready(self, cur):
         return self._balance_fresh(cur) and cur.get("baselineSet") is True
@@ -1345,7 +1407,7 @@ class Ledger:
             p = self._price(cur, s["shape"], PRICE_FRESH_INTENT)
             if p is None:
                 raise LedgerRefused("price_unavailable")
-            bounds.append(shot_bound_nano(self.shapes[s["shape"]]["units"], p["unitPrice"], p["estimateNano"]))
+            bounds.append(self._bound(s["shape"], p))
         if any(type(b) is not int or b <= 0 for b in bounds):
             raise LedgerRefused("price_invalid")  # step-1f High: never a zero or negative hold
         total = sum(bounds)
@@ -1356,8 +1418,26 @@ class Ledger:
         if pilot:
             values.update(quoteDigest=quote_digest, endpoint=sorted(set(named)) if per_shot else endpoint,
                           quoteExpiresAt=quote_expires_at)
+            if self.cards is not None:       # R248: what the maximum rests on is confirmed with it
+                values["prices"] = {shape: self._price_basis(cur, shape) for shape in sorted({s["shape"] for s in shots})}
         objects = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
         return bounds, total, values, objects
+
+    def _bound(self, shape, p):
+        """The most one shot may cost: list price, Fal's estimate and, with cards, the card, whichever is largest."""
+        bound = shot_bound_nano(self.shapes[shape]["units"], p["unitPrice"], p["estimateNano"])
+        return bound if self.cards is None else max(bound, self._card_total(self._valid_card(shape), shape))
+
+    def _valid_card(self, shape):
+        card = self._card(shape)
+        if card is None:                     # it ran out while this command was being worked on
+            raise LedgerRefused("price_unavailable")
+        return card
+
+    def _price_basis(self, cur, shape):
+        p, card = json.loads(cur["prices"])[shape], self._valid_card(shape)
+        return {"card": card["digest"], "cardUsdPerUnit": card["usdPerUnit"], "cardSource": card["source"], "cardCheckedAt": card["checkedAt"],
+                "cardExpiresAt": card["expiresAt"], "unitPrice": p["unitPrice"], "estimateNano": p["estimateNano"]}
 
     def approve_preview(self, caller, *, approval_id, lane, project, cutoff, shots, fresh_render=(),
                         quote_digest=None, endpoint=None, quote_expires_at=None):
@@ -1436,7 +1516,9 @@ class Ledger:
                 units=str(self.shapes[s["shape"]]["units"]), specDigest=self._spec(s["shape"]),
                 unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
                 appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
-                requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]]))
+                requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]],
+                **({} if self.cards is None else {          # R248: what this approval's price rested on
+                    "priceCard": self._valid_card(s["shape"])["digest"], "estimateNano": p["estimateNano"], "estimateAt": p["receivedAt"]})))
         ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti))
         result = {"approvalId": approval_id, "maxChargeNano": total}
         ops += self._op_new(operation_id, "approve", args, result)
@@ -1734,8 +1816,8 @@ class Ledger:
         elif price is None:
             reason = "price_stale"
         elif (price["unit"] != item["unit"] or price["unitPrice"] != item["unitPrice"]
-              or shot_bound_nano(item["units"], price["unitPrice"], price["estimateNano"])
-              > _n(item["maxChargeNano"])):
+              or self._bound(item["shape"], price) > _n(item["maxChargeNano"])
+              or (self.cards is not None and item.get("priceCard") and item["priceCard"] != self._valid_card(item["shape"])["digest"])):
             reason = "price_changed"
         elif self._capacity(cur) < 0:
             reason = "insufficient_capacity"
@@ -1934,6 +2016,12 @@ class Ledger:
         acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
         if latch:
             acct_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+        if over_new and item.get("priceCard"):           # R248: this shape costs more than was approved; only its own card lifts that
+            shapes = json.loads(acct.get("stoppedShapes", "{}"))
+            billed = max(d for d in debits.values() if d > mx)
+            shapes[item["shape"]] = {"at": _iso(self.clock()), "item": item["RowKey"], "maxChargeNano": str(mx),
+                                     "billedNano": str(max(billed, _n(shapes.get(item["shape"], {}).get("billedNano", "0"))))}
+            acct_changes["stoppedShapes"] = json.dumps(shapes, sort_keys=True)
         merged_changes = dict(item_changes, appliedDebitNano=str(new_applied), holdNano=str(new_hold),
                               debits=json.dumps(debits, sort_keys=True))
         ops = list(ops) + [self._upd(item, **merged_changes)]
