@@ -366,14 +366,6 @@
      }
     },
     {
-     "id": "voice-every-minute",
-     "part": "voice",
-     "needs": [
-      "voice-switches"
-     ],
-     "event": "@@VOICE_EVENT@@"
-    },
-    {
      "id": "api-switches",
      "part": "api",
      "needs": [

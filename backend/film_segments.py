@@ -1,7 +1,10 @@
 """Release 5.5 (R220): the private list of saved clips, and the bin.
 
-STUDIO_SEGMENT_LIBRARY: missing or empty is 5.4.4, nothing here is read or written. "1" is on. Any other value, for example
-"closed", is how it is switched off again once it was on: no page and no change, but every mark of the bin still counts.
+STUDIO_SEGMENT_LIBRARY: "1" is on. Anything else, also missing, is off: no page and no change. Whether marks of the bin count does not
+hang on this setting. The first mark ever writes one lasting row, ``library``, and every plan that wants a saved clip reads that row
+first (review V12). So a setting that is lost, or an API of 5.5 that never had it, cannot overlook a mark. While the row was never
+written, that one read is all that differs from 5.4.4. A program of 5.4.4 does not know the row: it must be proven stopped before
+the library is switched on, and must not come back while a clip is in the bin (``deploy/r55/README.md``).
 
 A clip is one shot as Fal made it, saved by the joining job at the one path and under the one ETag that the ledger's receipt
 names. This module reads those receipts and never changes one.
@@ -26,6 +29,9 @@ changes only the row that it looked at before it asked who uses the clip. Whoeve
 
 One row a clip, and one row an event that is written once with it, in a partition of their own in the versions table.
 Amounts, prompts and addresses are in none of them.
+
+A plan that holds a clip and that the ledger does not know may still be on its way. Time alone never frees the clip: the ledger
+must say for good that this plan is closed. Once the plan's price has ended, the bin asks the ledger for exactly that (``settle``).
 """
 import json
 import re
@@ -38,8 +44,10 @@ SETTING, FAL_DAYS = "STUDIO_SEGMENT_LIBRARY", "STUDIO_FAL_EXPIRY_DAYS"
 PARTITION = "film-segments-v1"
 USED, BINNED, BACK, DELETING, DELETED = "used", "binned", "back", "deleting", "deleted"
 OUT = frozenset({BINNED, DELETING, DELETED})       # not to be used for anything new
-ON_ITS_WAY, FORGET = timedelta(hours=1), timedelta(days=60)                    # an approval that was sent in the last moment of its quote has arrived or failed by then
+ON_ITS_WAY = timedelta(hours=1)                    # so long after its price ended, a plan that the ledger does not know may be closed for good
+LIBRARY = "library"                                # the lasting row: marks count from here on, in every program of 5.5
 MAX_POSITION = 99
+BUILDS_PAGE = 50                                   # the ledger's own page (fal_capacity_ledger.BUILDS_PAGE, which is not in the API's image); a test holds them equal
 MOST = 500                                         # videos in one list
 _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 CLIP = re.compile(rf"long-videos/(?P<project>{_UUID})/(?P<quote>{_UUID})/shots/(?P<position>\d{{3}})/(?P<bind>[0-9a-f]{{64}})\.mp4")
@@ -62,9 +70,10 @@ def on(env):
     return env.get(SETTING) == "1"
 
 
-def marks_count(env):
-    """Also after the library was switched off again: what is in the bin, or on its way out of it, is given to no new plan."""
-    return bool(env.get(SETTING))
+def marks_count(env, table):
+    """Was a clip ever put into the bin here? The lasting row says so, whatever this program's setting is. Asked for every plan that
+    wants a saved clip. ``table``: a function. Without the versions table there never was a library. SegmentUncertain: nobody knows."""
+    return on(env) or (bool(env.get("STUDIO_VERSIONS_TABLE")) and Bin(table()).active())
 
 
 def fal_days(env):
@@ -116,6 +125,28 @@ class Bin:
             raise SegmentUncertain("segments_unavailable") from None
         return json.loads(row["doc"]), row.metadata["etag"], row.metadata.get("timestamp")
 
+    def active(self):
+        from azure.core.exceptions import AzureError, ResourceNotFoundError
+        try:
+            self.t.get_entity(partition_key=PARTITION, row_key=LIBRARY, retry_total=0)
+            return True
+        except ResourceNotFoundError:
+            return False
+        except AzureError:
+            raise SegmentUncertain("segments_unavailable") from None
+
+    def activate(self, project, who):
+        """Before the first mark, for good. Nothing in this program takes it back."""
+        from azure.core.exceptions import AzureError, ResourceExistsError
+        if self.active():
+            return
+        try:
+            self.t.create_entity({"PartitionKey": PARTITION, "RowKey": LIBRARY, "project": project, "doc": canonical({"since": self.clock().isoformat(), "by": who})}, retry_total=0)
+        except ResourceExistsError:
+            return
+        except AzureError:
+            raise SegmentUncertain("segments_unavailable") from None
+
     def every(self, project):
         from azure.core.exceptions import AzureError
         try:
@@ -154,6 +185,7 @@ class Bin:
         _need(doc is None or doc["state"] not in (DELETING, DELETED), "segment_gone")
         if doc is not None and doc["state"] == BINNED:
             return doc
+        self.activate(project, owner)
         now = self.clock()
         new = {"project": project, "owner": owner, "quote": quote_id, "position": position, "bindId": clip["bindId"], "key": clip["blobKey"], "etag": clip["blobEtag"],
                "size": clip["sizeBytes"], "sha256": clip["sha256"], "state": BINNED, "binnedAt": now.isoformat(),
@@ -171,8 +203,7 @@ class Bin:
                 return
             base = doc or {"project": project, "owner": owner, "quote": slot.quote_id, "position": slot.position, "bindId": slot.bind_id, "etag": slot.blob_etag, "size": slot.size_bytes, "sha256": slot.sha256,
                            "key": f"long-videos/{project}/{slot.quote_id}/shots/{slot.position:03d}/{slot.bind_id}.mp4", "state": USED, "binnedAt": None, "deletedAt": None, "n": 0}
-            recent = {p: t for p, t in base.get("plans", {}).items() if self.clock() - datetime.fromisoformat(t) < FORGET}       # older ones are found by their stored quotes
-            if self.write({**base, "plans": {**recent, plan: until}}, etag, "reserved", owner):
+            if self.write({**base, "plans": {**base.get("plans", {}), plan: until}}, etag, "reserved", owner):          # none is forgotten: only the ledger ends a hold. A row has room for about 400; then the table refuses, and so does this
                 return
         raise SegmentUncertain("segments_busy")
 
@@ -189,13 +220,31 @@ class Bin:
 
 
 # ------------------------------------------------------------------------------- who uses a clip
-def uses(table, client, project, owner, quote_id, position, clip, now, env, plans=None):
+def over(until, now):
+    """The plan's price has ended so long ago that nothing of it may still be expected."""
+    return now >= datetime.fromisoformat(until) + ON_ITS_WAY
+
+
+def settle(client, plans, now):
+    """Each plan that holds the clip and that the ledger does not know: once its price has ended, the ledger writes for good that it is
+    closed, and refuses an approval that arrives later because of that row. That is the proof; how long ago it was is none."""
+    from ledger_studio import StudioHeld, cancel
+    for q, until in sorted((plans or {}).items()):
+        if over(until, now) and _ledger(client, "approval", {"key": "approval:" + q}) is None:
+            try:
+                cancel(client, q)
+            except StudioHeld:
+                raise SegmentUncertain("segments_unavailable") from None
+
+
+def uses(table, client, project, owner, quote_id, position, clip, now, env, plans=None, *, asked=False):
     """([{quote_id, finished_at}] of the finished videos that use this clip, True if an approved plan still needs it).
 
     Every stored quote of the project is looked at, not a page of them. One that cannot be read ends the question: then
     nobody knows who uses the clip. A quote that was never approved does not count; an approval of it later is refused
     while the clip is in the bin (``without_binned``). ``plans``: {plan: last moment of its approval} from the clip's own row.
-    Such a plan counts as needing the clip also while the ledger does not know it yet, until its approval can no longer arrive."""
+    Such a plan counts as needing the clip while the ledger does not know it. ``asked``: only the question before the bin; a plan
+    whose price has ended does not count then, because the bin itself has it closed first (``settle``)."""
     from azure.core.exceptions import AzureError
     from long_video_reservations import PARTITION as QUOTES
     plans = plans or {}
@@ -225,7 +274,7 @@ def uses(table, client, project, owner, quote_id, position, clip, now, env, plan
             continue
         a = _ledger(client, "approval", {"key": "approval:" + q})
         if a is None:                                            # never approved; or its approval is on its way at this moment
-            needed = needed or (q in plans and now < datetime.fromisoformat(plans[q]) + ON_ITS_WAY)
+            needed = needed or (q in plans and not (asked and over(plans[q], now)))
             continue
         if a.get("state") == "cancelled":
             continue
@@ -269,13 +318,15 @@ class _NotThere:
 
 def without_binned(container, env, table):
     """For a redo and for the approval of one: a clip in the bin is refused as any missing clip is, before anything is paid.
-    Never switched on: the container itself. ``table``: a function, called only when a saved clip is looked at."""
-    if not marks_count(env):
+    Without the versions table: the container itself. ``table``: a function, called only when a saved clip is looked at."""
+    if not on(env) and not env.get("STUDIO_VERSIONS_TABLE"):
         return container
 
     def binned(quote_id, position):
         from azure.core.exceptions import ServiceRequestError
         try:
+            if not marks_count(env, table):
+                return False
             doc = Bin(table()).read(quote_id, position)[0]
         except SegmentUncertain:
             raise ServiceRequestError("segments_unavailable") from None     # the callers already answer 503 to this
@@ -286,13 +337,16 @@ def without_binned(container, env, table):
 def reserve(env, table, quote):
     """Right before ``quote`` is sent for approval: every saved clip that it uses is held for it, each in the clip's own row. From
     then on the clip cannot go into the bin until this plan is over, or can no longer be approved. StudioHeld, in the words that a
-    missing clip has: nothing was asked for. Never switched on: nothing is read or written. ``table``: a function."""
+    missing clip has: nothing was asked for. While no clip was ever in the bin: the lasting row is read, nothing is written.
+    ``table``: a function."""
     slots = {(s.quote_id, s.position): s for s in quote.film_slots if s.shot is None}
-    if not slots or not marks_count(env):
+    if not slots:
         return
     from ledger_studio import StudioHeld
-    rows = Bin(table())
     try:
+        if not marks_count(env, table):
+            return
+        rows = Bin(table())
         for slot in slots.values():
             rows.reserve(quote.project_id, quote.owner_id, slot, quote.quote_id, quote.expires_at.isoformat())
     except SegmentRefused:
@@ -317,7 +371,8 @@ def stored(container, project, quote_id=None):
 
 
 def videos(container, client, binned, project, now):
-    """One line for each approved build or saved clip's video, newest first. ``left_out``: how many older ones are not in it."""
+    """One line for each approved build or saved clip's video, newest first. ``left_out``: how many older ones are not in it.
+    ``ledger_cut``: the ledger named only its newest videos; older ones without a saved clip are missing here, and their number is not known."""
     files, marks = stored(container, project), {(d["quote"], d["position"]): d["state"] for d in binned.every(project)}
     doc = _ledger(client, "builds", {"project": project}) or {"builds": []}
     approved = {b["approvalId"]: b["approvedAt"] for b in doc["builds"] if b["approvedAt"]}
@@ -329,7 +384,7 @@ def videos(container, client, binned, project, now):
         newest = max(f["at"] for f in found).astimezone(timezone.utc).isoformat()
         row["newest_at"] = max(row["newest_at"] or newest, newest)
     rows = sorted(out.values(), key=lambda r: (r["approved_at"] or r["newest_at"] or "", r["quote_id"]), reverse=True)
-    return {"project_id": project, "as_of": now.isoformat(), "bytes": sum(r["bytes"] for r in rows), "videos": rows[:MOST], "left_out": max(0, len(rows) - MOST)}
+    return {"project_id": project, "as_of": now.isoformat(), "bytes": sum(r["bytes"] for r in rows), "videos": rows[:MOST], "left_out": max(0, len(rows) - MOST), **({"ledger_cut": True} if len(doc["builds"]) >= BUILDS_PAGE else {})}
 
 
 def one(client, binned, project, quote_id, position, seconds, there, shot=None, *, days=None):

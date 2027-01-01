@@ -33,9 +33,7 @@ class Real(World):
             v["STUDIO_URL"] = url
         if "PAGE_SHA256" in v:
             v["PAGE_SHA256"] = base.sha256(b"page").hexdigest()
-        if "API_REVISION_IS" in v:
-            v["API_REVISION_IS"] = "ca-textvideo-api-v44-pilot--old"
-        self.sealed = sp.seal(raw, v, root=ROOT / "deploy/r55", job=JOB, leave_out=leave_out)
+        self.sealed = sp.seal(raw, v, root=ROOT / "deploy/r55", leave_out=leave_out)
         self.plan = json.loads(self.sealed)
         parts = {}
         for k, p in self.plan["parts"].items():
@@ -47,6 +45,7 @@ class Real(World):
                 doc["properties"]["configuration"]["activeRevisionsMode"] = "Single"
             if k == "voice":
                 doc["properties"]["configuration"] = json.loads(json.dumps(JOB["properties"]["configuration"]))
+                box["env"] = [dict(e) for e in p["start"]["properties"]["template"]["containers"][0]["env"]] + box["env"]
             if k in SCHEDULED:
                 doc.update(every=40, report=SCHEDULED[k])
             if k == "reader":

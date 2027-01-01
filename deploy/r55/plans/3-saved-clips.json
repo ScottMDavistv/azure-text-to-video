@@ -157,6 +157,42 @@
     "writer.inventory": "@@INVENTORY_DIGEST@@"
    },
    "keep": []
+  },
+  "api-now": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/api.py",
+    "https://@@API_REVISION_IS@@.@@DOMAIN@@",
+    "@@WRITER_URL@@",
+    "@@PROJECT@@"
+   ],
+   "seconds": 300,
+   "settings": false,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "target": "https://@@API_REVISION_IS@@.@@DOMAIN@@",
+    "setup": "401 identity_required",
+    "setupStop": "401 identity_required",
+    "preview": "401 identity_required",
+    "builds": "401 identity_required",
+    "build": "401 identity_required",
+    "redo": "401 identity_required",
+    "prompts": "401 identity_required",
+    "export": "401 identity_required",
+    "jobCreate": "503 studio_intake_paused",
+    "versionsOther": "404 versions_off",
+    "versionsMine": "401 identity_required",
+    "start": "401 identity_required",
+    "segments": "404 segments_off",
+    "keys": "@@KEYS_ANSWER@@",
+    "writer.ok": true,
+    "writer.protocol": 3,
+    "writer.inventory": "@@INVENTORY_DIGEST@@"
+   },
+   "keep": []
   }
  },
  "off_at_start": {
@@ -167,6 +203,9 @@
    "STUDIO_ENABLE_SEGMENT_LIBRARY"
   ]
  },
+ "only_active": {
+  "api": "@@API_REVISION_IS@@"
+ },
  "stages": [
   {
    "name": "saved clips: the API first, then Studio",
@@ -174,6 +213,9 @@
     {
      "id": "api-library",
      "part": "api",
+     "before": [
+      "api-now"
+     ],
      "revision": "r55-550-clips",
      "no_visitors": true,
      "probes": [

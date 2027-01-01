@@ -8,9 +8,9 @@ const refuse = () => { throw new Error('The list of clips could not be read.') }
 const STATES = ['saved', 'binned', 'gone', 'missing', 'not_saved']
 
 export function readSegmentList(d, projectId) {
-  if (!d || d.project_id !== projectId || !whole(d.bytes) || !whole(d.left_out) || ![undefined, true].includes(d.no_files) || !Array.isArray(d.videos) ||
+  if (!d || d.project_id !== projectId || !whole(d.bytes) || !whole(d.left_out) || ![undefined, true].includes(d.no_files) || ![undefined, true].includes(d.ledger_cut) || !Array.isArray(d.videos) ||
       !d.videos.every(v => ID.test(v?.quote_id ?? '') && (v.approved_at === null || time(v.approved_at)) && (v.newest_at === null || time(v.newest_at)) && whole(v.clips, 99) && whole(v.binned, 99) && whole(v.bytes))) refuse()
-  return { bytes: d.bytes, leftOut: d.left_out, noFiles: d.no_files === true, videos: d.videos.map(v => ({ id: v.quote_id, at: v.approved_at ?? v.newest_at, clips: v.clips, binned: v.binned, bytes: v.bytes })) }
+  return { bytes: d.bytes, leftOut: d.left_out, noFiles: d.no_files === true, ledgerCut: d.ledger_cut === true, videos: d.videos.map(v => ({ id: v.quote_id, at: v.approved_at ?? v.newest_at, clips: v.clips, binned: v.binned, bytes: v.bytes })) }
 }
 export function readClip(c) {
   if (!c || !whole(c.position, 99) || !c.position || !whole(c.duration_s, 3600) || !STATES.includes(c.state) || !(c.until === null || time(c.until)) ||

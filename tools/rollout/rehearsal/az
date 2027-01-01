@@ -59,6 +59,10 @@ def answer(world, argv, line, fault):
     if argv[0] == "rest":
         url, method = option(argv, "--url").split("?")[0], option(argv, "--method")
         if url.startswith("https://api.loganalytics.io/v1/workspaces/"):
+            query = json.load(open(option(argv, "--body")[1:]))["query"]
+            if "summarize by g=" in query:
+                mine = query.split("startswith '")[1].split("'")[0]
+                return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "g", "type": "string"}], "rows": [[k + "-x1"] for k in world["logs"] if k.startswith(mine)]}]}
             run = json.load(open(option(argv, "--body")[1:]))["query"].split("startswith '")[1].split("'")[0]
             return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "t", "type": "datetime"}, {"name": "l", "type": "string"}], "rows": [[iso(now()), x] for x in world["logs"].get(run[:-1], [])]}]}
         if "/providers/Microsoft.App/" not in url:

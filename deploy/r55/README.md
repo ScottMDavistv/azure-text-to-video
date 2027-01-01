@@ -7,10 +7,12 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | `Rollout.psm1` | The engine. Knows nothing about one release |
 | `rollout.ps1` | Starts it |
 | `read_start.ps1` | Reads how every part is now, for the sealing. Only reads |
-| `plans/1-mp4.json` | First part: voice job, API, Studio; then the switches for the one file, the HD voices and the look every minute |
+| `plans/1-mp4.json` | First part: voice job, API, Studio; then the switches for the one file and the HD voices |
 | `plans/2-ledger-and-jobs.json` | Second part: ledger writer, settlement, balance reader, clip-saving job, rendering job |
 | `plans/3-saved-clips.json` | The library, when it is to be switched on |
-| `checks/*.py` | Three programs that only read. They run inside existing jobs and print one line |
+| `plans/4-voice-every-minute.json` | The voice job looks every minute instead of every five. Last, and only as described below |
+| `voice_job.ps1` | Watches what the voice job really costs; the way back to every five minutes |
+| `checks/*.py` | Four programs that only read. They run inside existing jobs and print one line |
 | `keys/` | Lane 3: the Fal keys |
 | `../../tools/rollout/seal_plan.py` | Fills a plan with the real values and seals it |
 | `../../tools/rollout/rehearsal/` | The stand-in for Azure, and the comparison of old and new programs (`wire_compat.py`) |
@@ -25,7 +27,14 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 
 **Each plan is read and sealed when its turn comes,** because its start is the end of the one before. So each plan needs its own approval of its hash.
 
-**Order of the plans:** 1, 2, 3, then the keys. In plan 3 `KEYS_ANSWER` is what the API answers a stranger on the keys page: `404 not_found` while it is off, `401 identity_required` once it is on.
+**Order of the plans:** 1, 2, 3, then the keys. Plan 4 whenever its conditions hold, after plan 1. In plan 3 `KEYS_ANSWER` is what the API answers a stranger on the keys page: `404 not_found` while it is off, `401 identity_required` once it is on.
+
+## Every minute (plan 4)
+Azure has no limit for what the job's starts cost in a day. ADMIN's limit is $11 a day, knowing that the worst case is $77.76. So it stays at five minutes until the watching works:
+1. `voice_job.ps1 -Look -Folder <dir> …` runs every 30 minutes, by Windows' Task Scheduler on ADMIN's main PC, which must not sleep. One look reads only. Start it at least a day before plan 4, until it says `OK`.
+2. Plan 4 is sealed and run. Right after it `voice_job.ps1 -Back` shows the way back with its SHA-256; ADMIN approves it then, so that it is ready.
+3. **`BACK`** (two runs at once, or more than $11 in a UTC day or in the last 24 hours): go back at once, `voice_job.ps1 -Back -Approved <sha256>`. **`HOLD`** (something is not known) twice in a row: the same. Nothing goes back by itself.
+4. The watching ends when R222 replaces the schedule. The amounts are our own count at the list price, not Azure's bill; the cost report of Azure is compared once a week.
 
 ## What it guarantees
 - **It begins only from the approved state,** whole, not only from the approved images.
@@ -40,6 +49,8 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 
 ## Way back
 `back-<step>.json` holds each part exactly as it was. Going back is never automatic. It is its own decision and its own plan, because some steps have no safe way back (`v5.5-design.md`, section 4): the ledger writer never goes back, and Studio and API not to plain 5.4.4 once a video with the one file exists.
+
+**The bin (plan 3).** Every API of 5.5 reads one lasting row before a saved clip goes into a new plan, whatever its setting says. An API of 5.4.4 does not know that row. So plan 3 first proves that the API that runs is of 5.5 and the only active one. A way back to an API of 5.4.4 needs a plan in which `checks/bin.py` says `"safe": true`: no clip is in the bin.
 
 ## Time
 Measured at 5.4.4 (Dec 31, 2026): 69 minutes for four changes, about 20 check runs one after another. Here the two checks run together, and one proof serves the end of a step and the start of the next. Since review V14 the quiet minutes no longer overlap the next step: the first plan has two such pauses, so ten minutes of its time are fixed. **The goal of 30 minutes is not proven before the install and has become harder**; the receipt shows for each phase what was waiting, what were calls to Azure, and what was the script's own time.

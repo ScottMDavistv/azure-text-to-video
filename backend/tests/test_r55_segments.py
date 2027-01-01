@@ -139,7 +139,7 @@ def test_off_there_is_no_route_and_no_row(lib, monkeypatch):
         assert code(answer) == (404, "segments_off")
     assert all(k[0] != seg.PARTITION for k in st.table.rows)
     held = object()
-    assert seg.without_binned(held, {}, None) is held
+    assert seg.without_binned(held, {}, None) is held                                    # no versions table: there never was a library
 
 
 @pytest.mark.parametrize("tail,status", [("/{q}/3/file", 404), ("/{q}/0/file", 404), ("/{q}/100/file", 404), ("/00000000-0000-4000-8000-000000000001", 404), ("/{q}/3/uses", 404)])
@@ -179,6 +179,7 @@ def test_the_bin_keeps_the_exact_file_and_gives_it_back(lib):
     assert code(post(st, f"/{st.quote_id}/2/back")) == (409, "segment_not_in_bin")
     events = [json.loads(v["doc"])["what"] for k, v in sorted(st.table.rows.items()) if k[0] == seg.PARTITION and k[1].startswith("event:")]
     assert events == ["binned", "back"]
+    assert (seg.PARTITION, seg.LIBRARY) in st.table.rows                                 # the lasting row, written before the first mark
 
 
 def test_a_clip_stays_stored_however_long_it_is_in_the_bin(lib):
@@ -247,8 +248,8 @@ def test_an_approval_in_the_same_moment_wins_and_the_clip_stays(lib, monkeypatch
     assert clips(st)[0]["state"] == "saved" and until(st.s, q["quote_id"], ("ready",), 60)["phase"] == "ready"
 
 
-def test_an_approval_that_is_still_on_its_way_holds_the_clip_until_it_can_no_longer_arrive(lib, monkeypatch):
-    """The ledger does not know the plan yet; only the clip's own row does."""
+def test_an_approval_that_is_still_on_its_way_holds_the_clip_until_the_ledger_closes_it_for_good(lib, monkeypatch):
+    """The ledger does not know the plan yet; only the clip's own row does. Time alone proves nothing (review V12, round 2)."""
     import ledger_studio
     st = lib
     q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
@@ -260,8 +261,34 @@ def test_an_approval_that_is_still_on_its_way_holds_the_clip_until_it_can_no_lon
     used = get(st, f"/{st.quote_id}/1/uses").json()
     assert used["in_use"] and code(post(st, f"/{st.quote_id}/1/bin", {"confirm": used["confirm"]})) == (409, "segment_in_use")
     assert clips(st)[0]["state"] == "saved" and code(post(st, f"/{st.quote_id}/1/back")) == (409, "segment_not_in_bin")
-    st.s.minutes(75)                                                    # its quote has ended, and an hour more
-    assert not get(st, f"/{st.quote_id}/1/uses").json()["in_use"] and binned(st).status_code == 200
+    st.s.minutes(75)                                                    # the ledger closed it by itself when its price had ended
+    closed = st.s.client(syn.ROLE_API).read("approval", {"key": "approval:" + q["quote_id"]}).result
+    assert closed["state"] == "cancelled" and not get(st, f"/{st.quote_id}/1/uses").json()["in_use"] and binned(st).status_code == 200
+
+
+def test_a_plan_that_the_ledger_never_heard_of_frees_the_clip_only_by_the_ledgers_own_word(lib, monkeypatch):
+    import ledger_studio as ls
+    st, gone = lib, "00000000-0000-4000-8000-00000000000c"
+    client = st.s.client(syn.ROLE_API)
+    clip = seg.receipt(client, PROJECT, st.quote_id, 1)
+    from types import SimpleNamespace
+    slot = SimpleNamespace(quote_id=st.quote_id, position=1, bind_id=clip["bindId"], blob_etag=clip["blobEtag"], size_bytes=clip["sizeBytes"], sha256=clip["sha256"])
+    seg.Bin(st.table, clock=st.s.clock).reserve(PROJECT, "o", slot, gone, (st.s.clock() + timedelta(minutes=15)).isoformat())
+    assert get(st, f"/{st.quote_id}/1/uses").json()["in_use"]                                # its price still holds
+    st.s.minutes(80)
+    plans, now = seg.Bin(st.table).read(st.quote_id, 1)[0]["plans"], st.s.clock()
+    for later in (timedelta(0), timedelta(days=4000)):
+        assert seg.uses(st.s.quotes, client, PROJECT, "o", st.quote_id, 1, clip, now + later, {}, plans)[1] is True      # however long ago: still held
+    asked = get(st, f"/{st.quote_id}/1/uses").json()
+    assert not asked["in_use"] and client.read("approval", {"key": "approval:" + gone}).code == "not_found"              # the question alone closes nothing
+    with monkeypatch.context() as m:
+        m.setattr(ls, "cancel", lambda *a, **k: {"state": "cancel_pending_confirmation"})    # no clear answer of the ledger
+        assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": asked["confirm"]})) == (409, "segment_in_use")
+        m.setattr(ls, "cancel", lambda *a, **k: (_ for _ in ()).throw(ls.StudioHeld("ledger_unavailable")))
+        assert code(post(st, f"/{st.quote_id}/1/bin", {"confirm": asked["confirm"]})) == (503, "segments_unavailable")
+    assert clips(st)[0]["state"] == "saved" and binned(st).status_code == 200
+    closed = client.read("approval", {"key": "approval:" + gone}).result
+    assert closed["state"] == "cancelled" and closed["lane"] == "" and closed["maxChargeNano"] == "0"                     # for good; a late approval is refused by it
 
 
 def test_the_bin_first_then_no_approval_gets_the_clip(lib):
@@ -277,22 +304,59 @@ def test_the_bin_first_then_no_approval_gets_the_clip(lib):
     assert st.table.rows == rows
 
 
+@pytest.mark.parametrize("setting", ["closed", "", None])
 @pytest.mark.parametrize("state", [seg.BINNED, seg.DELETING])
-def test_switched_off_again_the_marks_still_count_and_never_switched_on_nothing_is_touched(lib, monkeypatch, state):
+def test_a_lost_setting_overlooks_no_mark(lib, monkeypatch, state, setting):
+    """Switched off, set to nothing or taken away: the lasting row decides, not this program's setting."""
     st = lib
+    q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
+    hold = st.s.preview(q).json()
     assert binned(st).status_code == 200
     at = (seg.PARTITION, seg.Bin.key(st.quote_id, 1))
     st.table.rows[at] = {**st.table.rows[at], "doc": json.dumps({**json.loads(st.table.rows[at]["doc"]), "state": state})}
-    monkeypatch.setenv(seg.SETTING, "closed")
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
+    monkeypatch.delenv(seg.SETTING) if setting is None else monkeypatch.setenv(seg.SETTING, setting)
     assert code(get(st)) == (404, "segments_off")
-    assert code(st.s.redo(st.quote_id, {2: "synthetic again"})) == (422, "redo_base_unavailable")
-    monkeypatch.delenv(seg.SETTING)                                     # as in 5.4.4: no row is read or written
-    monkeypatch.setattr(st.table, "get_entity", lambda *a, **k: pytest.fail("the table was asked") if k.get("partition_key") == seg.PARTITION else None)
-    rows = {k: v for k, v in st.table.rows.items() if k[0] == seg.PARTITION}
+    assert code(st.s.redo(st.quote_id, {2: "synthetic again"})) == (422, "redo_base_unavailable")                      # no new plan
+    assert code(st.s.build(q, hold)) == (422, "redo_base_unavailable")                                                # and no approval of an old one
+
+
+def test_off_and_never_used_one_row_is_asked_for_and_none_is_written(lib, monkeypatch):
+    st = lib
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
+    monkeypatch.delenv(seg.SETTING)
+    asked, real = [], type(st.table).get_entity
+
+    def get_entity(*a, **k):
+        asked.append(k.get("row_key")) if k.get("partition_key") == seg.PARTITION else None
+        return real(st.table, *a, **k)
+    monkeypatch.setattr(st.table, "get_entity", get_entity)
     q = st.s.redo(st.quote_id, {2: "synthetic again"})
-    assert q.status_code == 201 or q.status_code == 200, q.text
-    assert st.s.build(q.json(), st.s.preview(q.json()).json()).status_code == 200
-    assert {k: v for k, v in st.table.rows.items() if k[0] == seg.PARTITION} == rows
+    assert q.status_code == 201 and st.s.build(q.json(), st.s.preview(q.json()).json()).status_code == 200
+    assert set(asked) == {seg.LIBRARY} and not [k for k in st.table.rows if k[0] == seg.PARTITION]
+
+
+def test_when_nobody_knows_whether_marks_count_there_is_no_new_plan(lib, monkeypatch):
+    st = lib
+    q = st.s.redo(st.quote_id, {2: "synthetic again"}).json()
+    hold = st.s.preview(q).json()
+    monkeypatch.setenv("STUDIO_VERSIONS_TABLE", "synthetic")
+    monkeypatch.delenv(seg.SETTING)
+
+    def down(self):
+        raise seg.SegmentUncertain("segments_unavailable")
+    monkeypatch.setattr(seg.Bin, "active", down)
+    assert st.s.redo(st.quote_id, {2: "synthetic again"}).status_code == 503
+    posts = st.s.fal.posts
+    assert st.s.build(q, hold).status_code == 503 and st.s.fal.posts == posts
+
+
+def test_the_list_says_when_the_ledger_named_only_the_newest(lib, monkeypatch):
+    import fal_capacity_ledger as fcl
+    assert "ledger_cut" not in get(lib).json()
+    assert seg.BUILDS_PAGE == fcl.BUILDS_PAGE
+    monkeypatch.setattr(seg, "BUILDS_PAGE", 1)
+    assert get(lib).json()["ledger_cut"] is True
 
 
 def test_the_list_says_when_it_is_not_whole(lib, monkeypatch):
