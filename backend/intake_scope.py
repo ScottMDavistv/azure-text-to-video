@@ -71,6 +71,7 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/film-versions/preview",
         rf"/projects/{_SCOPE_ID}/film-versions",
         rf"/projects/{_SCOPE_ID}/film-services/start",                            # 5.4.2: its Stop is a stop route below
+        rf"/projects/{_SCOPE_ID}/film-segments/{_SCOPE_ID}/[1-9][0-9]?/(?:bin|back)",  # 5.5: the bin of saved clips; deletes nothing
     )),
     # No HTTP route: only the worker's admission check consults this scope.
     RENDER_SCOPE: (),
