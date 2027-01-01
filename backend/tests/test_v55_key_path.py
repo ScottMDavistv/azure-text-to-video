@@ -584,5 +584,5 @@ def test_the_vaults_own_end_date_goes_to_the_ledger(p, monkeypatch):
     clips(p, [], monkeypatch)
     row = p.w.row("keyslot:clip")
     assert json.loads(row["active"])["vaultEnd"].startswith("2027-02-02") and row["seenExecution"] == "job-7"
-    got = p.client(ROLE_ADOPT_LONG).read("key_version", {"purpose": "clip", "use": "work"}).result
-    assert got["confirmed"] is True and got["execution"] == "job-7"
+    got = p.client(ROLE_ADOPT_LONG).read("key_worked", {"purpose": "clip"}).result
+    assert (got["confirmed"], got["execution"], got["workedAt"]) == (True, "job-7", None)

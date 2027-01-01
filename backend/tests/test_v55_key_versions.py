@@ -990,3 +990,45 @@ def test_a_notice_in_the_log_is_not_called_an_email(w):
     w.k.record_notice(w.collector, notice=notice)
     row = w.row("keynotice:" + notice)
     assert (row["state"], row["delivery"]) == ("logged", "not verified")
+
+
+def test_when_a_key_last_really_worked_comes_from_the_ledgers_rows_only(w):
+    worked = lambda who, p: w.k.read_worked(who, purpose=p)                       # noqa: E731
+    assert worked(w.collector, "billing")["confirmed"] is True and worked(w.collector, "billing")["workedAt"] is None             # loaded, but no whole run yet
+    w.take_over()
+    for p in ("billing", "requests"):
+        w.use(p, version=V[p], fp=FP[p], proof=False)
+    w.full_run(claimed=True)
+    assert all(worked(w.collector, p)["workedAt"] for p in ("billing", "requests"))
+    w.full_run()                                                                  # a run that did not say which keys it holds
+    assert worked(w.collector, "billing")["workedAt"] is None
+    refused("role_denied", worked, w.adopter, "billing")
+    assert worked(w.adopter, "clip")["workedAt"] is None
+    w.archived("item:x:000", w.use("clip", version=V["clip"], fp=FP["clip"], proof=False))
+    assert worked(w.adopter, "clip")["workedAt"]
+    other = Caller("another-job", w.adopter.role)
+    assert worked(other, "clip")["confirmed"] is False                            # another program with the same role did not load it
+
+
+def test_the_render_key_worked_only_with_a_shot_that_was_saved_and_billed(w):
+    replace_render(w)
+    w.clock.step(seconds=30)
+    w.resume(key=H("r2"), vault=NEW)
+    w.approve("a1", w.shots(1))
+    real = w.send
+    w.send = lambda wk, it: real(wk, it, key=H("r2"), vault=NEW)
+    w.complete_shot(w.worker(), "item:a1:000", archive=False)
+    assert w.k.read_worked(w.lane, purpose="render")["workedAt"] is None
+    w.archive("item:a1:000")
+    assert w.k.read_worked(w.lane, purpose="render")["workedAt"] and w.k.read_worked(w.lane, purpose="render")["version"] == NEW
+
+
+def test_the_stop_has_a_number_that_a_resume_changes(w):
+    first = w.k.read_stop_state(w.collector)
+    assert (first["admissionStopped"], first["dispatchStopped"], first["planOpen"], first["idle"], first["keyFence"]) == (True, True, False, True, "")
+    assert w.k.read_stop_state(w.collector)["stopVersion"] == first["stopVersion"]
+    w.resume(vault=V["render"])
+    assert w.k.read_stop_state(w.collector)["dispatchStopped"] is False
+    w.stop()
+    assert w.k.read_stop_state(w.collector)["stopVersion"] > first["stopVersion"]
+    refused("role_denied", w.k.read_stop_state, w.adopter)

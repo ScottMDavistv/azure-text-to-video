@@ -652,8 +652,7 @@ class KeyVersions:
             got = self._part(slot, "active") if self.may_return(acct, self.l._activation(acct)) else None
         _need(got is not None, "key_version_missing")
         return {"entry": ENTRIES[purpose], "version": got["version"], "keyIdFp": got["keyIdFp"],
-                "seen": self._seen(slot, got["version"]) is not None, "checksItself": got.get("itself") is True,
-                "confirmed": self._confirmed(slot, got) and slot.get("seenBy") == caller.oid, "execution": slot.get("seenExecution") or None}
+                "seen": self._seen(slot, got["version"]) is not None, "checksItself": got.get("itself") is True}
 
     def _confirmed(self, slot, part):
         """Really used lately, with the right key in it, and both end dates known from Fal and from the vault."""
@@ -802,6 +801,16 @@ class KeyVersions:
                        **({} if state == "candidate" else {"keyFence": self._fence_after(acct, purpose)}))
         return {"state": state}
 
+    def _paid_shot(self, att, part):
+        """The saved clip of this attempt, if Fal took it with exactly this key, it is saved, and the charge of that very request is there."""
+        if (att.get("vaultVersion"), att.get("keyIdFp"), att["state"]) != (part["version"], part["keyIdFp"], SUBMITTED):
+            return None
+        item, bind, clip = (self.l._get(k + att["item"]) for k in ("", "bind:", "archive:"))
+        good = (item is not None and item.get("lane") == "long-video" and item["state"] == FINAL and item.get("conflict") is not True
+                and bind is not None and bind["attemptId"] == att["RowKey"] and int(json.loads(item.get("debits") or "{}").get(bind["requestId"], 0)) > 0
+                and (clip or {}).get("bindId") == bind["bindId"])
+        return clip if good else None
+
     def prove_render(self, caller):
         """The first finished paid shot with the new key: Fal took it, the clip is saved, the charge is matched. Worked out
         from the ledger's own rows. Each send writes down the activation, the version and the key it used (``bind_sends``); only a
@@ -813,17 +822,43 @@ class KeyVersions:
         if cand is None or act is None or (act["vaultVersion"], act["keyIdFp"]) != (cand["version"], cand["keyIdFp"]):
             return {"state": "waiting"}
         for att in self.l._rows("attempt:"):
-            if (att.get("activationId"), att.get("vaultVersion"), att.get("keyIdFp")) != (acct["activationId"], cand["version"], cand["keyIdFp"]):
+            if att.get("activationId") != acct["activationId"] or not self._paid_shot(att, cand):
                 continue
-            item, bind = self.l._get(att["item"]), self.l._get("bind:" + att["item"])
-            if (item is None or item.get("lane") != "long-video" or item["state"] != FINAL or item.get("conflict") is True
-                    or att["state"] != SUBMITTED or bind is None or bind["attemptId"] != att["RowKey"] or int(json.loads(item.get("debits") or "{}").get(bind["requestId"], 0)) <= 0
-                    or (self.l._get("archive:" + item["RowKey"]) or {}).get("bindId") != bind["bindId"]):
-                continue
+            item = self.l._get(att["item"])
             self.l._finish(acct, [self._promote(slot), self.l._audit("keyProven", caller, purpose="render", version=cand["version"],
                                                                      item=item["RowKey"], attempt=att["RowKey"])], keyFence=self._fence_after(acct, "render"))
             return {"state": "active"}
         return {"state": "waiting"}
+
+    def read_worked(self, caller, *, purpose):
+        """For the rollout and for R258: does the job that asks really use this key, and when did the key last really work? Only from the
+        ledger's own rows: billing and requests from the last whole run, the clip key from a saved clip, the render key from a shot that
+        Fal took, that was saved and billed. None: no such row, so it is not known."""
+        _purpose(purpose)
+        self.l._role(caller, _USER[purpose])
+        acct, slot = self.l._begin(), self._slot(purpose)
+        _need(slot is not None, "keys_not_started")
+        part = self._in_use(purpose, slot, self.l._activation(acct))
+        mine = {"version": part["version"], "keyIdFp": part["keyIdFp"]}
+        if purpose in _ONE_RUN:
+            epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
+            tick, obs, rec = (self.l._get(k) for k in (f"ev:tick:d-{epoch}-g{gen}", f"ev:obs:e{epoch:010d}-g{gen:012d}", f"ev:recon:r-{epoch}-g{gen}"))
+            with_it = lambda r: {k: v for k, v in (json.loads(r.get("keyUses") or "{}").get(purpose) or {}).items() if k in mine} == mine             # noqa: E731
+            good = None not in (tick, obs, rec) and obs.get("ok") is True and rec.get("readStatus") == "read" and tick.get("tagsRead") is True and all(map(with_it, (tick, obs, rec)))
+            at = [tick["committedAt"]] if good else []
+        elif purpose == "clip":
+            at = [r["committedAt"] for r in self.l._rows("archive:") if (r.get("keyVersion"), r.get("keyIdFp")) == (part["version"], part["keyIdFp"])]
+        else:
+            at = [c["committedAt"] for c in (self._paid_shot(a, part) for a in self.l._rows("attempt:")) if c]
+        return {"version": part["version"], "confirmed": self._confirmed(slot, part) and slot.get("seenBy") == caller.oid,
+                "execution": slot.get("seenExecution") or None, "workedAt": max(at, key=_utc) if at else None}
+
+    def read_stop_state(self, caller):
+        """For R258: is everything stopped, is nothing open, and is it still the same stop as at the last look?"""
+        self.l._role(caller, ROLE_COLLECT)
+        acct = self.l._begin()
+        return {"asOf": _iso(self._now()), "admissionStopped": acct.get("admissionStopped") is True, "dispatchStopped": acct.get("dispatchStopped") is True,
+                "stopVersion": int(acct.get("stopVersion", 0)), "planOpen": self.l._fence(acct) is not None, "idle": self.l._idle(acct), "keyFence": acct.get("keyFence") or ""}
 
     def _discardable(self, caller, purpose, version):
         self.l._role(caller, ROLE_API)
@@ -968,4 +1003,4 @@ METHODS = {
     "record_key_proof": "record_proof", "prove_render_key": "prove_render", "key_start_values": "read_start_preview", "key_status": "read_status", "key_check": "read_check",
     "key_permit_values": "read_permit_preview", "key_discard_values": "read_discard_preview", "key_close_values": "read_close_preview",
     "key_close": "close_unclear", "key_use_begin": "begin_use", "key_use_end": "end_use", "key_record_archive": "record_archive", "key_notices": "read_notices", "record_key_notice": "record_notice", "key_open_check": "read_open_check", "key_permit": "read_permit",
-    "key_switch_off": "read_switch_off", "key_unclear": "read_unclear", "key_version": "read_version"}
+    "key_switch_off": "read_switch_off", "key_unclear": "read_unclear", "key_version": "read_version", "key_worked": "read_worked", "key_stop_state": "read_stop_state"}

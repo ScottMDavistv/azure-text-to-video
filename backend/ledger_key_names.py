@@ -58,7 +58,9 @@ KEY_READS = {      # name: (roles, arguments, the answer, whether null means "no
     "key_switch_off": ((ROLE_KEYS, _COLLECT), {}, {"versions": "any"}, False),
     "key_unclear": ((_COLLECT, _ADOPT, _LONG), {}, _ASKED, True),
     "key_version": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str", "use": "str"},
-                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool", "checksItself": "bool", "confirmed": "bool", "execution": "str?"}, False),
+                    {"entry": "str", "version": "str", "keyIdFp": "sha256", "seen": "bool", "checksItself": "bool"}, False),
+    "key_worked": ((_COLLECT, _ADOPT, _LONG), {"purpose": "str"}, {"version": "str", "confirmed": "bool", "execution": "str?", "workedAt": "iso?"}, False),
+    "key_stop_state": ((_COLLECT,), {}, {"asOf": "iso", "admissionStopped": "bool", "dispatchStopped": "bool", "stopVersion": "int", "planOpen": "bool", "idle": "bool", "keyFence": "str"}, False),
 }
 NEEDS_NEW_SIGN_IN = ("key_permit_issue", "key_discard", "key_close")      # the writer passes the claims of ADMIN's own token
 KEY_REFUSALS = (

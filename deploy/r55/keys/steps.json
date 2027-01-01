@@ -118,6 +118,76 @@
     "render": "the same"
    },
    "keep": []
+  },
+  "keys-used-reader": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "used",
+    "billing",
+    "requests"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "billingConfirmed": true,
+    "requestsConfirmed": true
+   },
+   "keep": []
+  },
+  "keys-used-clip": {
+   "part": "clip",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "used",
+    "clip"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "clipConfirmed": true
+   },
+   "keep": []
+  },
+  "keys-used-render": {
+   "part": "render",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "used",
+    "render"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "renderConfirmed": true
+   },
+   "keep": []
+  },
+  "keys-caller": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "service-used"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "nothingToDo": true,
+    "asked": 200
+   },
+   "keep": []
   }
  },
  "stages": [
@@ -204,7 +274,9 @@
       "FAL_KEY_SERVICE_AUDIENCE": "@@KEYS_APP_AUDIENCE@@"
      },
      "probes": [
-      "keys-recorded-reader"
+      "keys-recorded-reader",
+      "keys-used-reader",
+      "keys-caller"
      ],
      "watch": {
       "marker": "r184.collector_tick",
@@ -261,8 +333,8 @@
        "matched.requests"
       ],
       "in_order": "over.generation",
-      "runs": 3,
-      "minutes": 40
+      "runs": 4,
+      "minutes": 45
      }
     },
     {
@@ -272,7 +344,8 @@
       "LEDGER_KEY_VERSIONS": "1"
      },
      "probes": [
-      "keys-recorded-clip"
+      "keys-recorded-clip",
+      "keys-used-clip"
      ],
      "watch": {
       "marker": "\"job\": \"adopter\"",
@@ -297,7 +370,8 @@
       "LEDGER_KEY_VERSIONS": "1"
      },
      "probes": [
-      "keys-recorded-render"
+      "keys-recorded-render",
+      "keys-used-render"
      ],
      "watch": {
       "marker": "\"lane\": \"long-video\"",
