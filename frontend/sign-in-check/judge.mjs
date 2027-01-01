@@ -15,7 +15,7 @@ export function facts(token) {
       ['ver', claims.ver, typeof claims.ver === 'string'],
       ['iat', claims.iat, Number.isInteger(claims.iat)],
       ['auth_time', claims.auth_time, Number.isInteger(claims.auth_time)],
-      ['amr', claims.amr, Array.isArray(claims.amr) && claims.amr.every((m) => typeof m === 'string')],
+      ['amr', claims.amr, Array.isArray(claims.amr) && claims.amr.length > 0 && claims.amr.every((m) => typeof m === 'string' && m)],
     ].filter(([, , good]) => !good).map(([name, value]) => `${name} ${value === undefined ? 'missing' : 'malformed'}`),
     methods: claims.amr === undefined ? null : Array.isArray(claims.amr) ? claims.amr.filter((m) => /^[a-z0-9_]{1,20}$/.test(m)) : [],
   }
@@ -26,6 +26,7 @@ export function facts(token) {
 export function judge({ before, renewed, again, pressedAt }) {
   const all = [before, renewed, again]
   return [
+    ['Nothing in any token is missing or malformed', all.every((f) => Array.isArray(f.problems) && f.problems.length === 0)],
     ['Every token is of version 2.0', all.every((f) => f.version === '2.0')],
     ['The sign-in time is in every token, as a whole number', all.every((f) => f.signInTimeKind === 'whole number')],
     ['The sign-in methods are in every token', all.every((f) => f.methods !== null)],

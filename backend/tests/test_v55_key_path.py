@@ -18,7 +18,7 @@ import fal_key_jobs as jobs
 import ledger_adopter_main
 import ledger_worker_main
 import test_r184_capacity_ledger as base
-from fal_capacity_ledger import (ROLE_ADOPT_LONG, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, confirm_hash)
+from fal_capacity_ledger import (ROLE_ADOPT_LONG, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, confirm_hash)
 from fal_key_service.service import KeyService, KeyVault
 from ledger_client import COMMITTED, REFUSED, LedgerClient
 from ledger_key_names import ENTRIES, KEY_COMMANDS, KEY_READS, ROLE_KEYS
@@ -43,8 +43,14 @@ def signed(claims):
 class Path:
     def __init__(self, monkeypatch, on=True):
         self.monkeypatch = monkeypatch
+
+        class Ends(dict):                                                    # what the vault says with each key it gives
+            def get(self, _):
+                return (datetime.now(timezone.utc) + timedelta(days=24)).isoformat()
+        monkeypatch.setattr("studio_vault_credentials.ENDS", Ends())
         self.w = w = World()
         w.ledger.bind_sends = False                                          # only the writer's own switch turns it on
+        w.collector, w.adopter = Caller(str(uuid.UUID(int=WHO[ROLE_COLLECT])), ROLE_COLLECT), Caller(str(uuid.UUID(int=WHO[ROLE_ADOPT_LONG])), ROLE_ADOPT_LONG)
         w.clock.t = datetime.now(timezone.utc).replace(microsecond=0)        # tokens are checked against the real clock
         w.new_epoch()
         jwks = MagicMock()
@@ -165,7 +171,7 @@ def test_the_sign_in_comes_from_the_token_and_from_nowhere_else(p):
 
 # ---------------------------------------------------------------- the balance reader
 def _as_recorded(real, client, purpose, version, fp, proof):
-    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof})
+    o = client.command("key_use_begin", {"purpose": purpose, "version": version, "key_id_fp": fp, "proof": proof, **jobs._loaded_with(purpose, version)})
     assert o.kind == COMMITTED and o.result["state"] == "right_key", o.code
     return o.result["useId"]
 
@@ -445,7 +451,7 @@ def test_the_first_saved_clip_proves_the_clip_key(p, monkeypatch):
     p.w.resume(vault=V["render"])                                            # clips are saved while a video is being built
     saved = [{"position": 1, "state": "archived", "detail": "recorded"}]
     assert clips(p, saved, monkeypatch) == (0, new, {"proof": "candidate"})  # said, but the ledger has no such clip
-    assert clips(p, saved, monkeypatch, work=lambda: p.w.archived("item:a1:000") and None) == (0, new, {"proof": "active"})
+    assert clips(p, saved, monkeypatch, work=lambda: p.w.archived("item:a1:000", list(json.loads(p.w.row("keyruns:clip")["runs"]))[-1]) and None) == (0, new, {"proof": "active"})
     assert clips(p, [], monkeypatch)[1] == new                               # in use at once, also while a video is being built
     assert p.w.slot("clip")["active"]["version"] == new and p.w.k.read_switch_off(p.w.keys) == {"versions": []}
 
@@ -525,8 +531,58 @@ def test_the_rendering_job_shows_its_key_to_the_ledger_before_it_sends(p):
     client = p.client(ROLE_DISPATCH["long-video"])
     env = {"STUDIO_FAL_RENDER_SECRET_VERSION": V["render"]}
     p.w.use("render", version=V["render"], fp=H("r"), proof=False)
-    jobs.lane_loaded(client, env, lambda: pytest.fail("seen today, so not loaded again"))
+    uses = []
+    jobs.lane_loaded(client, jobs.lane_key(client, env, lambda: pytest.fail("seen today, so not loaded again"), uses))
     p.w.clock.step(hours=25)
     with pytest.raises(jobs.KeyVersionUnknown):
-        jobs.lane_loaded(client, env, lambda: "another:x")
+        jobs.lane_loaded(client, jobs.lane_key(client, env, lambda: "another:x", uses))
+    assert uses == []
     assert next(k for k in p.client(ROLE_API).read("key_status").result["keys"] if k["purpose"] == "render")["state"] == "wrong_key"
+
+
+# ---------------------------------------------------------------- WorkSpace, V11 round 3
+def open_runs(p, purpose):
+    return json.loads(p.w.row("keyruns:" + purpose)["runs"])
+
+
+def test_each_job_is_written_down_while_it_holds_a_key_and_taken_off_after(p, monkeypatch):
+    seen = []
+    monkeypatch.setattr(p.w, "full_run", lambda real=p.w.full_run, **kw: (seen.append([len(open_runs(p, x)) for x in ("billing", "requests")]), real(**kw)))
+    assert reader_run(p, Source())[0] == 0
+    assert seen == [[1, 1]] and open_runs(p, "billing") == open_runs(p, "requests") == {}
+    assert clips(p, [], monkeypatch, work=lambda: seen.append(len(open_runs(p, "clip"))) and None)[0] == 0
+    assert seen[-1] == 1 and open_runs(p, "clip") == {}
+    with pytest.raises(ZeroDivisionError):                                       # also when the job falls over
+        clips(p, [], monkeypatch, work=lambda: 1 // 0)
+    assert open_runs(p, "clip") == {}
+
+
+def test_a_rendering_job_that_loaded_its_key_is_written_down_and_taken_off(p, monkeypatch):
+    seen = []
+    monkeypatch.setattr(jobs, "begin_use", lambda client, purpose, version, key, *, proof, real=jobs.begin_use: seen.append(_as_recorded(real, client, purpose, version, H("r"), proof)) or seen[-1])
+    client = p.client(ROLE_DISPATCH["long-video"])
+    uses, loads = [], []
+    read = jobs.lane_key(client, {"STUDIO_FAL_RENDER_SECRET_VERSION": V["render"]}, lambda: loads.append(1) or KEY, uses)
+    read(), read()
+    assert len(loads) == 2 and len(uses) == 1 == len(open_runs(p, "render"))     # one run, however often it loads
+    jobs.end_uses(client, uses)
+    assert open_runs(p, "render") == {}
+
+
+def test_a_saved_clip_is_recorded_with_the_key_that_fetched_it():
+    sent = []
+    plain = SimpleNamespace(command=lambda name, args=None, **kw: sent.append((name, args)), read=lambda *a: "as before")
+    named = jobs.clip_client(plain, "u" * 32)
+    named.command("record_archive", {"bind_id": "b"})
+    named.command("record_final", {"approval_id": "a"})
+    assert sent == [("key_record_archive", {"bind_id": "b", "use_id": "u" * 32}), ("record_final", {"approval_id": "a"})] and named.read("x") == "as before"
+
+
+def test_the_vaults_own_end_date_goes_to_the_ledger(p, monkeypatch):
+    monkeypatch.setattr("studio_vault_credentials.ENDS", {(ENTRIES["clip"], V["clip"]): "2027-02-02T00:00:00+00:00"})
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "job-7")
+    clips(p, [], monkeypatch)
+    row = p.w.row("keyslot:clip")
+    assert json.loads(row["active"])["vaultEnd"].startswith("2027-02-02") and row["seenExecution"] == "job-7"
+    got = p.client(ROLE_ADOPT_LONG).read("key_worked", {"purpose": "clip"}).result
+    assert (got["confirmed"], got["execution"], got["workedAt"]) == (True, "job-7", None)

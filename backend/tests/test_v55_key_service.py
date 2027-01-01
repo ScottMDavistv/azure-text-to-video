@@ -151,21 +151,21 @@ def test_a_pair_lives_five_minutes_and_an_invented_permit_gets_none(s):
     assert not s.service._pairs or len(s.service._pairs) <= 1
 
 
-def http(status):
+def http(status, by_the_vault=True):
     from azure.core.exceptions import HttpResponseError
     error = HttpResponseError("text with " + KEY)
-    error.status_code = status
+    error.status_code, error.error = status, SimpleNamespace(code="Forbidden") if by_the_vault else None
     return error
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 429])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 429])
 def test_a_refusal_of_the_vault_is_final_and_changes_nothing(s, status):
     s.secrets.fail = http(status)
     refuses("vault_refused", save, s, permit(s))
     assert s.w.slot("billing")["candidate"] is None and s.secrets.held == {}
 
 
-@pytest.mark.parametrize("fail", ["after", http(500), http(503), http(408), OSError("x")])
+@pytest.mark.parametrize("fail", ["after", http(500), http(503), http(408), http(409), http(412), http(403, by_the_vault=False), http(429, by_the_vault=False), OSError("x")])
 def test_an_unclear_write_is_reported_and_never_repeated(s, fail):
     s.secrets.fail = fail
     p = permit(s)

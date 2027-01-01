@@ -137,21 +137,66 @@ def connect(env):
         assert check(*args, **env)[0] == 1
 
 
-def test_the_ledgers_own_word_about_its_stops(tmp_path):
-    (tmp_path / "ledger_identity.py").write_text('''
-import os
+STAND_IN = '''
+import json, os
 from types import SimpleNamespace as N
 def connect(env):
-    def read(name, args):
-        assert (name, args) == ("account", {})
-        off = os.environ.get("OFF")
-        if off == "away":
-            return N(kind="unavailable", code=None, result=None)
-        return N(kind="committed", code=None, result={"asOf": "2027-01-01T00:00:00+00:00", "balanceNano": "1", "planOpen": off == "open", "admissionStopped": True, "dispatchStopped": off != "sending"})
+    def read(name, args=None):
+        got = json.loads(os.environ["SAYS"]).get(name + ":" + (args or {}).get("purpose", ""))
+        return N(kind="unavailable", code=None, result=None) if got is None else N(kind="committed", code=None, result=got)
     return N(read=read)
-''')
+'''
+
+
+def test_the_ledgers_own_word_about_its_stops(tmp_path):
+    (tmp_path / "ledger_identity.py").write_text(STAND_IN)
+    good = {"asOf": "2027-01-01T00:00:00+00:00", "admissionStopped": True, "dispatchStopped": True, "stopVersion": 7, "planOpen": False, "idle": True, "keyFence": ""}
     env = {"PYTHONPATH": str(tmp_path), "CONTAINER_APP_JOB_EXECUTION_NAME": "job-1"}
-    code, said = check("stops", **env)
-    assert code == 0 and said == {"check": "keys-stops", "run": "job-1", "pass": True, "asOf": "2027-01-01T00:00:00+00:00", "admissionStopped": True, "dispatchStopped": True, "planOpen": False}
-    for off in ("away", "open", "sending"):
-        assert check("stops", **env, OFF=off)[0] == 1
+    code, said = check("stops", **env, SAYS=json.dumps({"key_stop_state:": good}))
+    assert code == 0 and said == {"check": "keys-stops", "run": "job-1", "pass": True, **good}
+    for bad in ({"admissionStopped": False}, {"dispatchStopped": False}, {"planOpen": True}, {"idle": False}, {"keyFence": "retire"}):
+        assert check("stops", **env, SAYS=json.dumps({"key_stop_state:": {**good, **bad}}))[0] == 1, bad
+    assert check("stops", **env, SAYS="{}")[0] == 1
+
+
+def test_used_needs_the_jobs_own_confirmed_use_of_every_key(tmp_path):
+    (tmp_path / "ledger_identity.py").write_text(STAND_IN)
+    use = {"version": "a" * 32, "confirmed": True, "execution": "job-9", "workedAt": None}
+    env = {"PYTHONPATH": str(tmp_path)}
+    code, said = check("used", "billing", "requests", **env, SAYS=json.dumps({"key_worked:billing": use, "key_worked:requests": use}))
+    assert code == 0 and said["billingConfirmed"] is said["requestsConfirmed"] is True and said["billing"] == use
+    for other in ({"key_worked:billing": use}, {"key_worked:billing": use, "key_worked:requests": {**use, "confirmed": False}}):
+        assert check("used", "billing", "requests", **env, SAYS=json.dumps(other))[0] == 1
+    assert check("used", **env, SAYS="{}")[0] == 1
+
+
+@pytest.mark.parametrize("versions, answer, good, asked", [([], 200, True, 1), ([], 403, False, 1), ([{"purpose": "clip"}], 200, False, 0)])
+def test_the_key_service_is_asked_with_the_jobs_own_identity_and_never_when_it_would_switch_something_off(tmp_path, versions, answer, good, asked):
+    (tmp_path / "ledger_identity.py").write_text(STAND_IN)
+    (tmp_path / "fal_key_callers.py").write_text("def bearer(env):\n    return 'Bearer mine'\n")
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            self.send_response(answer)
+            self.send_header("content-length", "0")
+            self.end_headers()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        code, said = check("service-used", PYTHONPATH=str(tmp_path), FAL_KEY_SERVICE_URL=f"http://127.0.0.1:{server.server_address[1]}", SAYS=json.dumps({"key_switch_off:": {"versions": versions}}))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (code == 0) is good is said["pass"] and seen == [("/v1/tidy", "Bearer mine")] * asked
+
+
+def test_each_job_has_to_show_its_own_real_use_before_the_rollout_goes_on():
+    by = {s["id"]: s for s in steps()}
+    assert set(by["keys-reader"]["probes"]) >= {"keys-used-reader", "keys-caller"} and by["keys-reader"]["watch"]["runs"] == 4     # one key a run is confirmed by Fal
+    assert "keys-used-clip" in by["keys-clip"]["probes"] and "keys-used-render" in by["keys-render"]["probes"]
