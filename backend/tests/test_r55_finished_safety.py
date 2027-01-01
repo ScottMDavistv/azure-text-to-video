@@ -129,7 +129,7 @@ def test_every_language_passes_by_itself_and_a_sound_nobody_can_hear_does_not(on
     assert state(st, version=vid(1)) == "checking" and st.look()["state"] == "ready"
     assert st.get(f"film-versions/{vid(1)}/file/en").status_code == 200
     assert code(st.get(f"film-versions/{vid(1)}/file/fr")) == (409, "content_held") and code(st.get(f"film-versions/{vid(1)}/file/ar")) == (409, "content_not_checked")
-    assert code(st.get(f"film-versions/{vid(1)}/captions"))[0] == 409
+    assert [c["language"] for c in st.get(f"film-versions/{vid(1)}/captions").json()["captions"]] == ["en"]                 # a language that is held back takes only its own along
     assert [(f["field"], f["language"]) for f in wish(st, version=vid(1)).json()["findings"]] == [("sound", "fr")]
 
 
