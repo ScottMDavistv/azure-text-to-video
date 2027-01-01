@@ -185,7 +185,7 @@ function secureStudio({ readAccount }) {
     './mockJourney.mjs': journey, './statusPolling.mjs': {},
     './composer/questions.mjs': { readyToConfirm: () => true },
     './composer/brandTerms.mjs': { DEFAULT_BRAND_TERMS: [] },
-    './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
+    './firstVisit.mjs': { afterFirstRead: () => ({}) }, './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
     './StudioJobList': { StudioJobList: () => null }, './StudioAdmin': { StudioAdmin: () => null }, './StudioStart': { __esModule: true, default: () => null },
     './LongVideoStudio': { __esModule: true, default: LongVideoScreen },
     './LedgerSetup': { __esModule: true, default() { throw new Error('The default-off Ledger setup must not mount') } },

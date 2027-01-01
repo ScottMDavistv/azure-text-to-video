@@ -99,7 +99,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './statusPolling.mjs': {},
     './composer/questions.mjs': { readyToConfirm: () => true },
     './composer/brandTerms.mjs': { DEFAULT_BRAND_TERMS: [] },
-    './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': savedJobExports,
+    './firstVisit.mjs': { afterFirstRead: () => ({}) }, './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': savedJobExports,
     './StudioJobList': { StudioJobList: MyJobs },
     './StudioAdmin': { StudioAdmin: Admin },
     './StudioStart': { default() { throw new Error('The start page must not mount without the Studio pages') } },

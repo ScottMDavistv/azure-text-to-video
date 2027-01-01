@@ -18,7 +18,8 @@ import StudioStart from './StudioStart'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
-import { readProjects, rememberProjects, wakingWait } from './studioProjectCache.mjs'
+import { afterFirstRead } from './firstVisit.mjs'
+import { readProjects, rememberProjects } from './studioProjectCache.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -86,6 +87,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [projectListRevision, setProjectListRevision] = useState(0)
   const [projectListRead, setProjectListRead] = useState(0)        // read again by itself while the server starts
   const [projectListWaking, setProjectListWaking] = useState(false)
+  const [projectListAsk, setProjectListAsk] = useState(false)      // 5.5 (R161): Microsoft wants a press before the first list
   const wakeTries = useRef(0)
   const manualProjectSelection = useRef(false)
   const restoredJob = useRef(false)
@@ -226,10 +228,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       }
     }).catch(cause => {
       if (task.signal.aborted) return
-      const wait = wakingWait(cause, wakeTries.current)                 // 5.5: a server that is starting is not an error
-      if (wait !== null) {
+      const { wait, waking, ask } = afterFirstRead(cause, wakeTries.current)     // 5.5: a server that is starting is not an error
+      if (wait !== undefined) {
         wakeTries.current++
-        setProjectListWaking(true)
+        setProjectListWaking(waking === true)
         again = window.setTimeout(() => setProjectListRead(n => n + 1), wait)
         return
       }
@@ -238,6 +240,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         rememberProjects(browserStore, accountIdentity, [], '')
         setProjects(null)
       }
+      setProjectListAsk(ask === true)
       setProjectListError(true)
     })
     return () => { task.abort(); window.clearTimeout(again) }
@@ -922,7 +925,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   // 5.4.2: until a project is open, one plain page. The earlier test forms are only behind "Other tools".
   if (studioPages && projectPicker && !studioOneClip && !creationUncertain && otherTools !== projectId) return (
-    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError} waking={projectListWaking}
+    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError} ask={projectListAsk} waking={projectListWaking}
       retry={() => { wakeTries.current = 0; setProjectListError(false); setProjectListRevision(n => n + 1) }}
       open={id => {
         if (!projects?.some(project => project.id === id)) return
