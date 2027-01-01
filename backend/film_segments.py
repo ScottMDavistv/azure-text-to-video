@@ -72,8 +72,13 @@ def on(env):
 
 def marks_count(env, table):
     """Was a clip ever put into the bin here? The lasting row says so, whatever this program's setting is. Asked for every plan that
-    wants a saved clip. ``table``: a function. Without the versions table there never was a library. SegmentUncertain: nobody knows."""
-    return on(env) or (bool(env.get("STUDIO_VERSIONS_TABLE")) and Bin(table()).active())
+    wants a saved clip. ``table``: a function. SegmentUncertain: nobody knows, also when the table's setting is missing: "never" needs
+    the table's own answer."""
+    if on(env):
+        return True
+    if not env.get("STUDIO_VERSIONS_TABLE"):
+        raise SegmentUncertain("segments_unavailable")
+    return Bin(table()).active()
 
 
 def fal_days(env):
@@ -318,9 +323,7 @@ class _NotThere:
 
 def without_binned(container, env, table):
     """For a redo and for the approval of one: a clip in the bin is refused as any missing clip is, before anything is paid.
-    Without the versions table: the container itself. ``table``: a function, called only when a saved clip is looked at."""
-    if not on(env) and not env.get("STUDIO_VERSIONS_TABLE"):
-        return container
+    ``table``: a function, called only when a saved clip is looked at."""
 
     def binned(quote_id, position):
         from azure.core.exceptions import ServiceRequestError

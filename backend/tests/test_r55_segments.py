@@ -138,8 +138,6 @@ def test_off_there_is_no_route_and_no_row(lib, monkeypatch):
     for answer in (get(st), get(st, f"/{st.quote_id}"), get(st, f"/{st.quote_id}/1/file"), get(st, f"/{st.quote_id}/1/uses"), post(st, f"/{st.quote_id}/1/bin", {"confirm": "x"}), post(st, f"/{st.quote_id}/1/back")):
         assert code(answer) == (404, "segments_off")
     assert all(k[0] != seg.PARTITION for k in st.table.rows)
-    held = object()
-    assert seg.without_binned(held, {}, None) is held                                    # no versions table: there never was a library
 
 
 @pytest.mark.parametrize("tail,status", [("/{q}/3/file", 404), ("/{q}/0/file", 404), ("/{q}/100/file", 404), ("/00000000-0000-4000-8000-000000000001", 404), ("/{q}/3/uses", 404)])
@@ -448,3 +446,11 @@ def test_the_pause_of_the_studio_stops_the_bin_and_its_own_scope_opens_it(lib, m
     monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "film-versions")
     assert post(st, f"/{st.quote_id}/1/bin", {"confirm": confirm}).status_code == 200 and post(st, f"/{st.quote_id}/1/back").status_code == 200
+
+
+@pytest.mark.parametrize("setting", [None, "closed"])
+def test_without_the_table_nobody_may_say_that_no_clip_was_ever_in_the_bin(setting):
+    """A lost table setting is no proof that the library was never used: a plan that wants a saved clip is refused."""
+    env = {} if setting is None else {seg.SETTING: setting}
+    with pytest.raises(seg.SegmentUncertain):
+        seg.marks_count(env, lambda: pytest.fail("there is no table to ask"))

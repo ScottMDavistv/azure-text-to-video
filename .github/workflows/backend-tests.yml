@@ -16,16 +16,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Every test file of backend/tests, in four parts side by side: in one run they no longer fit into an hour (release 5.5).
-  # The job below fails unless all four passed.
+  # Every test file of backend/tests, in twelve parts side by side: in one run they no longer fit into an hour (release 5.5).
+  # No test is left out. The job below fails unless all twelve passed.
   regression:
-    name: Backend regression, part ${{ matrix.part }} of 4
+    name: Backend regression, part ${{ matrix.part }} of 12
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       PYTHONPATH: backend
       VIDEO_PROVIDER: disabled
@@ -56,7 +56,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt
-          python -m pip install jsonschema==4.26.0
+          python -m pip install jsonschema==4.26.0 pytest-xdist==3.6.1
 
       - name: Install FFmpeg for the media tests
         run: |
@@ -72,10 +72,16 @@ jobs:
           python -c "import jsonschema"
           mapfile -t all < <(find backend/tests -name 'test_*.py' | LC_ALL=C sort)
           mine=()
-          for i in "${!all[@]}"; do (( i % 4 == PART - 1 )) && mine+=("${all[$i]}"); done
+          for i in "${!all[@]}"; do (( i % 12 == PART - 1 )) && mine+=("${all[$i]}"); done
           echo "${#mine[@]} of ${#all[@]} test files"
           test "${#mine[@]}" -gt 0
-          python -m pytest -q --durations=15 "${mine[@]}"
+          # The rollout rehearsals mostly wait for the stand-in of Azure, each in a folder of its own: four at a time.
+          slow=(); rest=()
+          for f in "${mine[@]}"; do case "$f" in *rollout*.py|*old_entries_script.py) slow+=("$f");; *) rest+=("$f");; esac; done
+          failed=0
+          if (( ${#rest[@]} )); then python -m pytest -q --durations=15 "${rest[@]}" || failed=1; fi
+          if (( ${#slow[@]} )); then python -m pytest -q --durations=15 -n 4 "${slow[@]}" || failed=1; fi
+          exit "$failed"
 
   backend-tests:
     name: Backend tests (Python 3.12)
@@ -97,7 +103,7 @@ jobs:
       AZURE_TENANT_ID: ''
       AZURE_SUBSCRIPTION_ID: ''
     steps:
-      - name: All four parts of the regression tests passed
+      - name: All twelve parts of the regression tests passed
         env:
           RESULT: ${{ needs.regression.result }}
         run: test "$RESULT" = success
