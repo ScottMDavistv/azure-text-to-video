@@ -471,4 +471,5 @@ def test_a_report_of_several_lines_counts_only_whole(w):
 def test_a_report_of_several_lines_that_is_not_right_does_not_count(w, over, why):
     several(w, **over)
     w.pace = 0.003
+    w.plan["stages"][1]["steps"][0]["watch"]["minutes"] = 200 if None in over.values() else 60      # a missing line is asked for twelve times first
     assert w.run() == 2 and why in w.said and "were not seen" in w.receipt["why"], w.said[-1500:]
