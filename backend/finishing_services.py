@@ -178,12 +178,12 @@ class Services:
 
     def speak(self, words, language, name):
         """One sentence as 48 kHz 16-bit mono samples."""
-        if name not in voice.LANGUAGES[language][1]:
+        if not voice.known_voice(language, name):
             raise MediaRefused("speech_refused")
         self._prove("STUDIO_SPEECH_RESOURCE", "STUDIO_SPEECH_URL", self.env["STUDIO_SPEECH_SKU"].split("/"))
         token, tag = self.token(SCOPE), quoteattr(name[:5])
         body = f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang={tag}><voice name={quoteattr(name)}>{escape(words)}</voice></speak>".encode()
-        self.meter.take("speech", voice.billed(words))
+        self.meter.take(voice.unit(name), voice.billed(words))
         data = self._call(self.env["STUDIO_SPEECH_URL"], {"Authorization": f"Bearer aad#{self.env['STUDIO_SPEECH_RESOURCE']}#{token}",
                                                           "Content-Type": "application/ssml+xml", "X-Microsoft-OutputFormat": "raw-48khz-16bit-mono-pcm"},
                           body, MAX_SPEECH, "speech_refused")

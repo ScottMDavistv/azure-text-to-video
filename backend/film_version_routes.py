@@ -264,7 +264,7 @@ def _plan(project, authorization, doc):
         if type(doc["voice"]) is not dict or "together" in doc["voice"]:      # never asked for: the server's own switch decides
             raise voice.VoiceRefused("voice_settings_invalid")
         settings["voice"] = voice.checked({**doc["voice"], **({"together": True} if one_file_on() else {})}, script, base["shots"])
-        settings["units"] = {"speech": sum(r["billed"] for r in settings["voice"]["languages"])}
+        settings["units"] = voice.units(settings["voice"])
     if "words" in parts:
         if type(doc["words"]) is dict and doc["words"].get("task") == "describe":
             raise voice.VoiceRefused("words_settings_invalid")       # only describe_film makes these
@@ -285,6 +285,11 @@ _PARTS = {"film": [{"logo"}], "stills": [{"logo"}], "voice": [{"voice"}, {"voice
 def services_on():
     """The rollout sets this only together with the services, versions and prices that the job has too."""
     return os.environ.get("STUDIO_FINISHING_SERVICES") == "1"
+
+
+def hd_on(limits):
+    """5.5 (R256): the high-definition voices are offered and accepted only with a price of their own."""
+    return services_on() and limits.services is not None and "speech_hd" in limits.rates
 
 
 def one_file_on():
@@ -501,7 +506,8 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
+        out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
+        return out | {"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else out
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 

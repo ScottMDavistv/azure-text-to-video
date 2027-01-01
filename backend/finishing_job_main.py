@@ -194,7 +194,7 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, servi
     if spoken and voice.checked({k: spoken[k] for k in spoken}
                                 | {"languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]}, script, base["shots"]) != spoken:
         raise voice.VoiceRefused("script_changed")
-    units = {"speech": sum(r["billed"] for r in spoken["languages"])} if spoken else film_words.units(film_words.checked(words, script), script) if words else {}
+    units = voice.units(spoken) if spoken else film_words.units(film_words.checked(words, script), script) if words else {}
     if units != wanted.get("units", {}):
         raise voice.VoiceRefused("script_changed")
     if units and services is None:

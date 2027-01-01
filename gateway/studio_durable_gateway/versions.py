@@ -46,7 +46,7 @@ _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_u
 STATES = frozenset({"intent", "approved", "expired", "ready", "failed"})
 KINDS = ("film", "stills", "voice", "words")
 LANGUAGES = ("en", "fr", "de", "it", "uk", "sv", "ja", "zh", "ko", "ar", "es")
-_VOICE = re.compile(r"[a-z]{2}-[A-Z]{2}-[A-Za-z]{2,30}Neural")
+_VOICE = re.compile(r"[a-z]{2}-[A-Z]{2}-[A-Za-z]{2,30}(?:Neural|:DragonHDLatestNeural)")
 MAX_TEXT = 40_000
 MAX_APPEARANCES = 12                 # as in the API: one for each shot of a two-minute film
 _SHOWN = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
@@ -152,7 +152,7 @@ def _settings(d):
     _need(("voice" not in d or _voice(d["voice"], billed=True)) and ("words" not in d or _words(d["words"], asked=False)))
     if "units" in d:
         _need(_sha(d["services"]))
-        _need(type(d["units"]) is dict and d["units"] and set(d["units"]) <= {"speech", "translate", "model_in", "model_out"} and all(map(_whole, d["units"].values())))
+        _need(type(d["units"]) is dict and d["units"] and set(d["units"]) <= {"speech", "speech_hd", "translate", "model_in", "model_out"} and all(map(_whole, d["units"].values())))
     return d
 
 
@@ -239,15 +239,20 @@ def receipt(name, d, sent):
     s, spoken = d["settings"], d["settings"].get("voice")
     _need((d["kind"], d["quote_id"]) == (sent["kind"], sent["quote_id"]) and s.get("words") == sent["words"]
           and ({k: s["logo"][k] for k in ("image", "appearances")} if "logo" in s else None) == sent["logo"]
-          and ({**spoken, "languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]} if spoken else None) == sent["voice"])
+          and ({**{k: v for k, v in spoken.items() if k != "together"}, "languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]} if spoken else None) == sent["voice"])
     return d
+
+
+def _hd(d):
+    """The high-definition voices the server offers: for some languages a female and a male one."""
+    return type(d) is dict and all(_language(c) and type(v) is list and len(v) == 2 and all(type(n) is str and _VOICE.fullmatch(n) and ":" in n for n in v) for c, v in d.items())
 
 
 def read(name, d):
     if name == "lv-services":
         return _services(d)
     if name == "lv-version-list":
-        _need(set(d) == {"versions", "money", "as_of"} and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
+        _need(set(d) - {"hd_voices"} == {"versions", "money", "as_of"} and _hd(d.get("hd_voices", {})) and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])
         for v in d["versions"]:
             _version(v)

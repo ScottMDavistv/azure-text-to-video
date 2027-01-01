@@ -376,3 +376,15 @@ test('Studio sends exactly the approved settings and reads a refusal’s line, n
   await assert.rejects(films.uploadLogo({ type: 'image/svg+xml', size: 5 }))
   assert.equal(sent.length, 3)
 })
+
+test('5.5: the server offers the more natural voices; a language without one keeps the standard voice', () => {
+  const hd = { en: ['en-US-Ava:DragonHDLatestNeural', 'en-US-Andrew:DragonHDLatestNeural'] }
+  assert.deepEqual(['female', 'male'].map(s => f.voiceOf('en', s, hd)), hd.en)
+  assert.equal(f.voiceOf('uk', 'female', hd), 'uk-UA-PolinaNeural')
+  assert.equal(f.voiceOf('en', 'female'), 'en-US-JennyNeural')
+  assert.equal(f.voiceOf('en', 'female', null), 'en-US-JennyNeural')
+  const list = { versions: [], money: MONEY, as_of: T }
+  assert.equal(f.readVersionList(list).hd, null)
+  assert.deepEqual(f.readVersionList({ ...list, hd_voices: hd }).hd, hd)
+  for (const bad of [[], 'x', { xx: hd.en }, { en: [hd.en[0]] }, { en: ['en-US-JennyNeural', hd.en[1]] }, { en: null }]) assert.throws(() => f.readVersionList({ ...list, hd_voices: bad }))
+})

@@ -11,8 +11,10 @@ export type Version = { id: string; video: string; kind: Ask['kind']; seconds: n
   tooLong: TooLong[]; cuts: { appearance: number; at_ms: number }[]; hardToSee: { appearance: number; at_ms: number }[]; files: string[] }
 export type TooLong = { language: Language; count: number; lines: { line: number; overMs: number }[] }
 export type VersionMoney = { leftMicro: number; smallLeftMicro: number; dailyMicro: number; smallDailyMicro: number; storedShare: number }
-export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string }
-export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean }
+/** High-definition voices the server offers, female and male. null: none. */
+export type HdVoices = Partial<Record<Language, [string, string]>> | null
+export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string; hd: HdVoices }
+export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean; hd?: HdVoices }
 export type VersionPreview = { before: string; digest: string; maxMicro: number; tooLong: TooLong[]; money: VersionMoney }
 export type StoredLogo = { image: string; width: number; height: number }
 export type ScriptLine = { shot: number | null; text: string }
@@ -29,7 +31,7 @@ export const POSITIONS: Readonly<Record<Position, string>>
 export const MAX_LOGO_BYTES: number
 export const MAX_SCRIPT_CHARS: number
 export const OPEN_WAIT_MS: number
-export function voiceOf(language: Language, speaker: Speaker): string
+export function voiceOf(language: Language, speaker: Speaker, hd?: HdVoices): string
 export function speakingSeconds(language: Language, lines: string[]): number
 export function readVersion(v: unknown): Version
 export function readVersionList(v: unknown): VersionList

@@ -267,7 +267,7 @@ export function StudioPages(parts: StudioExtras & {
     if (later(page)) body = <section className="studio-card"><h2>Not available yet</h2>
       <p>{page === 'voice' ? 'Voice-overs' : 'Logos'} are planned for a later update. Nothing was made or charged, and your videos are not affected.</p></section>
     else {
-    const common = { films: films!, owner, saveFile, shots: picked.build?.film.map(p => p.seconds) ?? [], project: projectId, video: picked.id, seconds, money: versions.money, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
+    const common = { films: films!, owner, saveFile, shots: picked.build?.film.map(p => p.seconds) ?? [], project: projectId, video: picked.id, seconds, money: versions.money, hd: versions.hd ?? null, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
     body = <>{picker}{!seconds || !films ? <section className="studio-card"><p>Reading this video…</p></section>
       : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} />}</>
     }

@@ -13,7 +13,9 @@ const VOICES = Object.freeze({
   ar: ['ar-EG-SalmaNeural', 'ar-EG-ShakirNeural'], es: ['es-ES-ElviraNeural', 'es-ES-AlvaroNeural'],
 })
 export const SPEAKERS = Object.freeze({ female: 'Female', male: 'Male' })
-export const voiceOf = (language, speaker) => VOICES[language][speaker === 'male' ? 1 : 0]
+/** The server's own list of high-definition voices comes first; a language without one keeps today's voice. */
+export const voiceOf = (language, speaker, hd = null) => (hd?.[language] ?? VOICES[language])[speaker === 'male' ? 1 : 0]
+const HD_NAME = /^[a-z]{2}-[A-Z]{2}-[A-Za-z]{2,30}:DragonHDLatestNeural$/
 // spoken characters in a second at a calm pace, as the server estimates
 const PACE = { en: 14, fr: 15, de: 14, it: 15, uk: 13, sv: 14, ja: 7, zh: 4.5, ko: 6.5, ar: 12, es: 15 }
 export const speakingSeconds = (language, lines) => Math.round(lines.reduce((n, t) => n + t.length, 0) / PACE[language])
@@ -52,7 +54,9 @@ export function readMoney(m) {
 export function readVersionList(d) {
   if (!d || !Array.isArray(d.versions)) refuse()
   if (!time(d.as_of)) refuse()
-  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of }
+  const hd = d.hd_voices ?? null
+  if (hd !== null && (typeof hd !== 'object' || Array.isArray(hd) || !Object.entries(hd).every(([c, v]) => Object.hasOwn(LANGUAGES, c) && Array.isArray(v) && v.length === 2 && v.every(n => typeof n === 'string' && HD_NAME.test(n))))) refuse()
+  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of, hd }
 }
 
 /** What the owner is about to approve: the digest and the most it can cost, and lines that will probably not fit. */

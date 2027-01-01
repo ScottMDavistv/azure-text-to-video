@@ -24,6 +24,11 @@ LANGUAGES = {
     "ja": ("ja", ("ja-JP-NanamiNeural", "ja-JP-KeitaNeural")), "zh": ("zh-Hans", ("zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural")),
     "ko": ("ko", ("ko-KR-SunHiNeural", "ko-KR-InJoonNeural")), "ar": ("ar", ("ar-EG-SalmaNeural", "ar-EG-ShakirNeural")),
     "es": ("es", ("es-ES-ElviraNeural", "es-ES-AlvaroNeural"))}
+# 5.5 (R256): Azure's high-definition voices, female and male, where our account has released ones (its own list, Dec 31, 2026).
+# Arabic has only a preview in another dialect, Ukrainian and Swedish have none: they keep the voices above.
+HD = {code: tuple(f"{v}:DragonHDLatestNeural" for v in names) for code, names in {
+    "en": ("en-US-Ava", "en-US-Andrew"), "fr": ("fr-FR-Vivienne", "fr-FR-Remy"), "de": ("de-DE-Seraphina", "de-DE-Florian"), "it": ("it-IT-Isabella", "it-IT-Alessio"),
+    "ja": ("ja-JP-Nanami", "ja-JP-Masaru"), "zh": ("zh-CN-Xiaochen", "zh-CN-Yunfan"), "ko": ("ko-KR-SunHi", "ko-KR-Hyunsu"), "es": ("es-ES-Ximena", "es-ES-Tristan")}.items()}
 # spoken characters in a second at a calm pace; only for the estimate before payment
 PACE = {"en": 14, "fr": 15, "de": 14, "it": 15, "uk": 13, "sv": 14, "ja": 7, "zh": 4.5, "ko": 6.5, "ar": 12, "es": 15}
 _WIDE = {"ja", "zh"}                                        # written without spaces
@@ -147,6 +152,23 @@ def billed(text):
 
 
 # ------------------------------------------------------------------------------- settings
+def known_voice(language, name):
+    return type(name) is str and name in LANGUAGES[language][1] + HD.get(language, ())
+
+
+def unit(name):
+    """What a voice is paid as: the high-definition ones have a price of their own."""
+    return "speech_hd" if ":" in name else "speech"
+
+
+def units(spoken):
+    """The characters to pay, for each price."""
+    out = {}
+    for row in spoken["languages"]:
+        out[unit(row["voice"])] = out.get(unit(row["voice"]), 0) + row["billed"]
+    return out
+
+
 def checked(doc, script, shots):
     """The voice part of a version's settings with everything the server knows added. ``doc``: {"script", "languages":
     [{"language", "voice"}], "scene_percent", "captions"}. 5.5 (R243): "together": true asks for the one file with every
@@ -156,7 +178,7 @@ def checked(doc, script, shots):
           "voice_settings_invalid")
     known, out = set(script["lines"][0]["text"]), []
     for row in doc["languages"]:
-        _need(type(row) is dict and set(row) == {"language", "voice"} and row["language"] in LANGUAGES and row["voice"] in LANGUAGES[row["language"]][1], "voice_settings_invalid")
+        _need(type(row) is dict and set(row) == {"language", "voice"} and row["language"] in LANGUAGES and known_voice(row["language"], row["voice"]), "voice_settings_invalid")
         _need(row["language"] in known, "translation_missing")
         out.append({**row, "billed": sum(billed(s) for x in script["lines"] for s in sentences(x["text"][row["language"]]))})
     _need(len({r["language"] for r in out}) == len(out), "voice_settings_invalid")

@@ -197,3 +197,17 @@ def test_the_address_of_the_file_is_the_only_new_one():
     root = "/projects/2f5544c3-264e-42d4-8efc-89dd73a22f16/film-versions/2f5544c3-264e-42d4-8efc-89dd73a22f17/file"
     assert all(gw.FILE.pattern.fullmatch(root + end) for end in ("", "/en", "/all"))
     assert not any(gw.FILE.pattern.fullmatch(root + end) for end in ("/alle", "/ALL", "/all/", "/all.mp4", "/../all"))
+
+
+def test_the_gateway_takes_the_servers_own_addition(studio, switched_on):  # noqa: F811
+    """What was asked for has no "together"; the answer has. The gateway must see that nothing else differs."""
+    from test_r54_part2 import vid
+    from test_r54_part3 import TEXT, ask, keep, voiced
+    doc = ask(studio, "voice", voice=voiced(keep(studio, TEXT).json()["script"], "en", "fr"))
+    seen = studio.preview(doc)
+    studio.checked("lv-version-preview", seen, doc)
+    sent = {**doc, "version_id": vid(1), **{k: seen.json()[k] for k in ("settings_digest", "maximum_micro", "approve_before")}}
+    studio.checked("lv-version", studio.approve(doc, seen.json()), sent)
+    other = {**doc, "voice": {**doc["voice"], "scene_percent": doc["voice"]["scene_percent"] + 5}}
+    with pytest.raises(Exception):  # noqa: B017
+        studio.checked("lv-version-preview", seen, other)

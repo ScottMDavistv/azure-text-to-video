@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { clock, finished, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, versionProblem, voiceOf,
-  type Ask, type Language, type Prepared, type Speaker, type Version, type VersionMoney } from './filmVersions.mjs'
+  type Ask, type HdVoices, type Language, type Prepared, type Speaker, type Version, type VersionMoney } from './filmVersions.mjs'
 import type { FilmsApi } from './secureJourney.mjs'
 import { askedOf, matchLanguages, readLanguageFile, scriptOf, voiceDraft, withTranslation, writeLanguageFile, type VoiceTask } from './filmWork.mjs'
 import { StudioWaiting } from './StudioWaiting'
@@ -11,7 +11,7 @@ const CODES = Object.keys(LANGUAGES) as Language[]
 
 // Release 5.4: a voice-over from the owner's own script. Translations are suggestions the owner reads, changes and
 // approves; nothing is spoken before that. The picture is never made again.
-export function StudioVoice({ films, owner, project, video, seconds, logoFrom, money, waiting, onSend, onSent, saveFile }: {
+export function StudioVoice({ films, owner, project, video, seconds, logoFrom, money, hd, waiting, onSend, onSent, saveFile }: {
   films: FilmsApi
   owner: string
   project: string
@@ -19,6 +19,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   seconds: number
   logoFrom: Version | null          // the newest version with a logo: it can be kept
   money: VersionMoney | null
+  hd: HdVoices                       // the more natural voices the server offers; null: none
   waiting: boolean                   // an approval for this video is still being confirmed
   onSend: (seen: Prepared) => Promise<unknown>
   onSent: () => void                 // only while this page is still open
@@ -125,7 +126,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   const check = () => during('Checking the length and the price…', async signal => {
     const name = await kept(signal, languages)
     const ask: Ask = { kind: 'voice', quote_id: video, logo, words: null,
-      voice: { script: name, languages: languages.map(c => ({ language: c, voice: voiceOf(c, speaker) })), scene_percent: scene, captions } }
+      voice: { script: name, languages: languages.map(c => ({ language: c, voice: voiceOf(c, speaker, hd) })), scene_percent: scene, captions } }
     setSeen(await prepare(films, project, ask, signal))
   })
   const suggest = (language: Language, line: number, overMs: number) => during('Looking for a shorter wording…', async signal => {
@@ -219,6 +220,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
       <h2>Voice</h2>
       <label>Who speaks?{' '}<select value={speaker} disabled={!!busy} onChange={event => change(() => setSpeaker(event.target.value as Speaker))}>
         {(Object.keys(SPEAKERS) as Speaker[]).map(k => <option key={k} value={k}>{SPEAKERS[k]}</option>)}</select></label>
+      {hd && languages.some(c => !hd[c]) && <p className="muted">{languages.filter(c => !hd[c]).map(c => LANGUAGES[c]).join(', ')}: there is no natural-sounding voice yet. The standard voice speaks.</p>}
       <label>Scene sounds under the voice: {scene}%<input type="range" min="0" max="100" step="5" value={scene} disabled={!!busy} onChange={event => change(() => setScene(Number(event.target.value)))} /></label>
       <label><input type="checkbox" checked={captions} disabled={!!busy} onChange={event => change(() => setCaptions(event.target.checked))} /> Make captions in each language</label>
       {logoFrom && <label><input type="checkbox" checked={keepLogo} disabled={!!busy} onChange={event => change(() => setKeepLogo(event.target.checked))} /> Keep the logo from your last version</label>}

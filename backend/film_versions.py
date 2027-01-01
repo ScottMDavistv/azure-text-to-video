@@ -83,6 +83,9 @@ _ACCOUNT = r"/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/
 _SKU = r"[A-Z][0-9]{1,2}/[a-z0-9]{2,30}"                      # SKU/region
 _RATES = {"speech": "STUDIO_SPEECH_MICRO_PER_MILLION", "translate": "STUDIO_TRANSLATOR_MICRO_PER_MILLION",
           "model_in": "STUDIO_MODEL_IN_MICRO_PER_MILLION", "model_out": "STUDIO_MODEL_OUT_MICRO_PER_MILLION"}
+# 5.5 (R256): this price is also the switch of the high-definition voices. Without it every rate, digest and price is the
+# one of 5.4.4. With it the services' digest is another one, so it is set only while nothing is open.
+_HD_RATE = {"speech_hd": "STUDIO_SPEECH_HD_MICRO_PER_MILLION"}
 
 
 # 5.4 part 3: which services, models and prices an approval is for. The API and the job have the same values; their
@@ -129,7 +132,7 @@ class Limits:
         self.storage = whole("STUDIO_FINISHING_STORAGE_BYTES", 1, 10**14)
         # 5.4 part 3: millionths of a dollar for a million units. Without them only their own kinds are off
         self.rates = {}
-        for unit, name in _RATES.items():
+        for unit, name in {**_RATES, **_HD_RATE}.items():
             raw = env.get(name, "")
             if re.fullmatch(r"[0-9]{1,12}", raw) and int(raw) > 0:
                 self.rates[unit] = int(raw)
@@ -140,7 +143,7 @@ class Limits:
             self.priced = datetime.fromisoformat(priced).replace(tzinfo=timezone.utc)
         except ValueError:
             raise VersionRefused("versions_off") from None
-        self.services = sha256(canonical({"services": named, "rates": self.rates, "read": priced}).encode()).hexdigest() if named and set(self.rates) == set(_RATES) else None
+        self.services = sha256(canonical({"services": named, "rates": self.rates, "read": priced}).encode()).hexdigest() if named and set(_RATES) <= set(self.rates) else None
 
     def one_run(self, settings):
         """The full possible price of one run: its computing and every paid call it may make, each made once."""
