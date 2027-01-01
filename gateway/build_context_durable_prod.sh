@@ -13,7 +13,8 @@
 #   versions of finished videos; the gateway relays those only with STUDIO_ENABLE_FILM_VERSIONS=true on the app).
 #   5.5 (R205): "r55" is the r54 build plus VITE_ENABLE_FAL_KEYS=true (the Fal keys page; the gateway relays it only with
 #   STUDIO_ENABLE_FAL_KEYS=true, and the API answers it only with STUDIO_FAL_KEYS=1), and plus
-#   VITE_ENABLE_MONEY_APART=true (R188: held, booked and billed of each shot; STUDIO_ENABLE_MONEY_APART=true, STUDIO_MONEY_APART=1).
+#   VITE_ENABLE_MONEY_APART=true (R188: held, booked and billed of each shot; STUDIO_ENABLE_MONEY_APART=true, STUDIO_MONEY_APART=1)
+#   and VITE_ENABLE_WORK_IDS=true (R242: one lasting ID for each job; STUDIO_ENABLE_WORK_IDS=true, STUDIO_WORK_IDS=1).
 set -euo pipefail
 fal_keys=false
 out=${1:?output directory required}
@@ -43,7 +44,7 @@ VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES=$quotes \
 VITE_ENABLE_LONG_VIDEO_EXPORT=$export_video \
 VITE_ENABLE_R184_LEDGER=$ledger \
 VITE_ENABLE_R184_SETUP=$setup \
-VITE_ENABLE_FAL_KEYS=$fal_keys VITE_ENABLE_MONEY_APART=$fal_keys \
+VITE_ENABLE_FAL_KEYS=$fal_keys VITE_ENABLE_MONEY_APART=$fal_keys VITE_ENABLE_WORK_IDS=$fal_keys \
 VITE_ENABLE_STUDIO_PAGES=$pages \
 VITE_ENABLE_FILM_VERSIONS=$pages \
 VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL=false \

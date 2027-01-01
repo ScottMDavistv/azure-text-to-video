@@ -119,6 +119,24 @@ def output_room(kind, base, settings):
     return len(settings["voice"]["languages"]) * picture + _sounds(base, settings["voice"]["languages"]) + one_file_room(kind, base, settings)
 
 
+def sentence_room(base, settings):
+    """5.5 (R242): the most that the kept sentences of a voice-over can take, for all its runs together: twice the film's length
+    of raw sound for each language. What is longer can never fit the film, and ends the version."""
+    spoken = settings.get("voice")
+    return len(spoken["languages"]) * (2 * base["seconds"] * 48_000 * 2 + 1024 * 1024) if spoken else 0
+
+
+def whole_room(kind, base, settings, keep):
+    """What an approval holds: every run's output and, switched on, the kept sentences once."""
+    return MAX_RUNS[kind] * output_room(kind, base, settings) + (sentence_room(base, settings) if keep and kind == "voice" else 0)
+
+
+def keeps(version):
+    """True: this version's approval holds the room, so its finished sentences are kept. One from before, or switched off: no."""
+    args = version["kind"], version["base"], version["settings"]
+    return version["kind"] == "voice" and version["heldBytes"] >= whole_room(*args, True)
+
+
 def _sounds(base, languages):
     return len(languages) * (base["seconds"] * 20_000 + 2 * 1024 * 1024)
 
@@ -172,6 +190,7 @@ class Limits:
             raw = env.get(name, "")
             if re.fullmatch(r"[0-9]{1,12}", raw) and int(raw) > 0:
                 self.rates[unit] = int(raw)
+        self.keep = env.get("STUDIO_KEEP_SENTENCES") == "1"           # 5.5 (R242): a finished sentence is never paid for again
         named = services(env)
         priced = env.get("STUDIO_FINISHING_PRICES_READ", "")
         _need(re.fullmatch(r"\d{4}-\d{2}-\d{2}", priced), "versions_off")
@@ -370,7 +389,7 @@ class Store:
 
     def room_for(self, project, limits, kind, base, settings):
         """Said before anything is paid. ``approve`` decides it again, in the same transaction that holds the room."""
-        _need(self._budget(project)[0]["stored"] + MAX_RUNS[kind] * output_room(kind, base, settings) <= limits.storage, "storage_full")
+        _need(self._budget(project)[0]["stored"] + whole_room(kind, base, settings, limits.keep) <= limits.storage, "storage_full")
 
     def listed(self, project, owner):
         from azure.core.exceptions import AzureError
@@ -522,7 +541,7 @@ class Store:
             b, betag = self._budget(doc["project"])
             _need(limits.project == doc["project"] and self.installed(doc["project"]), "versions_off")
             _need(not b["stoppedAt"], "services_stopped")     # the intent stays, and so does its message
-            room = MAX_RUNS[doc["kind"]] * output_room(doc["kind"], doc["base"], doc["settings"])
+            room = whole_room(doc["kind"], doc["base"], doc["settings"], limits.keep)
             look = doc["maximum"] if doc["kind"] in LOOKS else 0
             no = ("price_changed" if doc["maximum"] != MAX_RUNS[doc["kind"]] * limits.one_run(doc["settings"]) or doc["maximum"] > limits.version or doc["runPrice"] != limits.one_run(doc["settings"]) else
                   "daily_limit_reached" if b["spent"] + b["reserved"] + doc["maximum"] + limits.held_back > limits.daily else

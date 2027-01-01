@@ -20,7 +20,14 @@ from test_r55_content_safety import BAD, ENV as OLD, SAFE, Azure, refused, world
 
 ENV = {**OLD, "STUDIO_SAFETY_SINCE": "2026-01-01T00:00:00+00:00"}              # every video of these tests was made after it
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs FFmpeg")
-SPOKEN = json.dumps({"durationMilliseconds": 5000, "combinedPhrases": [{"text": "a kite"}]}).encode()
+def spoken(text="a kite", *, ms=5000, **more):
+    """One whole answer of Azure's sound recognition."""
+    return json.dumps({"durationMilliseconds": ms, "combinedPhrases": [{"text": text}], "phrases": [{"offsetMilliseconds": 100, "durationMilliseconds": 900, "text": text}] if text else [], **more}).encode()
+
+
+def flac(ms):
+    """Only the first block of a FLAC file: 16 kHz, one channel, 16 bits."""
+    return b"fLaC\x80\x00\x00\x22" + bytes(10) + (16000 << 44 | 15 << 36 | ms * 16).to_bytes(8, "big") + bytes(16)
 
 
 @pytest.fixture
@@ -36,11 +43,11 @@ def on(studio, monkeypatch):  # noqa: F811
     monkeypatch.setattr(cs.Store, "__init__", lambda me, table, *, clock=st.s.clock: (setattr(me, "t", table), setattr(me, "clock", clock))[0])
     st.bad_frame = None
 
-    def inspect(project, sha, frames, sound, seconds, language, said):
+    def inspect(project, sha, frames, sound, seconds, language, said, scene, aside):
         frames = [(at, jpeg + BAD.encode() if at == st.bad_frame else jpeg) for at, jpeg in frames]
-        return cs.look_at(sha, frames, sound, seconds, language, script=said, project=project, store=store, client=client, conf=conf, listen=lambda d, c: st.words(d, c))
+        return cs.look_at(sha, frames, sound, seconds, language, script=said, scene=scene, aside=aside, project=project, store=store, client=client, conf=conf, listen=lambda d, c: st.words(d, c))
     st.look = lambda: st.run(services=st.azure.services, inspect=inspect, safety=lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed))[1]
-    st.store = store
+    st.store, st.conf = store, conf
     return st
 
 
@@ -122,7 +129,7 @@ def test_every_language_passes_by_itself_and_a_sound_nobody_can_hear_does_not(on
     assert state(st, version=vid(1)) == "checking" and st.look()["state"] == "ready"
     assert st.get(f"film-versions/{vid(1)}/file/en").status_code == 200
     assert code(st.get(f"film-versions/{vid(1)}/file/fr")) == (409, "content_held") and code(st.get(f"film-versions/{vid(1)}/file/ar")) == (409, "content_not_checked")
-    assert code(st.get(f"film-versions/{vid(1)}/captions"))[0] == 409
+    assert [c["language"] for c in st.get(f"film-versions/{vid(1)}/captions").json()["captions"]] == ["en"]                 # a language that is held back takes only its own along
     assert [(f["field"], f["language"]) for f in wish(st, version=vid(1)).json()["findings"]] == [("sound", "fr")]
 
 
@@ -145,7 +152,7 @@ def test_arabic_that_was_checked_as_text_is_trusted_and_only_then(on, monkeypatc
     doc = ask(st, "voice", voice=voiced(keep(st, TEXT).json()["script"], "en", "ar"))
     assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
     script, project = doc["voice"]["script"], st.url("").split("/")[2]
-    assert st.store.text_passed(project, script, "ar") and not st.store.text_passed(project, script, "en")
+    assert st.store.text_levels(project, script, "ar") == SAFE and st.store.text_levels(project, script, "en") is None
     row = st.store._read
     with monkeypatch.context() as m:                                                       # without the record: not checked
         m.setattr(st.store, "_read", lambda key: (None, None) if key.startswith("words:") else row(key))
@@ -205,22 +212,27 @@ def test_every_second_and_every_edge_of_a_shot_is_taken(film, tmp_path):  # noqa
     assert {at for at, _ in frames} == set(range(seconds)) and len(frames) == seconds + 4 and all(j[:3] == b"\xff\xd8\xff" for _, j in frames) and sound[:4] == b"fLaC"
 
 
-@pytest.mark.parametrize("raw,words", [(SPOKEN, "a kite"), (json.dumps({"durationMilliseconds": 5, "combinedPhrases": []}).encode(), ""), (b"{}", None), (b"x", None),
-                                       (json.dumps({"durationMilliseconds": 0, "combinedPhrases": []}).encode(), None), (json.dumps({"durationMilliseconds": 5, "combinedPhrases": [{}]}).encode(), None)])
+@pytest.mark.parametrize("raw,words", [(spoken(), "a kite"), (spoken(""), ""), (spoken(combinedPhrases=[]), None), (spoken("", combinedPhrases=[]), ""), (b"{}", None), (b"x", None),
+                                       (spoken(ms=0), None), (spoken(ms=3900), None), (spoken(ms=6100), None), (spoken(ms=4200), "a kite"), (spoken(combinedPhrases=[{}]), None), (spoken(phrases=[]), None), (spoken(phrases=None), None),
+                                       (spoken(phrases=[{"offsetMilliseconds": 5500, "durationMilliseconds": 900, "text": "a kite"}]), None), (spoken(phrases=[{"offsetMilliseconds": 0, "durationMilliseconds": 900, "text": "a"}]), None)])
 def test_only_a_whole_answer_says_what_was_heard(raw, words):
     asked = []
 
     def post(url, **kw):
         asked.append((url, kw))
         return 200, raw
-    go = lambda language="fr": cs.transcribe(post, lambda: "t", "https://x.cognitiveservices.azure.com", b"sound", language)      # noqa: E731
+    go = lambda language="fr": cs.transcribe(post, lambda: "t", "https://x.cognitiveservices.azure.com", sound, language, 5)      # noqa: E731
+    sound = flac(5000)
     if words is None:
         with pytest.raises(cs.NoAnswer):
             go()
     else:
-        assert go() == words and b'"locales": ["fr-FR"]' in asked[0][1]["body"] and asked[0][1]["body"].count(b"sound") >= 1
+        assert go() == words and b'"locales": ["fr-FR"]' in asked[0][1]["body"] and asked[0][1]["body"].count(sound) == 1
     with pytest.raises(cs.NoAnswer):
         go("uk")
+    for sound in (b"sound", flac(3000), flac(0), b"fLaC"):                                  # cut off before it was sent, or no such file
+        with pytest.raises(cs.NoAnswer):
+            go()
     assert len(asked) == 1
 
 

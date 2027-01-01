@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from hashlib import sha256
 
 from fal_capacity_ledger import LedgerRefused
+from fal_key_callers import NotACaller
 from fal_key_service.service import KeyService, KeyVault, Refused, from_env, make_server
 from ledger_client import COMMITTED, REFUSED, UNAVAILABLE, UNKNOWN
 from ledger_key_names import ENTRIES, PURPOSES
@@ -23,7 +24,8 @@ URL = "https://kv-made-up.vault.azure.net"
 class Port:
     """What ``LedgerClient`` gives, over the real commands."""
     NAMES = {"use_key_permit": "use_permit", "record_key_saved": "record_saved", "record_key_unclear": "record_unclear",
-             "record_key_switched": "record_switched", "key_permit": "read_permit", "key_switch_off": "read_switch_off"}
+             "record_key_switched": "record_switched", "key_permit": "read_permit", "key_switch_off": "read_switch_off",
+             "key_notices": "read_notices", "record_key_notice": "record_notice"}
 
     def __init__(self, w):
         self.w, self.lost, self.calls = w, set(), []
@@ -102,7 +104,8 @@ def test_each_of_the_four_keys_is_saved_once_as_a_new_version(s, purpose):
     assert slot["candidate"]["version"] == version and slot["active"]["version"] == V[purpose]
     assert row["expires"] == datetime.fromisoformat(slot["candidate"]["expiresAt"]) - timedelta(days=1)
     refuses("key_permit_stale", s.service.open, {"permit": p})
-    assert json.loads(s.lines[0]) == {"event": "fal-key-saved", "purpose": purpose}
+    assert json.loads(s.lines[0]) == {"event": "fal-key-saved", "purpose": purpose, "notice": purpose + "-000001"}
+    assert s.w.k.read_notices(s.w.keys) == {"notices": []}                     # said once, and written down as said
 
 
 def test_the_key_is_nowhere_but_in_the_vault(s):
@@ -173,7 +176,8 @@ def test_an_unclear_write_is_reported_and_never_repeated(s, fail):
     s.w.clock.step(minutes=10)
     asked = s.w.k.read_unclear(s.w.collector)
     found = [v for (n, v), r in s.secrets.held.items() if n == asked["entry"] and r["tags"] == {"permit-mark": asked["mark"]}]
-    assert s.w.k.settle_unclear(s.w.collector, mark=asked["mark"], versions=found)["state"] == ("saved" if fail == "after" else "not_saved")
+    assert s.w.k.settle_unclear(s.w.collector, mark=asked["mark"], versions=found)["state"] == ("saved" if fail == "after" else "unclear")
+    assert json.loads(s.lines[0])["event"] == "fal-key-unclear"
 
 
 def test_when_the_ledger_does_not_confirm_the_permit_nothing_is_written(s):
@@ -194,7 +198,9 @@ def test_only_the_replaced_version_is_switched_off_and_only_after_the_proof(s):
     save(s, permit(s))
     assert s.service.tidy({}) == {"off": 0}
     new = s.w.slot("billing")["candidate"]["version"]
-    s.w.k.record_proof(s.w.collector, purpose="billing", version=new, worked=True)
+    uid = s.w.use("billing", version=new, fp=FP)
+    s.w.full_run()
+    assert s.w.k.record_proof(s.w.collector, use_id=uid, worked=True) == {"state": "active"}
     s.secrets.fail = http(503)
     assert s.service.tidy({}) == {"off": 0}                                  # tried again later
     s.secrets.fail = None
@@ -219,17 +225,26 @@ def test_no_other_entry_can_be_named(s):
 def test_over_http_errors_are_fixed_words(s, capfd):
     import http.client
     import threading
-    server = make_server(s.service, ("127.0.0.1", 0))
+    known = {"Authorization": "Bearer made-up"}
+
+    class Known:
+        def check(self, path, headers):
+            if headers != [known["Authorization"]]:
+                raise NotACaller
+    server = make_server(s.service, Known(), ("127.0.0.1", 0))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def call(path, body=None, method="POST", headers=None):
         conn = http.client.HTTPConnection(*server.server_address, timeout=10)
-        conn.request(method, path, body if isinstance(body, (str, bytes, type(None))) else json.dumps(body), headers or {})
+        conn.request(method, path, body if isinstance(body, (str, bytes, type(None))) else json.dumps(body), known if headers is None else headers)
         got = conn.getresponse()
         assert got.getheader("cache-control") == "no-store" and got.getheader("server") is None
         return got.status, json.loads(got.read())
     try:
         assert call("/healthz", method="GET") == (200, {"ok": True}) and call("/x", method="GET")[0] == 404 == call("/v1/x", {})[0]
+        for path in ("/v1/open", "/v1/save", "/v1/tidy"):                     # before the body is looked at
+            for headers in ({}, {"Authorization": "Bearer other"}):
+                assert call(path, KEY, headers=headers) == (403, {"code": "forbidden"})
         p = permit(s)
         public = call("/v1/open", {"permit": p})[1]["key"]
         assert call("/v1/save", {"permit": p, "packet": packet(public, p)}) == (200, {"state": "saved"})
@@ -255,6 +270,50 @@ def test_it_does_not_start_unless_it_is_switched_on():
         from_env({"FAL_KEY_SERVICE": "1"})
 
 
+def ID(n):
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+def test_only_the_named_programs_may_call_and_each_only_where_it_may():
+    """The caller's own identity: signature, tenant, audience, role and the exact identity for each address."""
+    import time
+    from unittest.mock import MagicMock
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from fal_key_callers import Callers, bearer, from_env as callers_from_env
+    ours, theirs = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
+    jwks = MagicMock()
+    jwks.get_signing_key_from_jwt.return_value = MagicMock(key=ours.public_key())
+    callers = Callers(tenant=ID(1), audience="api://" + ID(2), allowed={"open": [ID(3)], "save": [ID(3)], "tidy": [ID(3), ID(4)]}, jwks=jwks)
+
+    def token(key=ours, alg="RS256", drop=(), **over):
+        now = int(time.time())
+        claims = {"iss": f"https://login.microsoftonline.com/{ID(1)}/v2.0", "aud": ID(2), "tid": ID(1), "oid": ID(3), "roles": ["Keys.Call"], "iat": now, "exp": now + 600, **over}
+        return "Bearer " + jwt.encode({k: v for k, v in claims.items() if k not in drop}, "x" * 32 if alg == "HS256" else key, algorithm=alg, headers={"kid": "k"})
+    for path in ("/v1/open", "/v1/save", "/v1/tidy"):
+        callers.check(path, [token()])
+    callers.check("/v1/tidy", [token(oid=ID(4))])
+    bad = [[], [token(), token()], ["Basic x"], ["Bearer x"], ["Bearer " + "a" * 9000], [token(key=theirs)], [token(alg="HS256")], [token(aud=ID(9))], [token(tid=ID(9))], [token(iss="https://evil.example")],
+           [token(oid=ID(9))], [token(roles=["Ledger.Api"])], [token(roles=["Keys.Call", "x"])], [token(drop=["roles"])], [token(scp="x")], [token(exp=int(time.time()) - 60)], [token(drop=["oid"])]]
+    for headers in bad:
+        with pytest.raises(NotACaller) as caught:
+            callers.check("/v1/save", headers)
+        assert str(caught.value) == "not a caller" and caught.value.__cause__ is None
+    for path in ("/v1/open", "/v1/save"):                                        # the balance reader may only ask to tidy
+        with pytest.raises(NotACaller):
+            callers.check(path, [token(oid=ID(4))])
+    good = {"FAL_KEY_SERVICE_TENANT": ID(1), "FAL_KEY_SERVICE_AUDIENCE": "api://" + ID(2), "FAL_KEY_SERVICE_CALLERS": json.dumps({x: [ID(3)] for x in ("open", "save", "tidy")})}
+    for over in ({"FAL_KEY_SERVICE_TENANT": "x"}, {"FAL_KEY_SERVICE_AUDIENCE": ID(2)}, {"FAL_KEY_SERVICE_CALLERS": "{}"}, {"FAL_KEY_SERVICE_CALLERS": json.dumps({"open": [ID(3)], "save": [], "tidy": [ID(3)]})}):
+        with pytest.raises(RuntimeError):
+            callers_from_env({**good, **over})
+    asked = []
+    credential = SimpleNamespace(get_token=lambda scope: asked.append(scope) or SimpleNamespace(token="t"))
+    assert bearer(good, credential) == "Bearer t" and asked == [f"api://{ID(2)}/.default"]
+    with pytest.raises(RuntimeError):
+        bearer({}, credential)
+
+
 def test_only_the_image_makes_it_listen_to_more_than_its_own_computer(monkeypatch):
     """GitHub's security scan asked for it: the wide address is the container's choice, never the program's."""
     from inspect import signature
@@ -265,8 +324,9 @@ def test_only_the_image_makes_it_listen_to_more_than_its_own_computer(monkeypatc
     monkeypatch.setattr("ledger_identity.connect", lambda env: None)
     monkeypatch.setattr("ledger_identity.managed_identity_credential", lambda *a: None)
     monkeypatch.setattr(service, "KeyVault", lambda *a: None)
-    monkeypatch.setattr(service, "make_server", lambda made, address: address)
-    env = {"FAL_KEY_SERVICE": "1", "FAL_KEY_VAULT_URL": "https://synthetic.vault.azure.net", "AZURE_CLIENT_ID": "x"}
+    monkeypatch.setattr(service, "make_server", lambda made, callers, address: address)
+    env = {"FAL_KEY_SERVICE_TENANT": ID(1), "FAL_KEY_SERVICE_AUDIENCE": "api://" + ID(2), "FAL_KEY_SERVICE_CALLERS": json.dumps({x: [ID(3)] for x in ("open", "save", "tidy")}),
+           "FAL_KEY_SERVICE": "1", "FAL_KEY_VAULT_URL": "https://synthetic.vault.azure.net", "AZURE_CLIENT_ID": "x"}
     image = (Path(service.__file__).parents[1] / "Dockerfile.keys").read_text()
     name, wide = next(line for line in image.splitlines() if line.startswith("ENV FAL_KEY_SERVICE_ADDRESS")).split()[1].split("=")
     assert from_env(env)[0] == "127.0.0.1" and from_env({**env, name: wide}) == ("0.0.0.0", 8080)

@@ -20,7 +20,7 @@ from fal_key_service.service import Refused
 from ledger_key_names import ENTRIES, KEY_REFUSALS, PURPOSES
 from studio_durable_gateway import app as gateway, fal_keys
 from test_v55_key_path import FP, KEY, Path, packet
-from test_v55_key_versions import V
+from test_v55_key_versions import OWNER, V
 
 PROJECT = "00000000-0000-4000-8000-000000000002"
 
@@ -48,10 +48,14 @@ def s(monkeypatch):
         owners.append(authorization)
         if authorization != "Bearer owner":
             raise lv._problem(403, "project_owner_required")
+        seen.append(SimpleNamespace(entra_object_id=p.who))
+    p.who = OWNER
+    monkeypatch.setenv("STUDIO_FAL_KEYS_ADMIN", OWNER)
+    monkeypatch.setattr("fal_key_callers.bearer", lambda env: "Bearer the-api")
     monkeypatch.setattr(lv, "_setup_owner", owner)
 
-    def post(url, *, json, timeout, allow_redirects):
-        assert allow_redirects is False
+    def post(url, *, json, headers, timeout, allow_redirects):
+        assert allow_redirects is False and headers == {"Authorization": "Bearer the-api"}
         if p.fault:
             raise p.fault
         try:
@@ -113,8 +117,14 @@ def test_a_key_goes_from_the_page_into_the_vault(s, purpose):
     assert [n for n, _ in s.p.secrets.held] == [ENTRIES[purpose]]
     shown = {k["purpose"]: k for k in s.call("GET", "")[1]["keys"]}[purpose]
     assert shown["state"] == ("waiting_for_activation" if purpose == "render" else "waiting_for_first_run")
-    assert shown["version"] == V[purpose] and shown["candidateVersion"] and shown["byOwner"] is True
-    assert s.call("POST", "/discard", {"purpose": purpose, "version": shown["candidateVersion"]}) == (200, {"state": "discarded"})
+    assert shown["version"] == V[purpose] and shown["candidateVersion"] and shown["savedBy"] == f"ADMIN ({OWNER[-4:]})"
+    one_of = {"purpose": purpose, "version": shown["candidateVersion"]}
+    confirm = s.call("POST", "/discard/preview", one_of)[1]["confirm"]
+    assert s.call("POST", "/discard", {**one_of, "confirm": confirm}) == (422, "invalid_request")                          # no sign-in
+    token = lambda **claims: s.p.owner("keyDiscard", ["keyslot:" + purpose], one_of, **claims)["X-Ledger-Owner-Token"]      # noqa: E731
+    assert s.call("POST", "/discard", {**one_of, "confirm": confirm}, token=token(amr=["pwd"])) == (422, "second_factor_missing")
+    assert next(iter(s.p.secrets.held.values()))["enabled"] is True
+    assert s.call("POST", "/discard", {**one_of, "confirm": confirm}, token=token(auth_time=int(time.time()) + 2)) == (200, {"state": "discarded"})
     assert next(iter(s.p.secrets.held.values()))["enabled"] is False          # the service switched it off at once
     assert s.call("POST", "/save", {"permit": one["permit"], "packet": "A" * 512}) == (422, "key_permit_stale")
 
@@ -144,14 +154,45 @@ def test_only_the_owner_and_only_with_a_new_sign_in(s):
         assert s.call("POST", f"/checks/{cid}/permit", {"confirm": confirm}, token=token) == (422, code)
 
 
+def test_another_owner_of_a_project_is_not_admin(s, monkeypatch):
+    """These keys belong to the whole app. The owner of some project gets nothing, and changes nothing."""
+    before = {k: dict(v) for k, v in s.p.w.table.rows.items()}
+    everything = [("GET", "", None), ("GET", "/checks/" + "a" * 32, None), ("POST", "/checks", {"purpose": "billing", "fingerprint": FP}), ("POST", "/save", {"permit": "0" * 64, "packet": "A" * 512}),
+                  ("POST", "/checks/" + "a" * 32 + "/preview", {}), ("POST", "/checks/" + "a" * 32 + "/permit", {"confirm": "0" * 64}), ("POST", "/start/preview", {}), ("POST", "/start", {"confirm": "0" * 64}),
+                  ("POST", "/discard/preview", {"purpose": "billing", "version": "f" * 32}), ("POST", "/discard", {"purpose": "billing", "version": "f" * 32, "confirm": "0" * 64}),
+                  ("POST", "/unclear/preview", {}), ("POST", "/unclear/close", {"confirm": "0" * 64})]
+    assert len(everything) == len(fal_keys.MUTATIONS) + len(fal_keys.READS)
+    for admin, who in ((OWNER, "00000000-0000-4000-8000-0000000000ee"), (OWNER, None), ("", OWNER), ("not-an-id", "not-an-id")):
+        monkeypatch.setenv("STUDIO_FAL_KEYS_ADMIN", admin)
+        s.p.who = who
+        for method, path, body in everything:
+            assert s.call(method, path, body, token="x") == (403, "project_owner_required"), path
+    assert before == {k: dict(v) for k, v in s.p.w.table.rows.items()} and s.woken == []
+
+
+def test_admin_ends_a_save_that_nobody_found(s):
+    one = permit(s, check(s))[1]
+    s.p.secrets.fail = OSError()
+    assert s.call("POST", "/save", {"permit": one["permit"], "packet": packet(one["key"], one["permit"])}) == (200, {"state": "unclear"})
+    shown = s.call("GET", "")[1]["unclear"]
+    assert shown["purpose"] == "billing" and shown["mayEnd"] is False
+    assert s.call("POST", "/unclear/preview", {}) == (422, "key_save_open")
+    row = s.p.w.row("keypermit:" + s.p.w.acct()["keyPermitId"])
+    row["usedAt"], row["looks"] = (s.p.w.clock() - __import__("datetime").timedelta(hours=2)).isoformat(), 3
+    assert s.call("GET", "")[1]["unclear"]["mayEnd"] is True
+    asked = s.call("POST", "/unclear/preview", {})[1]
+    token = s.p.owner("keyClose", ["keypermit:" + row["mark"]], {"purpose": "billing", "mark": row["mark"], "usedAt": row["usedAt"]}, auth_time=int(time.time()) + 2)
+    assert token["X-Ledger-Confirm"] == asked["confirm"]
+    assert s.call("POST", "/unclear/close", {"confirm": asked["confirm"]}, token=token["X-Ledger-Owner-Token"]) == (200, {"state": "closed"})
+    assert s.call("GET", "")[1]["unclear"] is None
+
+
 def test_a_lost_answer_of_the_key_service_is_said_as_it_is(s):
     one = permit(s, check(s))[1]
     s.p.fault = TimeoutError(KEY)
     assert s.call("POST", "/save", {"permit": one["permit"], "packet": packet(one["key"], one["permit"])}) == (422, "key_outcome_unknown")
-    s.p.fault = None
-    other = check(s, "clip")
     s.p.fault = OSError()
-    assert permit(s, other, auth_time=int(time.time()) + 2) == (422, "key_service_unavailable")
+    assert permit(s, check(s, "clip"), auth_time=int(time.time()) + 2) == (422, "key_service_unavailable")
 
 
 def test_the_key_service_is_woken_when_a_check_begins_and_nothing_depends_on_it(s, monkeypatch):
@@ -216,7 +257,7 @@ def test_the_words_agree_in_the_ledger_the_gateway_and_studio():
 def test_the_intake_gate_knows_exactly_these_addresses():
     from intake_scope import SETUP_SCOPE, intake_scope_for
     base = f"/projects/{PROJECT}/fal-keys"
-    for path in ("/checks", "/checks/" + "a" * 32 + "/preview", "/checks/" + "a" * 32 + "/permit", "/save", "/discard", "/start", "/start/preview"):
+    for path in ("/checks", "/checks/" + "a" * 32 + "/preview", "/checks/" + "a" * 32 + "/permit", "/save", "/discard", "/discard/preview", "/unclear/preview", "/unclear/close", "/start", "/start/preview"):
         assert intake_scope_for("POST", base + path) == SETUP_SCOPE
     for path in ("", "/other", "/checks/x/permit", "/save/x"):
         assert intake_scope_for("POST", base + path) is None

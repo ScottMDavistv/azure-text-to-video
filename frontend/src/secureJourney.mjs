@@ -1,5 +1,6 @@
 import { segmentsApi } from './filmSegments.mjs'
 import { readMoneyApart } from './moneyApart.mjs'
+import { readOneWork, readWork } from './workIds.mjs'
 import { readFilmCheck } from './contentSafety.mjs'
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
@@ -602,6 +603,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       try { return readMoneyApart(await request('/projects/' + id + '/long-video/quotes/' + quote + '/money', { signal, interactive: false }), id, quote) }
       catch (cause) { if (cause?.status === 404 || cause?.status === 405) return null; throw cause }
     },
+    /** 5.5 (R242): every approved piece of work with its one lasting ID, and what lies behind one of them. Reads only. */
+    work(projectId) {
+      const id = validateProjectId(projectId), root = '/projects/' + id + '/work'
+      return { list: async signal => readWork(await request(root, { signal, interactive: false }), id),
+        one: async (workId, signal) => readOneWork(await request(root + '/' + validateProjectId(workId), { signal, interactive: false }), id, workId) }
+    },
     // Release 5.4: the prompts a finished video was made from. Asked for only by "Start from the old prompt".
     async longVideoPrompts(projectId, quoteId, signal) {
       const id = validateProjectId(projectId), quote = validateProjectId(quoteId)
@@ -642,7 +649,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           return { id: validateProjectId(d.viewing_id), endsAt: d.ends_at }
         },
         viewing: (id, signal) => request(root + 'film-viewings/' + validateProjectId(id) + '/video', { videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000, signal, interactive: false }),
-        releaseFilm: async (id, item, reason, fresh, signal) => { released(await request(root + 'film-viewings/' + validateProjectId(id) + '/release', { method: 'POST', body: { item, reason }, freshToken: fresh, signal, interactive: false }), item) },
+        releaseFilm: async (id, item, reason, signal) => { released(await request(root + 'film-viewings/' + validateProjectId(id) + '/release', { method: 'POST', body: { item, reason, looked: true }, signal, interactive: false }), item) },
         words: async (id, signal) => readWords(await get(one(id) + '/words', signal), id),
         captions: async (id, signal) => readCaptions(await get(one(id) + '/captions', signal), id),
         stills: async (id, signal) => readStills(await get(one(id) + '/stills', signal), id),

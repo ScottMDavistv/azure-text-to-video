@@ -1,0 +1,53 @@
+"""R216, keys part: is the key service there, closed to strangers, and do the ledger and the jobs name the same keys? One run of
+an existing job with this text instead of its own work. It only reads, never sees a key, and sends nothing to Fal.
+  service <address>   from inside the private network: alive, and every address refuses a caller without its own identity
+  recorded <purpose>… with the job's own identity: the version the ledger names is the one this job is set to today"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+NAMES = {"billing": "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION", "requests": "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION", "clip": "STUDIO_FAL_ADOPTER_SECRET_VERSION",
+         "render": "STUDIO_FAL_RENDER_SECRET_VERSION"}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def status(method, url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    request = urllib.request.Request(url, method=method, data=b"{}" if method == "POST" else None, headers={"Content-Type": "application/json"} if method == "POST" else {})
+    try:
+        with opener.open(request, timeout=90) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception as e:
+        return type(e).__name__
+
+
+mode, rest = sys.argv[1], sys.argv[2:]
+out = {"check": "keys-" + mode, "run": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", "")}
+try:
+    if mode == "service":
+        base = rest[0].rstrip("/")
+        out["target"], out["alive"] = base, status("GET", base + "/healthz")
+        for name in ("open", "save", "tidy"):
+            out[name] = status("POST", f"{base}/v1/{name}")
+        out["pass"] = out["alive"] == 200 and {out[n] for n in ("open", "save", "tidy")} == {403}
+    elif mode == "recorded":
+        from ledger_identity import connect
+        client = connect(os.environ)
+        for purpose in rest:
+            got = client.read("key_version", {"purpose": purpose, "use": "work"})
+            out[purpose] = "the same" if got.kind == "committed" and got.result["version"] == os.environ.get(NAMES[purpose]) else "another" if got.kind == "committed" else str(got.code or got.kind)
+        out["pass"] = bool(rest) and all(out[p] == "the same" for p in rest)
+    else:
+        out["pass"] = False
+except Exception as exc:                                              # its kind only
+    out["pass"], out["error"] = False, type(exc).__name__[:40]
+print("R55CHECK " + json.dumps(out, sort_keys=True))
+sys.exit(0 if out["pass"] else 1)

@@ -2,8 +2,11 @@
 answers as if it did not exist.
 
 It passes things on and decides nothing: the ledger judges, the key service writes. What ADMIN pasted never comes here in
-the clear: first the SHA-256 of the key's ID, later one packet that only the key service can open. Every call is for the
-project's owner; the permit also needs ADMIN's new sign-in, which the ledger checks itself."""
+the clear: first the SHA-256 of the key's ID, later one packet that only the key service can open. Every address is for ADMIN
+alone: the project's owner AND the one account that ``STUDIO_FAL_KEYS_ADMIN`` names, because these keys belong to the whole
+app and not to a project. A save, a discard and the end of an unclear save also need ADMIN's new sign-in, which the ledger
+checks itself."""
+import hmac
 import json
 import os
 import re
@@ -29,6 +32,13 @@ def keys_on(env=None):
     return (os.environ if env is None else env).get("STUDIO_FAL_KEYS") == "1"
 
 
+def _is_admin(seen, env=None):
+    """Without the setting nobody is ADMIN here."""
+    want = (os.environ if env is None else env).get("STUDIO_FAL_KEYS_ADMIN", "")
+    have = str(getattr(seen[0], "entra_object_id", "")) if len(seen) == 1 else ""
+    return bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", want)) and hmac.compare_digest(want, have)
+
+
 def _service_url(env=None):
     url = (os.environ if env is None else env).get("FAL_KEY_SERVICE_URL", "")
     if not re.fullmatch(r"https://[a-z0-9.-]{4,200}", url):
@@ -40,9 +50,14 @@ def ask_service(path, body, *, timeout=60, post=None):
     """One call to the key service over the private network. A lost answer to "save" is never repeated: the ledger and the
     job that reads the entry find out what happened."""
     import requests
+    from fal_key_callers import bearer
     post = post or requests.post
     try:
-        r = post(_service_url() + path, json=body, timeout=timeout, allow_redirects=False)
+        try:
+            headers = {"Authorization": bearer(os.environ)}            # the API's own identity, for the key service alone
+        except Exception:
+            raise StudioHeld("key_service_unavailable") from None
+        r = post(_service_url() + path, json=body, headers=headers, timeout=timeout, allow_redirects=False)
         doc = r.json()
     except StudioHeld:
         raise
@@ -84,7 +99,10 @@ async def _run(project, request, fn, *, keys=None, writes=True, then=None):
             raise lv._problem(422, "invalid_request")
 
     def run():
-        lv._setup_owner(str(project), authorization)
+        seen = []
+        lv._setup_owner(str(project), authorization, seen=seen)
+        if not _is_admin(seen):
+            raise lv._problem(403, "project_owner_required")
         return fn(lv._setup_client(), body)
     return JSONResponse(await run_in_threadpool(lv._r184_call, run), headers=lv._NO_STORE,
                         background=BackgroundTask(then) if then else None)      # only after a good answer
@@ -186,15 +204,49 @@ async def save(project_id: UUID, request: Request):
     return await _run(project_id, request, run, keys=({"permit", "packet"}, set()))
 
 
+def _confirmed(body, token):
+    _need(type(body["confirm"]) is str and SHA.fullmatch(body["confirm"]) and type(token) is str and 0 < len(token) <= 8192)
+    return {"X-Ledger-Owner-Token": token, "X-Ledger-Confirm": body["confirm"]}
+
+
+def _saved_one(body):
+    _need(body["purpose"] in PURPOSES and type(body["version"]) is str and ID.fullmatch(body["version"]))
+    return {"purpose": body["purpose"], "version": body["version"]}
+
+
+@router.post("/{project_id}/fal-keys/discard/preview")
+async def discard_preview(project_id: UUID, request: Request):
+    return await _run(project_id, request, lambda client, body: {"confirm": _told(client.read("key_discard_values", _saved_one(body)))["confirm"]},
+                      keys=({"purpose", "version"}, set()))
+
+
 @router.post("/{project_id}/fal-keys/discard")
 async def discard(project_id: UUID, request: Request):
-    """A saved key that is not in use. The present one stays; the key service then switches the other one off."""
+    """A saved key that is not in use, with ADMIN's new sign-in. The present one stays. "discarded" says only that it will not be
+    used; that it is switched off in the vault is said by the list, once the key service has the vault's own word for it."""
+    token = request.headers.get("x-ledger-owner-token")
+
     def run(client, body):
-        _need(body["purpose"] in PURPOSES and type(body["version"]) is str and ID.fullmatch(body["version"]))
-        got = _told(client.command("key_discard", {"purpose": body["purpose"], "version": body["version"]}))
+        got = _told(client.command("key_discard", _saved_one(body), owner_headers=_confirmed(body, token)))
         try:
             ask_service("/v1/tidy", {})
         except StudioHeld:
             pass                                          # the balance reader asks again
         return got
-    return await _run(project_id, request, run, keys=({"purpose", "version"}, set()))
+    return await _run(project_id, request, run, keys=({"purpose", "version", "confirm"}, set()))
+
+
+@router.post("/{project_id}/fal-keys/unclear/preview")
+async def close_preview(project_id: UUID, request: Request):
+    """A save whose answer was lost and that no job has found: what ADMIN confirms after looking in Azure."""
+    def run(client, _):
+        got = _told(client.read("key_close_values"))
+        return {"purpose": got["values"]["purpose"], "since": got["values"]["usedAt"], "confirm": got["confirm"]}
+    return await _run(project_id, request, run, keys=(set(), set()))
+
+
+@router.post("/{project_id}/fal-keys/unclear/close")
+async def close_unclear(project_id: UUID, request: Request):
+    token = request.headers.get("x-ledger-owner-token")
+    return await _run(project_id, request, lambda client, body: _told(client.command("key_close", {}, owner_headers=_confirmed(body, token))),
+                      keys=({"confirm"}, set()))

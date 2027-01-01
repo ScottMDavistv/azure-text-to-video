@@ -381,7 +381,7 @@ function Watch({ checks, checkAgain, title, about, id, at, build, versions, prob
         {checks && checkText(check) && <p role="status">{checkText(check)}</p>}
         {checks && version?.voice && (check?.state === 'passed' || check?.state === 'released') && (code === 'uk' || code === 'sv' || code === 'ar') && <p className="muted">{LANGUAGES[code]}: the words were checked before they were spoken. The sound itself could not be listened to again.</p>}
         {check?.state === 'refused' && !!check.mayRelease?.length && films && <StudioReleaseFilm key={version?.id ?? id} films={films} quote={id} version={version?.id ?? null} files={check.mayRelease} onReleased={() => checkAgain(version?.id ?? id)} />}
-        {check?.state === 'refused' && check.incomplete && <p className="muted">A part of it could not be checked, so it cannot be released. Checking again renders nothing.</p>}
+        {check?.state === 'refused' && check.incomplete && <p className="muted">A part of it could not be checked yet, and only what was checked whole can be released. Checking again renders nothing.</p>}
         {(check?.state === 'unchecked' || check?.incomplete) && <button type="button" className="secondary" onClick={() => checkAgain(version?.id ?? id)}>Check again</button>}
         {showing?.notice && <p role="alert">{showing.notice}</p>}
         {code && <div className="studio-choices">

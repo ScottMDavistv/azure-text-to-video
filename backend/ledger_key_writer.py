@@ -9,7 +9,7 @@ from fal_capacity_ledger import LedgerAmbiguous, LedgerConflict, LedgerRefused
 from fastapi import Request
 
 import ledger_wire_schema as wire
-from ledger_key_names import KEY_COMMANDS, KEY_READS
+from ledger_key_names import KEY_COMMANDS, KEY_READS, NEEDS_NEW_SIGN_IN
 from ledger_key_versions import METHODS, KeyVersions
 
 SWITCH = "LEDGER_KEY_VERSIONS"
@@ -64,6 +64,7 @@ def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply)
     """Before the writer's general routes, so that only these exact names are answered here."""
     keys = KeyVersions(ledger)
     ledger.read_keys_end = keys.read_keys_end
+    ledger.bind_sends = True                       # from now on each send names the key it uses
 
     def add(path, name, roles, owner, required, optional):
         method = getattr(keys, METHODS[name])
@@ -83,7 +84,7 @@ def attach(app, ledger, cfg, jwks, *, svc, bearer, this_ledger, off_loop, reply)
                 text = request.headers.get("x-ledger-owner-token")
                 token = svc.owner_token(text, request.headers.get("x-ledger-confirm"), cfg, jwks)
                 # the claims of that very token, which was just verified; never anything from the body
-                more = {"sign_in": svc._decode(text, cfg, jwks)[0]} if name == "key_permit_issue" else {}
+                more = {"sign_in": svc._decode(text, cfg, jwks)[0]} if name in NEEDS_NEW_SIGN_IN else {}
                 return reply(200, {"result": _logged(name, lambda: method(caller, token, **args, **more))})
             return await off_loop("general", run)
         app.add_api_route(path + name, handle, methods=["POST"], name=name)

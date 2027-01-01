@@ -188,7 +188,7 @@ function secureStudio({ readAccount }) {
     './firstVisit.mjs': { afterFirstRead: () => ({}) }, './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
     './StudioJobList': { StudioJobList: () => null }, './StudioAdmin': { StudioAdmin: () => null }, './StudioStart': { __esModule: true, default: () => null },
     './LongVideoStudio': { __esModule: true, default: LongVideoScreen },
-    './moneyReading': { MoneyReading: ({ value, children }) => { assert.equal(value, null); return children } },
+    './moneyReading': { MoneyReading: ({ value, children }) => { assert.equal(value, null); return children }, WorkReading: ({ value, children }) => { assert.equal(value, null); return children } },
     './FalKeys': { __esModule: true, default() { throw new Error('The default-off Fal keys page must not mount') } },
     './LedgerSetup': { __esModule: true, default() { throw new Error('The default-off Ledger setup must not mount') } },
   }

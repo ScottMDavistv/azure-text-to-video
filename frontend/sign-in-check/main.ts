@@ -27,7 +27,7 @@ const readBoth = async () => {
 
 let before: Facts[] = []
 let renewed: Facts[] = []
-let apis: { api: string; tokenVersion: string; methods: string[] | null; points: Point[] }[] = []
+let apis: { api: string; tokenVersion: string; problems: string[]; methods: string[] | null; points: Point[] }[] = []
 
 async function step(id: string, work: () => Promise<void>) {
   button(id).disabled = true
@@ -55,7 +55,7 @@ button('again').onclick = () => step('again', async () => {
   const pressedAt = Date.now() / 1000
   await auth.signInAgain([...ledgerOwnerScopes])
   const again = await readBoth()
-  apis = APIS.map(([api], i) => ({ api, tokenVersion: again[i].version, methods: again[i].methods,
+  apis = APIS.map(([api], i) => ({ api, tokenVersion: again[i].version, problems: [...new Set([before[i], renewed[i], again[i]].flatMap((f) => f.problems))], methods: again[i].methods,
     points: judge({ before: before[i], renewed: renewed[i], again: again[i], pressedAt }) }))
   button('yes').disabled = button('no').disabled = false
   say('Last question: did Microsoft ask for the second factor just now?')
@@ -66,7 +66,7 @@ function finish(secondFactorAskedAgain: boolean) {
   const result = apis.every((a) => verdict(a.points, secondFactorAskedAgain) === 'PASS') ? 'PASS' : 'HOLD'
   el('result').hidden = false
   el('result').textContent = JSON.stringify(
-    { check: 'R208 sign-in check', at: new Date().toISOString(), result, secondFactorAskedAgain, apis }, null, 2)
+    { check: 'R208 sign-in check', shows: 'what Microsoft put into the tokens; that our server accepts them is proven separately', at: new Date().toISOString(), result, secondFactorAskedAgain, apis }, null, 2)
   say(`Finished: ${result}. Copy the text below.`)
 }
 button('yes').onclick = () => finish(true)

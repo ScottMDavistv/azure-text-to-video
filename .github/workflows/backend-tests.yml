@@ -16,10 +16,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend-tests:
-    name: Backend tests (Python 3.12)
+  # Every test file of backend/tests, in four parts side by side: in one run they no longer fit into an hour (release 5.5).
+  # The job below fails unless all four passed.
+  regression:
+    name: Backend regression, part ${{ matrix.part }} of 4
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     env:
       PYTHONPATH: backend
       VIDEO_PROVIDER: disabled
@@ -34,6 +40,68 @@ jobs:
       AZURE_TENANT_ID: ''
       AZURE_SUBSCRIPTION_ID: ''
     steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
+          python -m pip install jsonschema==4.26.0
+
+      - name: Install FFmpeg for the media tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
+          /usr/bin/ffmpeg -hide_banner -version | head -n1
+
+      - name: Run this part of the backend regression tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          python -c "import jsonschema"
+          mapfile -t all < <(find backend/tests -name 'test_*.py' | LC_ALL=C sort)
+          mine=()
+          for i in "${!all[@]}"; do (( i % 4 == PART - 1 )) && mine+=("${all[$i]}"); done
+          echo "${#mine[@]} of ${#all[@]} test files"
+          test "${#mine[@]}" -gt 0
+          python -m pytest -q --durations=15 "${mine[@]}"
+
+  backend-tests:
+    name: Backend tests (Python 3.12)
+    needs: regression
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: backend
+      VIDEO_PROVIDER: disabled
+      VIDEO_RENDER_PROVIDER: disabled
+      ENABLE_PAID_FAL_WORKER: 'false'
+      ENABLE_LIVE_VIDEO_RENDERING: 'false'
+      ENABLE_WORKER_CONSUMPTION: 'false'
+      ENABLE_PROJECT_ROUTES: 'false'
+      FAL_KEY: ''
+      FAL_API_KEY: ''
+      AZURE_CLIENT_ID: ''
+      AZURE_TENANT_ID: ''
+      AZURE_SUBSCRIPTION_ID: ''
+    steps:
+      - name: All four parts of the regression tests passed
+        env:
+          RESULT: ${{ needs.regression.result }}
+        run: test "$RESULT" = success
+
       - name: Checkout source
         uses: actions/checkout@v4
         with:
@@ -185,11 +253,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
           test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
           /usr/bin/ffmpeg -hide_banner -version | head -n1
-
-      - name: Run all backend regression tests
-        run: |
-          python -c "import jsonschema"
-          python -m pytest -q backend/tests
 
       - name: Summarize test outcome
         if: always()

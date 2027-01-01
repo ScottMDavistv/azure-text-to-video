@@ -11,6 +11,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
@@ -74,21 +75,24 @@ def content_check(films, patch):
     azure, conf = made.Azure(), cs.settings(env)
     store, client = cs.Store(films.table, clock=films.s.clock), cs.Client(conf, lambda: "synthetic", azure)
     patch.setattr(lv, "_safety", lambda project: (store, client, conf))
-    films.says, films.fresh = "fine", 0
+    from datetime import timedelta
+    patch.setattr(cs, "VIEWING", timedelta(hours=20))               # the demo's clock runs about sixty times too fast
+    films.says, films.fresh, films.times = "fine", 0, 0
     import fresh_sign_in
 
     def proven(project, headers):
         if films.fresh < 1:
             raise fresh_sign_in.NotFresh("sign_in_not_new")
         films.fresh -= 1
-        return films.s.bearers[headers["authorization"]]
-    patch.setattr(fresh_sign_in, "proven", proven)
+        films.times += 1
+        return films.s.bearers[headers["authorization"]], SimpleNamespace(sign_in_id=f"sign-in {films.times}")
+    patch.setattr(fresh_sign_in, "proven_sign_in", proven)
 
-    def inspect(project, sha, frames, sound, seconds, language, said):
+    def inspect(project, sha, frames, sound, seconds, language, said, scene, aside):
         azure.broken = (503, b"") if films.says == "down" else None
         bad = made.BAD.encode() if films.says == "violence" else b""
         try:
-            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, script=said, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
+            return cs.look_at(sha, [(at, jpeg + bad) for at, jpeg in frames], sound, seconds, language, script=said, scene=scene, aside=aside, project=project, store=store, client=client, conf=conf, listen=lambda data, code: "a kite")
         finally:
             azure.broken = None
     films.also = {"inspect": inspect, "safety": lambda project, items, passed=(): cs.check(items, project=project, store=store, client=client, conf=conf, passed=passed)}
@@ -145,7 +149,7 @@ class Demo:
             self.films.says = path.rpartition("-")[2]                 # what the next look at a finished video finds
             return reply({"ok": True})
         if (method, path) == ("POST", "/projects/demo-sign-in-again"):
-            self.films.fresh = 2                                       # a shot's prompt is checked alone and with the shared look
+            self.films.fresh = 1                                       # good for one step
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})

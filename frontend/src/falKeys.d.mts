@@ -2,11 +2,11 @@ export type KeyPurpose = 'render' | 'billing' | 'requests' | 'clip'
 export interface FalKey {
   purpose: KeyPurpose; version: string; program: { image: string; identity: string; rulesInForce: boolean } | null
   expiresAt: string; daysLeft: number; warn: boolean
-  state: 'in_use' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
+  state: 'in_use' | 'recorded' | 'ended' | 'wrong_key' | 'proving' | 'waiting_for_activation' | 'waiting_for_first_run'
   failedRuns: number; oldStillOn: boolean; candidateVersion: string | null; endOldInFalSince: string | null
-  replacedAt: string | null; byOwner: boolean; checkedAt: string | null
+  replacedAt: string | null; savedBy: string | null; seenAt: string | null; checkedAt: string | null
 }
-export interface FalKeysStatus { started: boolean; keys: FalKey[]; idle: boolean | null; sendingStopped: boolean | null; endsFirst: string | null }
+export interface FalKeysStatus { started: boolean; keys: FalKey[]; idle: boolean | null; sendingStopped: boolean | null; endsFirst: string | null; unclear: { purpose: KeyPurpose; since: string; looks: number; mayEnd: boolean } | null }
 export interface KeysStart { keys: { purpose: KeyPurpose; expiresAt: string }[]; confirm: string }
 export interface KeyCheck {
   purpose: KeyPurpose; state: 'open' | 'unanswered' | 'superseded' | 'passed' | 'refused' | 'used'; reason: string | null
@@ -21,7 +21,10 @@ export interface FalKeysApi {
   save(permit: string, packet: string, signal?: AbortSignal): Promise<'saved' | 'unclear'>
   startPreview(signal?: AbortSignal): Promise<KeysStart>
   start(confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ started: true }>
-  discard(purpose: KeyPurpose, version: string, signal?: AbortSignal): Promise<{ state: 'discarded' }>
+  discardPreview(purpose: KeyPurpose, version: string, signal?: AbortSignal): Promise<string>
+  discard(purpose: KeyPurpose, version: string, confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ state: 'discarded' }>
+  unclearPreview(signal?: AbortSignal): Promise<string>
+  endUnclear(confirm: string, ownerToken: string, signal?: AbortSignal): Promise<{ state: 'closed' }>
 }
 export interface Paste {
   forget(): void

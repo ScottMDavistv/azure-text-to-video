@@ -1,7 +1,8 @@
 // R212: one email to ADMIN for each saved Fal key. Independently approved preview/apply; the default deploys nothing.
-// It looks for the key service's fixed lines "saved" and "unclear" (the vault's answer was lost, the key may be there). They hold
-// the purpose and nothing of a key. Refused saves write no such line. The purpose splits the result, so two different keys saved in one window give two emails; the ledger does not allow
-// the same key to be replaced twice within a window. Cost to be confirmed before it is applied.
+// The ledger writes one lasting notice with each save, and with a save whose answer was lost. The key service says it in the log
+// at once; if it could not, the balance reader does at its next run. Each notice has its own number, and the number splits the
+// result: every saved version is an alert of its own. A notice can be said twice, never not at all. That an email really
+// arrives is proven at the install, with ADMIN's inbox. Cost to be confirmed before it is applied.
 targetScope = 'resourceGroup'
 
 param location string = 'eastus'
@@ -12,13 +13,11 @@ param actionGroupResourceId string
 @description('The table and its text column, as the workspace really has them; to be read before this is applied')
 @allowed(['ContainerAppConsoleLogs_CL/Log_s', 'ContainerAppConsoleLogs/Log'])
 param source string
-param appName string = 'ca-vr-prod-fal-keys'
 @description('Explicit opt-in. False deploys nothing.')
 param activate bool = false
 
 var table = split(source, '/')[0]
 var column = split(source, '/')[1]
-var appColumn = endsWith(table, '_CL') ? 'ContainerAppName_s' : 'ContainerAppName'
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
   name: workspaceName
@@ -40,13 +39,18 @@ resource keySaved 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = if (acti
     criteria: {
       allOf: [
         {
-          query: '${table} | where ${appColumn} == "${appName}" | extend line = parse_json(${column}) | where tostring(line.event) in ("fal-key-saved", "fal-key-unclear") | project TimeGenerated, purpose = tostring(line.purpose)'
+          query: '${table} | where ${column} has "fal-key-" | extend line = parse_json(${column}) | where tostring(line.event) in ("fal-key-saved", "fal-key-unclear") and isnotempty(tostring(line.notice)) | project TimeGenerated, purpose = tostring(line.purpose), notice = tostring(line.notice)'
           timeAggregation: 'Count'
           operator: 'GreaterThan'
           threshold: 0
           dimensions: [
             {
               name: 'purpose'
+              operator: 'Include'
+              values: ['*']
+            }
+            {
+              name: 'notice'
               operator: 'Include'
               values: ['*']
             }

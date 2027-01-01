@@ -483,7 +483,9 @@ CARD_USD = re.compile(r"(0|[1-9][0-9]?)(\.[0-9]{1,9})?")
 
 def price_cards(text):
     """LEDGER_PRICE_CARDS -> {(endpoint, resolution, aspect ratio, unit): card with its digest}, or ValueError. An expired
-    card is kept: it simply prices nothing. A malformed or doubled one stops the program at its start."""
+    card is kept: it simply prices nothing. A card may be renewed beside the one before it, so that a video being made keeps
+    its own: the newest is found by those four, the older one by its digest as well. Two of the same time, more than two of
+    one kind, or a malformed one stop the program at its start."""
     cards = json.loads(text)
     if type(cards) is not list or not 1 <= len(cards) <= 50:
         raise ValueError("price cards")
@@ -496,9 +498,13 @@ def price_cards(text):
         if not checked < expires <= checked + CARD_MAX_AGE:
             raise ValueError("price card dates")
         key = (c["endpoint"], c["resolution"], c["aspectRatio"], c["unit"])
-        if key in out:
-            raise ValueError("price card doubled")
-        out[key] = {**c, "digest": sha256(_canon_json(c).encode()).hexdigest()}
+        card, other = {**c, "digest": sha256(_canon_json(c).encode()).hexdigest()}, out.get(key)
+        if other is not None:
+            if checked == _utc(other["checkedAt"]) or any(len(k) > 4 and k[:4] == key for k in out):
+                raise ValueError("price card doubled")
+            older, card = sorted((other, card), key=lambda x: _utc(x["checkedAt"]))
+            out[key + (older["digest"],)] = older
+        out[key] = card
     return out
 
 
@@ -859,32 +865,35 @@ class Ledger:
                 return None
             # R248: a shape stopped by a bill above its maximum stays stopped also when the cards are taken away
             return None if shape in json.loads(cur.get("stoppedShapes", "{}")) else p
-        if self._card_for(cur, shape, p) is None:
+        # its own card; if that one is gone, another may price the shape, and then the send says ``price_changed``
+        if self._card_for(cur, shape, p, card) is None and (not card or self._card_for(cur, shape, p) is None):
             return None
         return p
 
-    def _basis_ends(self, cur, shape, max_age):
+    def _basis_ends(self, cur, shape, max_age, card=None):
         """R248: when the card or Fal's estimate behind this shape's price runs out, whichever is first."""
-        card, p = self._card(shape), json.loads(cur.get("prices", "{}")).get(shape)
+        card, p = self._card(shape, card), json.loads(cur.get("prices", "{}")).get(shape)
         if card is None or p is None:
             return self.clock()
         return min(_utc(card["expiresAt"]), _utc(p["receivedAt"]) + max_age)
 
-    def _card(self, shape):
-        """This shape's card while it is valid, or None."""
+    def _card(self, shape, digest=None):
+        """This shape's newest valid card, or exactly the one with ``digest`` while it is valid, or None."""
         spec = self.shapes.get(shape)
         b = spec["billing"] if spec is not None else {}
-        card = (self.cards or {}).get((spec and spec["endpoint"], b.get("resolution"), b.get("aspect_ratio"), spec and spec["unit"]))
-        return card if card is not None and _utc(card["checkedAt"]) <= self.clock() < _utc(card["expiresAt"]) else None
+        key, now = (spec and spec["endpoint"], b.get("resolution"), b.get("aspect_ratio"), spec and spec["unit"]), self.clock()
+        mine = [c for k, c in (self.cards or {}).items() if k[:4] == key and digest in (None, c["digest"])
+                and _utc(c["checkedAt"]) <= now < _utc(c["expiresAt"])]
+        return max(mine, key=lambda c: _utc(c["checkedAt"]), default=None)
 
     def _card_total(self, card, shape):
         return shot_bound_nano(self.shapes[shape]["units"], card["usdPerUnit"], 0)
 
-    def _card_for(self, cur, shape, p):
+    def _card_for(self, cur, shape, p, digest=None):
         """R248: the card that, together with Fal's exact estimate, prices this shape now. None, and so no approval and
         no send, without an exact estimate, without a valid card, when either of Fal's figures is above the card, or after
         a bill above the approved maximum (until a newer card covers what was billed)."""
-        card = self._card(shape)
+        card = self._card(shape, digest)
         if card is None or p.get("exact") is not True or Decimal(p["unitPrice"]) > Decimal(card["usdPerUnit"]) \
                 or int(p["estimateNano"]) > self._card_total(card, shape):
             return None
@@ -1350,6 +1359,7 @@ class Ledger:
         if (r := self._op_replay(operation_id, "resume", args)) is not None:
             return r["result"]
         uti = self._owner(caller, token, *self._owner_terms(acct, "resume", args))
+        self._key_fence(acct)
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
         if [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
@@ -1360,6 +1370,20 @@ class Ledger:
             ops += self._resume_reverify(acct, challenge_id)       # §10.3 (contract v3)
         self._finish(acct, ops + self._op_new(operation_id, "resume", args, None),
                      admissionStopped=False, dispatchStopped=False)
+
+    bind_sends = False                                   # 5.5 (R211): ledger_key_writer.attach
+
+    def _key_fence(self, acct):
+        """5.5 (R211): a change of a Fal key that is not finished holds every Resume. ``ledger_key_versions`` writes the field in
+        the same commits as the change itself; without such a change there is none, and nothing differs."""
+        fence = acct.get("keyFence") or ""
+        if fence.startswith("activate:"):                # the new render key must be the activated one, and no other
+            act = self._activation(acct)
+            if act is not None and act.get("state") == "active" and act["vaultVersion"] == fence[9:]:
+                return
+        if fence:
+            from ledger_key_names import RESUME_HELD             # this refusal belongs to the keys' own part of the protocol
+            raise LedgerRefused(RESUME_HELD)
 
     def resolve_bill_anomaly(self, caller, token, *, row_key, amount_nano, operation_id=None):
         """Step-1j H2: the owner accounts for an untrusted billing row that matches no known shot by
@@ -1872,8 +1896,9 @@ class Ledger:
         elif price is None:
             reason = "price_stale"
         elif (price["unit"] != item["unit"] or price["unitPrice"] != item["unitPrice"]
-              or self._bound(item["shape"], price) > _n(item["maxChargeNano"])
-              or (self.cards is not None and item.get("priceCard") and item["priceCard"] != self._valid_card(item["shape"])["digest"])):
+              # approved without a card: Fal's own figures against the approved maximum, as ever. With one: that card, no other
+              or shot_bound_nano(self.shapes[item["shape"]]["units"], price["unitPrice"], price["estimateNano"]) > _n(item["maxChargeNano"])
+              or (item.get("priceCard") and self._card(item["shape"], item["priceCard"]) is None)):
             reason = "price_changed"
         elif self._capacity(cur) < 0:
             reason = "insufficient_capacity"
@@ -1884,7 +1909,7 @@ class Ledger:
             ends = self.clock() + timedelta(seconds=AUTH_TTL_SECONDS) + SEND_MARGIN
             if _utc(approval["cutoff"]) < ends:
                 reason = "cutoff_passed"
-            elif self._basis_ends(cur, item["shape"], PRICE_FRESH_SEND) < ends:
+            elif self._basis_ends(cur, item["shape"], PRICE_FRESH_SEND, item.get("priceCard")) < ends:
                 reason = "price_stale"
         cmd_fields = dict(callerOid=caller.oid, executionId=caller.execution_id, attempt=attempt_key,
                           payloadHash=h, command="markSending")
@@ -1900,7 +1925,8 @@ class Ledger:
         nonce = secrets.token_hex(16)
         stored = {"state": SENDING, "authorizationIssued": True}
         self._finish(acct, [
-            self._upd(att, state=SENDING, sendingAt=_iso(self.clock())),
+            self._upd(att, state=SENDING, sendingAt=_iso(self.clock()),
+                      **({"activationId": acct["activationId"], "vaultVersion": vault_version, "keyIdFp": key_id_fp} if pilot and self.bind_sends else {})),
             self._upd(item, sent=True),
             self._upd(lane, inflight=attempt_key),
             self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),
@@ -2916,7 +2942,9 @@ class Ledger:
         if any(a["state"] in (CREATED, SENDING) for a in self._rows("attempt:")):
             return False
         for it in self._rows("item:"):
-            if it["state"] != FINAL and it.get("sent") is True:
+            # 5.5 (R210): with key versions on, a shot that Fal ended without a clip is over as well. Nothing of it is under way:
+            # its attempt and its plan are closed above. Without this, one failed shot would hold every key change for good
+            if it.get("sent") is True and it["state"] not in (CLOSED if getattr(self, "bind_sends", False) else (FINAL,)):
                 return False
         return True
 

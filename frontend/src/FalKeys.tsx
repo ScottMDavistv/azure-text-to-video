@@ -28,6 +28,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [first, setFirst] = useState<KeysStart | null>(null)
+  const [end, setEnd] = useState<{ key: FalKey | null; version: string | null; confirm: string } | null>(null)
   const input = useRef<HTMLInputElement | null>(null)
   const paste = useRef<Paste | null>(null)
   const task = useRef<AbortController | null>(null)
@@ -115,14 +116,31 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
     } catch (cause) { if (!signal.aborted) setNotice(said(cause, 'The key could not be checked.')) } finally { setBusy(null); void refresh() }
   }
 
-  async function discard(k: FalKey) {
-    if (!k.candidateVersion) return
+  // Two clicks: the first reads what is confirmed, so that the second can open the sign-in window at once.
+  async function askEnd(k: FalKey | null) {
     const signal = begin()
-    setBusy(k.purpose)
+    const version = k?.candidateVersion ?? null
+    setBusy('end')
     try {
-      await api.discard(k.purpose, k.candidateVersion, signal)
-      setNotice('The new key was discarded and switched off. End it in Fal as well.')
-    } catch (cause) { setNotice(said(cause, 'The key was not discarded.')) } finally { setBusy(null); void refresh() }
+      const confirm = k && version ? await api.discardPreview(k.purpose, version, signal) : await api.unclearPreview(signal)
+      if (!signal.aborted) setEnd({ key: k, version, confirm })
+    } catch (cause) { if (!signal.aborted) setNotice(said(cause, 'That is not possible now. Nothing was changed.')) } finally { setBusy(null) }
+  }
+
+  async function endIt() {
+    if (!end) return
+    const signal = begin()
+    const opened = signIn()                                         // straight from the click: the sign-in window
+    setBusy('end')
+    try {
+      if (end.key && end.version) {
+        await api.discard(end.key.purpose, end.version, end.confirm, await opened, signal)
+        setNotice('The new key was discarded and will not be used. It is not switched off yet: the list below says when it is. End it in Fal as well.')
+      } else {
+        await api.endUnclear(end.confirm, await opened, signal)
+        setNotice('The unclear save is ended. End that key in Fal, and make a new one if you still want to replace it.')
+      }
+    } catch (cause) { if (!signal.aborted) setNotice(said(cause, 'That was not confirmed. Look at the list below before you try again.')) } finally { setEnd(null); setBusy(null); void refresh() }
   }
 
   async function showFirst() {
@@ -151,7 +169,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
 
   const keys = new Map(status?.keys.map(k => [k.purpose, k]))
   const chosen = keys.get(purpose)
-  const blocked = !!status && (status.idle !== true || !!chosen?.candidateVersion || chosen?.state === 'proving' || chosen?.oldStillOn === true)
+  const blocked = !!status && (status.idle !== true || status.unclear !== null || !!chosen?.candidateVersion || chosen?.state === 'proving' || chosen?.oldStillOn === true)
   return <div className="studio-pages fal-keys">
     <header className="studio-head"><h1>Fal keys</h1><p className="muted">Four keys, each for one purpose. A key is never shown here.</p></header>
     <div className="studio-actions"><button type="button" className="secondary" onClick={onClose}>Back</button>
@@ -164,19 +182,28 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
       <div className="studio-actions">{first ? <button type="button" className="primary" disabled={working} onClick={() => void start()}>Sign in and confirm</button>
         : <button type="button" className="primary" disabled={working} onClick={() => void showFirst()}>Show the keys in use</button>}</div></section>}
     {status?.started && <>
+      {status.unclear && <section className="studio-card" aria-labelledby="fal-keys-unclear"><h2 id="fal-keys-unclear">One save is unclear</h2>
+        <p>The answer to saving the {KEYS[status.unclear.purpose].name.toLowerCase()} at {at(status.unclear.since)} was lost. {status.unclear.looks === 0 ? 'Studio starts to look for it after ten minutes.' : `Studio has looked for it ${status.unclear.looks === 1 ? 'once' : `${status.unclear.looks} times`} and has not found it. That does not prove that it was not saved.`} Until this is settled, no other key can be saved and Resume is off.</p>
+        {status.unclear.mayEnd ? <><p>You can end it after you have looked in Azure that this key has no new version, or have switched that version off there.</p>
+          <div className="studio-actions"><button type="button" className="secondary" disabled={working} onClick={() => void askEnd(null)}>I have looked in Azure. End it</button></div></> : <p className="muted">Studio goes on looking by itself.</p>}</section>}
+      {end && <section className="studio-card" aria-labelledby="fal-keys-end"><h2 id="fal-keys-end">{end.key ? `Discard the new ${KEYS[end.key.purpose].name.toLowerCase()}?` : 'End the unclear save?'}</h2>
+        <p>{end.key ? 'The present key stays as it is. You sign in again first.' : 'This makes no key the one in use and writes nothing to the vault. You sign in again first.'}</p>
+        <div className="studio-actions"><button type="button" className="primary" disabled={working} onClick={() => void endIt()}>{end.key ? 'Sign in and discard' : 'Sign in and end it'}</button>
+          <button type="button" className="secondary" disabled={working} onClick={() => setEnd(null)}>Cancel</button></div></section>}
       <section className="studio-card" aria-labelledby="fal-keys-now"><h2 id="fal-keys-now">The keys today</h2>
         <div className="studio-scroll"><table className="studio-list"><thead><tr><th scope="col">Key</th><th scope="col">State</th><th scope="col">Ends in Fal</th><th scope="col">Last change</th><th scope="col"><span className="studio-hidden">Actions</span></th></tr></thead>
           <tbody>{PURPOSES.map(p => keys.get(p)).filter((k): k is FalKey => !!k).map(k => <tr key={k.purpose}>
             <th scope="row"><strong>{KEYS[k.purpose].name}</strong><span className="muted">{KEYS[k.purpose].about}</span></th>
             <td className="fal-keys-state">{stateWords(k)}{k.purpose === 'render' && k.program && !k.program.rulesInForce && <span className="muted">The approved rules have changed since it was turned on.</span>}</td>
             <td data-label="Ends in Fal: ">{day(k.expiresAt)}<span className="muted">{k.warn ? <strong>{k.daysLeft === 0 ? 'Ends today or has ended' : `${k.daysLeft} days left. Replace it now.`}</strong> : `${k.daysLeft} days left`}</span></td>
-            <td data-label="Last change: ">{k.replacedAt ? <>{at(k.replacedAt)}<span className="muted">by you</span></> : 'Before this page'}{k.checkedAt && <span className="muted">Checked {at(k.checkedAt)}</span>}</td>
+            <td data-label="Last change: ">{k.replacedAt ? <>{at(k.replacedAt)}<span className="muted">by {k.savedBy}</span></> : 'Before this page'}{k.checkedAt && <span className="muted">Checked in Fal’s list {at(k.checkedAt)}</span>}{k.seenAt && <span className="muted">Seen at work {at(k.seenAt)}</span>}</td>
             <td><span className="studio-actions">
               {k.state === 'waiting_for_activation' && <button type="button" className="primary" disabled={working} onClick={() => { begin(); void turnOn() }}>Continue</button>}
-              {k.candidateVersion && <button type="button" className="secondary" disabled={working || status.idle !== true} aria-label={`Discard the new ${KEYS[k.purpose].name.toLowerCase()}`} onClick={() => void discard(k)}>Discard the new one</button>}
+              {k.candidateVersion && <button type="button" className="secondary" disabled={working || status.idle !== true} aria-label={`Discard the new ${KEYS[k.purpose].name.toLowerCase()}`} onClick={() => void askEnd(k)}>Discard the new one</button>}
               <button type="button" className="secondary" disabled={working} aria-label={`Check the ${KEYS[k.purpose].name.toLowerCase()} now`} onClick={() => void checkNow(k)}>{busy === k.purpose ? 'Checking…' : 'Check now'}</button></span></td>
           </tr>)}</tbody></table></div>
-        {status.keys.filter(k => k.endOldInFalSince).map(k => <p key={k.purpose}>The old {KEYS[k.purpose].name.toLowerCase()} is off here since {at(k.endOldInFalSince!)}. <strong>End it in Fal too,</strong> if you have not done so. Studio cannot do that.</p>)}
+        {status.keys.filter(k => k.oldStillOn).map(k => <p key={k.purpose}>A {KEYS[k.purpose].name.toLowerCase()} that is no longer used is <strong>not switched off yet.</strong> That happens by itself while the ledger is stopped and no video is being built.</p>)}
+        {status.keys.filter(k => k.endOldInFalSince).map(k => <p key={k.purpose}>The old or discarded {KEYS[k.purpose].name.toLowerCase()} is off here since {at(k.endOldInFalSince!)}. <strong>End it in Fal too,</strong> if you have not done so. Studio cannot do that.</p>)}
       </section>
       <section className="studio-card" aria-labelledby="fal-keys-new"><h2 id="fal-keys-new">Replace a key</h2>
         {status.idle !== true && <p>A key can be replaced only while the ledger is stopped and no video is being built. {status.sendingStopped !== true && <button type="button" className="secondary" disabled={busy !== null} onClick={() => void stop()}>Stop the ledger</button>}</p>}
@@ -187,7 +214,7 @@ export default function FalKeys({ api, setup, signIn, onClose, openSetup }: Prop
           </div>
           {step.at === 'idle' && <button type="submit" className="primary" disabled={working || blocked}>Check the key</button>}
         </form>
-        {status.idle === true && blocked && <p className="muted">The last change of this key is not finished yet.</p>}
+        {status.idle === true && blocked && <p className="muted">The last change is not finished yet.</p>}
         {step.at !== 'idle' && step.text && <p role="status">{step.text}</p>}
         {step.at === 'ready' && <div><h3>This key is right</h3>
           <dl className="studio-facts"><div><dt>For</dt><dd>{KEYS[step.purpose].name}</dd></div><div><dt>In the app’s Fal account</dt><dd>Yes</dd></div>

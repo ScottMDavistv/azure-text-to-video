@@ -3,6 +3,7 @@ import ast
 import inspect
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,7 +90,11 @@ def test_a_job_reads_exactly_the_version_the_ledger_names(w):           # noqa: 
     assert jobs.to_prove(client, ("billing", "requests")) == "billing"
     proof = jobs.key_env(client, ids, ("billing", "requests"), proof="billing")
     assert _config(proof, "collector")[2] == ((ENTRIES["billing"], NEW), (ENTRIES["requests"], V["requests"]))
-    assert jobs.tell_proof(client, "billing", proof, True) == "active"
+    with pytest.raises(jobs.KeyVersionUnknown):                         # the vault holds another key than the recorded one
+        jobs.begin_use(client, "billing", NEW, "other:x", proof=True)
+    uid = w.use("billing")
+    w.full_run()
+    assert jobs.tell_proof(client, uid, True) == "active"
     assert jobs.key_env(client, ids, ("billing",))["STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION"] == NEW
 
 
@@ -138,13 +143,21 @@ def test_the_balance_reader_answers_with_fals_own_words(w, monkeypatch):  # noqa
         assert w.k.read_check(w.api, check_id=cid)["reason"] == reason
     w.k.open_check(w.api, purpose="billing", key_id_fp=fp)
     assert jobs.answer_check(client, Fal([{"odd": 1}]), ACCOUNT) == "key_list_unread"
+    assert jobs.answer_check(client, Fal([listed, {**listed, "permissions": []}]), ACCOUNT) == "key_list_unread"     # one key twice
 
 
 def test_the_mark_finds_an_unclear_write_without_reading_a_value(w):    # noqa: F811
     permit = w.permit(w.check("clip"))
-    mark = w.k.use_permit(w.keys, permit=permit, key_id_fp=H("new"))["mark"]
+    got = w.k.use_permit(w.keys, permit=permit, key_id_fp=H("new"))
+    mark, end = got["mark"], datetime.fromisoformat(got["vaultExpiresAt"]).replace(microsecond=0)
     w.clock.step(minutes=10)
-    props = [SimpleNamespace(version=V["clip"], tags=None), SimpleNamespace(version=NEW, tags={"permit-mark": mark})]
+    whole = dict(version=NEW, tags={"permit-mark": mark}, enabled=True, expires_on=end)
+    for odd in ({"enabled": False}, {"expires_on": None}, {"expires_on": end + timedelta(days=1)}):      # the mark alone is not enough
+        listing = lambda entry, odd=odd: [tuple({**whole, **odd}[k] for k in ("version", "tags", "enabled", "expires_on"))]      # noqa: E731
+        assert jobs.settle_unclear(Client(w, w.adopter), listing) == "vault_unexpected"
+    assert int(w.row("keypermit:" + w.acct()["keyPermitId"])["looks"]) == 3                # each look counts, so ADMIN can end it
+    assert jobs.settle_unclear(Client(w, w.adopter), lambda entry: []) == "unclear"
+    props = [SimpleNamespace(version=V["clip"], tags=None, enabled=True, expires_on=None), SimpleNamespace(**whole)]
     vault = SimpleNamespace(list_properties_of_secret_versions=lambda entry: props if entry == ENTRIES["clip"] else 1 / 0)
     assert jobs.settle_unclear(Client(w, w.collector), jobs.vault_versions(vault)) is None
     assert jobs.settle_unclear(Client(w, w.adopter), lambda entry: 1 / 0) == "vault_unread"
@@ -200,21 +213,20 @@ def test_the_services_app_is_private_single_and_off_by_default():
     code = _code("studio-fal-vault-key-service-app.bicep")
     assert "external: false" in code and "allowInsecure: false" in code and "maxReplicas: 1" in code and "param activate bool = false" in code
     assert "roleAssignments" not in code and "secrets:" not in code and "secretRef" not in code
-    service = (BACKEND / "fal_key_service" / "service.py").read_text() + (BACKEND / "ledger_identity.py").read_text()
+    service = (BACKEND / "fal_key_service" / "service.py").read_text() + (BACKEND / "ledger_identity.py").read_text() + (BACKEND / "fal_key_callers.py").read_text()
     for name in re.findall(r"(?:name: '|^  )([A-Z][A-Z_]{5,})", code, re.M):
         assert f'"{name}"' in service, name
 
 
 def test_the_email_looks_for_exactly_the_services_line():
-    from fal_key_service.service import SAVED_LINE, UNCLEAR_LINE
+    from ledger_key_names import notice_line
     code = _code("studio-fal-vault-key-saved-alert.bicep")
-    assert f'tostring(line.event) in ("{SAVED_LINE}", "{UNCLEAR_LINE}")' in code and "param activate bool = false" in code
-    app = re.search(r"param appName string = '([^']+)'", code)[1]
-    assert f"param appName string = '{app}'" in _code("studio-fal-vault-key-service-app.bicep")
+    assert 'tostring(line.event) in ("fal-key-saved", "fal-key-unclear")' in code and "name: 'notice'" in code and "param activate bool = false" in code
     from test_v55_key_service import KEY, Port, Secrets, URL, packet, permit
     from fal_key_service.service import KeyService, KeyVault
     w, lines = World(), []                                                   # the real line, as the alert will read it
     s = SimpleNamespace(w=w, service=KeyService(Port(w), KeyVault(URL, None, client=Secrets()), log=lambda text, flush: lines.append(text)))
     one = permit(s)
     s.service.save({"permit": one, "packet": packet(s.service.open({"permit": one})["key"], one)})
-    assert [json.loads(x) for x in lines] == [{"event": SAVED_LINE, "purpose": "billing"}] and KEY not in lines[0]
+    assert [json.loads(x) for x in lines] == [{"event": "fal-key-saved", "purpose": "billing", "notice": "billing-000001"}] and KEY not in lines[0]
+    assert notice_line({"event": "fal-key-saved", "purpose": "billing", "notice": "billing-000001"}) == lines[0]

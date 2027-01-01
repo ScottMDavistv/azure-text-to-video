@@ -1,0 +1,30 @@
+# Release 5.5: the Fal keys in the rollout
+
+Nothing here runs by itself. Every run needs ADMIN's approval of exactly the file and its SHA-256.
+
+| File | What |
+|---|---|
+| `steps.json` | The keys' part of the rollout, in the form of the plans: `parts`, `probes`, `stages`. Changes only settings of programs that are installed already |
+| `check.py` | The check of these steps. It only reads and never sees a key |
+| `old_entries.ps1` | R258: takes the four old entries out of use, in three steps. A dry run unless `-Apply`. Not part of the rollout |
+
+## Before the first stage: new things, each with its own approval
+1. `sign_in_claims.ps1`, and the live proof of the sign-in (`v5.5-R208-live-proof.md`), and ADMIN's decision about the second factor. **Without these, the whole part stays out.**
+2. The key service's identity, its app registration with the role `Keys.Call` for the API's and the balance reader's identity, and the ledger role `Ledger.Keys` for the key service.
+3. `studio-fal-vault-key-service.bicep` (two rights on four entries), `studio-fal-vault-key-service-app.bicep`, `studio-fal-vault-key-saved-alert.bicep`.
+4. The programs of 5.5 are installed (plans 1 and 2).
+
+## Values
+| Name | What |
+|---|---|
+| `KEYS_APP_IS`, `KEYS_APP_URL`, `KEYS_APP_AUDIENCE` | Image with digest, `https://` and host only, `api://` and the app ID |
+| `WRITER_ROLES` | The writer's present `LEDGER_ROLE_OIDS`, with `Ledger.Keys` added for the key service's identity. Nothing else in it may change |
+| `ADMIN_ACCOUNT` | ADMIN's object ID in Entra |
+| `KEYS_START` | One line of JSON: for `render`, `billing`, `requests`, `clip` each `version` and `expiresAt` (Fal's date, with offset). No secret |
+| `API_REVISION_IS` | The API's revision that is visited now |
+
+## Between the two stages
+ADMIN opens the Fal keys page once: "Show the keys in use", compares the four end dates with Fal, then "Sign in and confirm". Without that, the jobs refuse to work after the second stage's first step.
+
+## Way back
+First the jobs: take `LEDGER_KEY_VERSIONS` out, rendering job first. **If a key was replaced on the page,** the job's own version setting must first get the new version, because the old one is switched off. Then Studio, then the API. The writer's switch stays on: a key change that is not finished holds Resume, also when the switch is off, and only the writer with the switch can finish it.

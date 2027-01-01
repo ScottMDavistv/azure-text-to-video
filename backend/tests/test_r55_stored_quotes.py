@@ -309,8 +309,9 @@ def test_a_video_approved_before_the_switch_is_finished_and_never_approved_twice
     assert s.build(q, hold).json()["state"] == "approved"
     held = s.money()
     monkeypatch.setenv(SWITCH, "1")
-    s.build(q, hold)                                                 # the first answer was lost
-    assert s.money() == held
+    again = s.build(q, hold)                                         # the first answer was lost
+    assert again.status_code == 200 and again.json()["state"] == "approved" and s.money() == held
+    assert s.build(other, hold).status_code in (409, 422) and s.money() == held
     client = s.client(ROLE_API)
     from types import SimpleNamespace as NS
     asked = lambda doc, digest=None: st.approved_before(client, NS(quote_id=doc["quote_id"], quote_digest=digest or doc["quote_digest"]))  # noqa: E731

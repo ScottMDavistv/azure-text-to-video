@@ -243,7 +243,7 @@ def test_no_argument_of_the_claims_script_can_break_az_on_windows():
     from pathlib import Path
     text = (Path(__file__).resolve().parents[2] / "frontend/sign-in-check/sign_in_claims.ps1").read_text()
     calls = re.findall(r"Az-Json @\((.*?)\)(?:\s*\||\s*$)", text, re.M)
-    assert len(calls) == 3
+    assert len(calls) == 4
     for call in calls:
-        for word in re.findall(r"'([^']*)'|\"([^\"]*)\"", re.sub(r"\$\(\$app\['id'\]\)", "ID", call)):
+        for word in re.findall(r"'([^']*)'|\"([^\"]*)\"", call):
             assert not re.search(r"[()'\"&|<>^%\s]", "".join(word)), word

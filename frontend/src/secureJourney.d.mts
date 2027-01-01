@@ -52,7 +52,7 @@ export type FilmsApi = {
   releaseItem(what: { kind: 'text' | 'image'; item: string; reason: string }, fresh: string, signal?: AbortSignal): Promise<void>
   beginViewing(quoteId: string, versionId: string | null, item: string, fresh: string, signal?: AbortSignal): Promise<{ id: string; endsAt: string }>
   viewing(id: string, signal?: AbortSignal): Promise<Blob>
-  releaseFilm(viewingId: string, item: string, reason: string, fresh: string, signal?: AbortSignal): Promise<void>
+  releaseFilm(viewingId: string, item: string, reason: string, signal?: AbortSignal): Promise<void>
   words(id: string, signal?: AbortSignal): Promise<Words>
   captions(id: string, signal?: AbortSignal): Promise<Captions>
   stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>
@@ -89,6 +89,7 @@ export function createVideoApi(options: {
   longVideoRedo(projectId: string, baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal?: AbortSignal): Promise<BoundQuote>
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
+  work(projectId: string): import('./workIds.mjs').WorkApi
   longVideoMoney(projectId: string, quoteId: string, signal?: AbortSignal): Promise<import('./moneyApart.mjs').MoneyApart | null>
   longVideoPrompts(projectId: string, quoteId: string, signal?: AbortSignal): Promise<OldPrompt[]>
   segments(projectId: string): import('./filmSegments.mjs').SegmentsApi

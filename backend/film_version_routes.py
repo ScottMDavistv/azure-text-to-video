@@ -220,11 +220,11 @@ def _base(project, authorization, quote_id, *, seen=True):
     quote = lv._r184_quote(project, authorization, quote_id)
     client, _ = lv._r184_deps()
     try:
-        final = ledger_studio.delivery_receipt(client, os.environ, project, quote_id)
+        final, committed = ledger_studio.delivery(client, os.environ, project, quote_id)
     except ledger_studio.StudioHeld as held:
         raise fv.VersionRefused("film_missing" if str(held) == "export_unavailable" else "unavailable") from None
     if seen:                                                         # nothing is made from a film that is held back
-        lv.may_be_seen(project, lambda: [final["sha256"]], quote.issued_at)
+        lv.may_be_seen(project, lambda: [final["sha256"]], lv.finished_at(quote, committed))
     return quote.owner_id, {"quote_id": quote_id, "blob_key": final["blobKey"], "blob_etag": final["blobEtag"], "size_bytes": final["sizeBytes"],
                             "sha256": final["sha256"], "seconds": quote.film_seconds, "shots": [s.duration_s for s in quote.film_slots]}
 
@@ -299,11 +299,16 @@ def _plan(project, authorization, doc):
         if type(doc["voice"]) is not dict or "together" in doc["voice"] or ("tone" in doc["voice"] and doc["voice"]["tone"] not in tones_on()):      # the first is never asked for: the server's own switch decides
             raise voice.VoiceRefused("voice_settings_invalid")
         settings["voice"] = voice.checked({**doc["voice"], **({"together": True} if one_file_on() else {})}, script, base["shots"])
-        settings["units"] = voice.all_units(settings["voice"], script, safety=cs.settings(os.environ) is not None)
+        checked = cs.settings(os.environ) is not None
+        if not checked and cs.since(os.environ) is not None and {r["language"] for r in settings["voice"]["languages"]} & cs.BY_TEXT:
+            raise cs.SafetyRefused("safety_unavailable")              # without its text checks such a voice-over could never be shown later
+        settings["units"] = voice.all_units(settings["voice"], script, safety=checked)
     if "words" in parts:
         if type(doc["words"]) is dict and doc["words"].get("task") == "describe":
             raise voice.VoiceRefused("words_settings_invalid")       # only describe_film makes these
         settings["words"] = film_words.checked(doc["words"], script)
+        if settings["words"]["task"] == "translate" and cs.settings(os.environ) is not None and len(settings["words"]["to"]) * len(script["lines"]) > cs.MAX_ITEMS:
+            raise voice.VoiceRefused("script_too_long")              # said before it is paid: so much cannot be checked in one reading
         settings["units"] = film_words.units(settings["words"], script)
     if about is not None:
         lv.safe(project, lambda: _said(doc["voice"], settings, script))
@@ -313,7 +318,8 @@ def _plan(project, authorization, doc):
         settings["services"] = now
     if settings.get("voice", {}).get("together"):                    # the whole plan is looked at before any speech is paid
         fv.one_file_fits("voice", base, settings)
-        if voice.run_seconds(script, [r["language"] for r in settings["voice"]["languages"]], base["seconds"], "logo" in settings) > ONE_RUN:
+        if voice.run_seconds(script, [r["language"] for r in settings["voice"]["languages"]], base["seconds"], "logo" in settings,
+                             longer=lambda c: voice.slower(settings["voice"], c), safety=cs.settings(os.environ) is not None) > ONE_RUN:
             raise fv.VersionRefused("too_much_for_one_run")
     return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
 
@@ -402,12 +408,24 @@ async def preview_version(project_id: UUID, request: Request):
         store = fv.Store(_versions_table())
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
+        _aside(pid, base, settings, doc["kind"], None)
         if fv.one_file_room(doc["kind"], base, settings):
             store.room_for(pid, limits, doc["kind"], base, settings)
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
                 "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits),
                 "approve_before": (store.clock() + fv.INTENT_FOR).isoformat()}
     return JSONResponse(await _run(look), headers=_NO_STORE)
+
+
+def _aside(project, base, settings, kind, version):
+    """5.5: the check of the finished files is paid for before the work is. ``version`` None: only whether it could be. The one
+    file of a finished voice-over holds only copies of checked files, so nothing is looked at for it."""
+    spoken = [r["language"] for r in settings["voice"]["languages"]] if "voice" in settings else []
+    films = len(spoken) or (1 if kind == "film" else 0)
+    if films:
+        return lv.set_aside(f"version:{version}", project, base["seconds"], len(base["shots"]), films=films, write=version is not None,
+                     scene=bool(spoken) and settings["voice"]["scene_percent"] > 0 and bool(set(spoken) & cs.BY_TEXT))
+    return lambda: None
 
 
 def _before(doc, now):
@@ -435,8 +453,15 @@ async def approve_version(project_id: UUID, request: Request):
             raise fv.VersionRefused("confirm_mismatch")
         store = fv.Store(_versions_table())
         limits.current(store.clock())
-        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
-        return _view(_send(store, v, limits))
+        if not fv._uuid(doc["version_id"]):
+            raise fv.VersionRefused("version_invalid")
+        put_back = _aside(pid, base, settings, doc["kind"], doc["version_id"])
+        try:
+            v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
+            return _view(_send(store, v, limits))
+        except fv.VersionRefused:                                    # not made, for certain
+            put_back()
+            raise
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
 
 
@@ -480,6 +505,7 @@ async def describe_film(project_id: UUID, request: Request):
             text = film_words.unpack(data, name)
             words = film_words.checked({"task": "describe", "script": name}, text)
             settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
+            lv.safe(pid, lambda: [cs.Item("shot" if n else "look", n or None, t) for n, t in enumerate([text["look"], *text["shots"]]) if t.strip()])
             money = store.money(pid, limits)                        # a full day's limit does not use up a try
             if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
                 raise fv.VersionRefused("preview_limit_reached")
@@ -506,7 +532,7 @@ def _send(store, v, limits):
 
 
 # ------------------------------------------------------------------------------- is a finished video safe to show (R197 to R199)
-LOOKS_AT_MOST = 6
+LOOKS_AT_MOST, TRIES_AT_MOST, NOT_AT_ONCE = 6, 60, timedelta(minutes=10)
 
 
 def _films_of(v):
@@ -518,13 +544,33 @@ def _films_of(v):
             if f["type"] == "video/mp4" and f["name"] != "voice-all.mp4"]
 
 
+def _copies_of(v):
+    """The one file with all languages in ``v``, in the same form. It holds only exact copies of the others, which the job compared
+    before it stored the file; so it is not looked at again, but it gets a verdict, and if need be a release, of its own."""
+    return [(f["name"], f["size_bytes"], f["sha256"], None) for f in v["receipt"]["files"] if f["name"] == "voice-all.mp4"]
+
+
+def _copied(checks, project, v):
+    for _, _, sha, _ in _copies_of(v):
+        checks.copied(project, sha, [s for _, _, s, _ in _films_of(v)])
+
+
+def _made(project, v):
+    """When the content of ``v`` was finished. The one file made later from a finished voice-over holds only copies, so its date
+    is the one of that voice-over."""
+    if v["kind"] == "one":
+        v = fv.Store(_versions_table()).owned(project, v["owner"], v["settings"]["one"]["from"])
+    return datetime.fromisoformat(v["endedAt"])
+
+
 def _version_may_be_seen(project, v, name=None):
-    """``name``: one language's file alone. Otherwise, and for the one file, all of them."""
+    """``name``: one file alone. Otherwise every language's."""
     def shas():
-        files = _films_of(v)
-        mine = [s for n, _, s, _ in files if n == name]
-        return mine or [s for _, _, s, _ in files]
-    lv.may_be_seen(project, shas, datetime.fromisoformat(v["endedAt"]))
+        if name is None:
+            return [s for _, _, s, _ in _films_of(v)]
+        _copied(cs.Store(_versions_table()), project, v)
+        return [s for n, _, s, _ in [*_films_of(v), *_copies_of(v)] if n == name] or ["0" * 64]
+    lv.may_be_seen(project, shas, _made(project, v) if cs.since(os.environ) is not None else None)
 
 
 @router.post("/{project_id}/film-checks", status_code=202)
@@ -546,39 +592,54 @@ async def check_film(project_id: UUID, request: Request):
             raise fv.VersionRefused("versions_off")
         owner, base = _base(pid, authorization, doc["quote_id"], seen=False)
         store, checks = fv.Store(_versions_table()), safety.Store(_versions_table())
-        made, files, source = lv._r184_quote(pid, authorization, doc["quote_id"]).issued_at, [("film.mp4", base["size_bytes"], base["sha256"], None)], None
+        import ledger_studio
+        v, files, source = None, [("film.mp4", base["size_bytes"], base["sha256"], None)], None
         if doc["version_id"] is not None:
             v = store.owned(pid, owner, doc["version_id"])
             if v["state"] != fv.READY or v["kind"] not in ("film", "voice", "one") or v["base"] != base:
                 raise fv.VersionRefused("version_missing")
-            made, files, source = datetime.fromisoformat(v["endedAt"]), _films_of(v), v["settings"]["one"]["from"] if v["kind"] == "one" else v["id"]
+            made, files, source = _made(pid, v), _films_of(v), v["settings"]["one"]["from"] if v["kind"] == "one" else v["id"]
+        else:
+            client, _ = lv._r184_deps()
+            made = lv.finished_at(lv._r184_quote(pid, authorization, doc["quote_id"]), ledger_studio.delivery(client, os.environ, pid, doc["quote_id"])[1])
 
         def answer(state, findings=()):
             out = {"quote_id": doc["quote_id"], "version_id": doc["version_id"], "state": state, "findings": list(findings)}
-            if state == "refused" and os.environ.get("STUDIO_SAFETY_OVERRIDE") == "1":          # R259: what ADMIN may look at and release
-                out["incomplete"] = any(s and s["state"] == safety.REFUSED and not safety.final(s) for s, _ in seen)
-                out["may_release"] = [{"item": f[2], "language": f[3]} for f in files if checks.may_be_released(pid, f[2])]
+            override, part = os.environ.get("STUDIO_SAFETY_OVERRIDE") == "1", state == "refused" and any(not free and (s is None or not safety.final(s)) for s, free in seen)
+            if state == "refused" and (override or part):            # R259: what ADMIN may look at and release, and whether another look may help
+                out["incomplete"] = part
+                out["may_release"] = [] if not override else [{"item": f[2], "language": f[3]} for f in files if checks.may_be_released(pid, f[2])]
             return out
-        if made < safety.since(os.environ):
+        if lv.from_before(checks, safety.since(os.environ), made):
             return answer("before")
+        if v is not None and _copies_of(v):
+            _copied(checks, pid, v)
+            if all(checks.verdict(pid, f[2]) is not None for f in _copies_of(v)):       # only then every part has a final one
+                files = _copies_of(v) if v["kind"] == "one" else [*files, *_copies_of(v)]
         seen = [(checks.verdict(pid, f[2]), checks.released(pid, f[2])) for f in files]
         held = [x for s, free in seen if s and s["state"] == safety.REFUSED and not free for x in s["findings"]]
-        if held and not (doc["again"] and any(s and s["state"] == safety.REFUSED and not safety.final(s) for s, _ in seen)):
+        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or not safety.final(s)) and f[0] != "voice-all.mp4"]
+        if held and not (doc["again"] and open_):                    # one refused language never stops the look at another
             return answer("refused", held)
-        open_ = [f for f, (s, free) in zip(files, seen) if not free and (s is None or not safety.final(s))]
         if not open_:
             return answer("released" if any(free for _, free in seen) else "passed")
         unsure = any(s is not None for s, free in seen if not free and (s is None or not safety.final(s)))
         settings = {"check": {"version": source, "files": [{"name": n, "size_bytes": size, "sha256": sha, "language": code} for n, size, sha, code in open_]}}
-        for n in range(1, LOOKS_AT_MOST + 1):
+        ran, last = 0, None
+        for n in range(1, TRIES_AT_MOST + 1):
             vid = str(uuid5(NAMESPACE_URL, f"film-check:{safety.POLICY}:{pid}:{doc['quote_id']}:{doc['version_id']}:{n}"))
             have = store.get(vid)
             if have is not None and store._open(have, store.clock()):
                 if have["state"] == fv.INTENT and store.clock() < datetime.fromisoformat(have["intentEndsAt"]) - fv.SURE:
                     _send(store, have, limits)                       # its message or its approval was lost
                 return answer("checking")
-            if have is not None:
+            if have is not None:                                     # only a look that really took place counts, and only for its day:
+                ran, last = ran + (have["state"] == fv.READY and have["createdAt"][:10] == store.clock().date().isoformat()), have      # a long outage locks nothing for good
+                if ran >= LOOKS_AT_MOST:
+                    return answer("unchecked")
                 continue
+            if last is not None and last["state"] != fv.READY and store.clock() < datetime.fromisoformat(last["endedAt"] or last["intentEndsAt"]) + NOT_AT_ONCE:
+                return answer("unchecked")                           # what stopped it, a limit for example, is probably still there
             if (n > 1 or unsure) and not doc["again"]:                # a second look only when somebody asks for it
                 return answer("unchecked")
             if safety.settings(os.environ) is None:                  # switched off later: held back stays held back
@@ -697,6 +758,15 @@ async def version_stills(project_id: UUID, version_id: UUID, request: Request):
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
+def _suggested(asked, words):
+    """5.5 (R194): the words that a service wrote, as things to check."""
+    if words["task"] == "translate":
+        return [cs.Item("line", n, t, code) for code, lines in sorted(words["lines"].items()) for n, t in enumerate(lines, 1)]
+    if words["task"] == "shorten" and words["line"]:
+        return [cs.Item("line", asked["line"], words["line"], asked["language"])]
+    return [cs.Item("description", None, words[k]) for k in ("name", "about") if words["task"] == "describe" and words[k]]
+
+
 def _finished(project, authorization, version_id, *kinds):
     v = fv.Store(_versions_table()).owned(project, _owner_of(project, authorization), version_id)
     if v["state"] != fv.READY or v["kind"] not in kinds:
@@ -713,7 +783,10 @@ async def version_words(project_id: UUID, version_id: UUID, request: Request):
     def read():
         v = _finished(pid, authorization, vid, "words")
         with _versions_container() as container:
-            return {"version_id": vid, "words": json.loads(_whole(container, v["receipt"]["files"][0]))}
+            words = json.loads(_whole(container, v["receipt"]["files"][0]))
+        if items := _suggested(v["settings"]["words"], words):        # what a service wrote is checked before anyone sees or uses it;
+            lv.safe(pid, lambda: items)                              # without an answer it is asked again, and nothing is written twice
+        return {"version_id": vid, "words": words}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
@@ -725,11 +798,19 @@ async def version_captions(project_id: UUID, version_id: UUID, request: Request)
 
     def read():
         v = _finished(pid, authorization, vid, "voice")
-        _version_may_be_seen(pid, v)
+        codes, no = [], None
+        for c in [r["language"] for r in v["settings"]["voice"]["languages"]]:
+            try:
+                _version_may_be_seen(pid, v, f"voice-{c}.mp4")
+                codes.append(c)
+            except cs.SafetyRefused as refused:                      # a language that is held back takes only its own captions along
+                no = refused
+        if no is not None and not codes:
+            raise no
         files = {f["name"]: f for f in v["receipt"]["files"]}
         with _versions_container() as container:
             return {"version_id": vid, "captions": [{"language": c, **{k: _whole(container, files[f"captions-{c}.{k}"]).decode() for k in ("vtt", "srt")}}
-                                                    for c in [r["language"] for r in v["settings"]["voice"]["languages"]] if f"captions-{c}.vtt" in files]}
+                                                    for c in codes if f"captions-{c}.vtt" in files]}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 

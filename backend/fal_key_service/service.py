@@ -12,8 +12,9 @@ What it may do is fixed in three places that do not depend on each other:
     POST /v1/tidy   {}                       -> {off}      switches off what the ledger names; safe at any time
     GET  /healthz
 
-The permit is the caller's right to be here: 32 random bytes that ADMIN's new sign-in produced, known to the ledger only
-as a digest. Without one that is still good, no key pair is even made.
+Two things let a caller in, and both are needed: its own managed identity, checked here for every address (fal_key_callers),
+and the permit: 32 random bytes that ADMIN's new sign-in produced for this one key, known to the ledger only as a digest.
+Without a permit that is still good, no key pair is even made.
 
 An unclear write is never repeated here. It is reported, and the job that reads that entry looks for the mark.
 Nothing of a key, a packet or a permit is ever logged, returned or put into an error.
@@ -31,7 +32,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from ledger_client import COMMITTED, REFUSED
-from ledger_key_names import ENTRIES, PERMIT_RE, VERSION_RE
+from fal_key_callers import NotACaller, from_env as callers_from_env
+from ledger_key_names import ENTRIES, PERMIT_RE, VERSION_RE, notice_line
 
 KEY_LIFE_SECONDS = 300
 MAX_OPEN = 4
@@ -39,7 +41,6 @@ MAX_BODY = 4096
 MAX_KEY = 200                                        # RSA-3072 with OAEP and SHA-256 carries at most 318 bytes
 FAL_KEY_RE = re.compile(r"[!-9;-~]{1,100}:[!-9;-~]{1,100}")
 ALLOWED = frozenset(ENTRIES.values())
-SAVED_LINE, UNCLEAR_LINE = "fal-key-saved", "fal-key-unclear"     # the two fixed lines that the email alert looks for
 
 
 class Refused(Exception):
@@ -173,12 +174,12 @@ class KeyService:
                 raise Refused("vault_refused") from None
             except VaultUnclear:
                 self.ledger.command("record_key_unclear", {"permit": permit})
-                self._say(UNCLEAR_LINE, entry)
+                self._tell()
                 return {"state": "unclear"}
         finally:
             del key
         told = self.ledger.command("record_key_saved", {"permit": permit, "version": version})
-        self._say(SAVED_LINE, entry)
+        self._tell()
         # the version exists; if the ledger did not confirm, the job that reads the entry finds it by its mark
         return {"state": "saved" if told.kind == COMMITTED else "unclear"}
 
@@ -200,12 +201,20 @@ class KeyService:
                 self._say("fal-key-switched-off", old["entry"])
         return {"off": off}
 
+    def _tell(self):
+        """R212: the ledger wrote one lasting notice with the save. Said here at once; if this program stops before, the balance
+        reader says it at its next run."""
+        got = self.ledger.read("key_notices")
+        for n in got.result["notices"] if got.kind == COMMITTED else ():
+            self.log(notice_line(n), flush=True)
+            self.ledger.command("record_key_notice", {"notice": n["notice"]})
+
     def _say(self, event, entry):
         purpose = next(p for p, e in ENTRIES.items() if e == entry)
         self.log(json.dumps({"event": event, "purpose": purpose}), flush=True)
 
 
-def make_server(service, address=("127.0.0.1", 8080)):
+def make_server(service, callers, address=("127.0.0.1", 8080)):
     """``address``: this computer alone, unless the image names its own (Dockerfile.keys). Python's own small server: no further package than those the jobs' image already pins. Private ingress in front."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -235,6 +244,10 @@ def make_server(service, address=("127.0.0.1", 8080)):
             fn, size = self.routes.get(self.path), self.headers.get_all("Content-Length") or []
             if fn is None:
                 return self._reply(404, {"code": "not_found"})
+            try:                                         # who is it? Before a byte of the body is read
+                callers.check(self.path, self.headers.get_all("Authorization") or [])
+            except NotACaller:
+                return self._reply(403, {"code": "forbidden"})
             if len(size) != 1 or not re.fullmatch(r"[0-9]{1,6}", size[0]) or self.headers.get("Transfer-Encoding"):
                 return self._reply(400, {"code": "invalid_request"})
             if int(size[0]) > MAX_BODY:
@@ -260,7 +273,7 @@ def from_env(env):
     if env.get("FAL_KEY_SERVICE") != "1":
         raise RuntimeError("the key service is switched off")
     vault = KeyVault(env["FAL_KEY_VAULT_URL"], managed_identity_credential(env["AZURE_CLIENT_ID"], env))
-    return make_server(KeyService(connect(env), vault), (env.get("FAL_KEY_SERVICE_ADDRESS", "127.0.0.1"), 8080))
+    return make_server(KeyService(connect(env), vault), callers_from_env(env), (env.get("FAL_KEY_SERVICE_ADDRESS", "127.0.0.1"), 8080))
 
 
 if __name__ == "__main__":

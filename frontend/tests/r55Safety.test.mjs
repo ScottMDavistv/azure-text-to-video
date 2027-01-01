@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { checkText, createFilmChecks, heldItems, mayBeSeen, readFilmCheck, safetyText } from '../src/contentSafety.mjs'
+import { checkText, createFilmChecks, heldItems, mayBeSeen, readFilmCheck, safetyText, timeLeft } from '../src/contentSafety.mjs'
 import { createAutoDownload, versionProblem } from '../src/filmVersions.mjs'
 import { createVideoApi, VideoApiError } from '../src/secureJourney.mjs'
 
@@ -80,8 +80,9 @@ test('the new sign-in’s token is used for its one step, and the page’s own t
   const fresh = await api.signInAgain()
   await api.releaseItem({ kind: 'text', item, reason: 'a kite' }, fresh)
   await api.beginViewing(id, null, item, fresh)
-  await api.releaseFilm(id, item, 'a kite', fresh)
-  assert.deepEqual(sent.map(r => r.slice(0, 3)), [['POST', 'content-overrides', 'Bearer fresh'], ['POST', 'film-viewings', 'Bearer fresh'], ['POST', `film-viewings/${id}/release`, 'Bearer fresh']])
+  await api.releaseFilm(id, item, 'a kite')
+  assert.deepEqual(sent.map(r => r.slice(0, 3)), [['POST', 'content-overrides', 'Bearer fresh'], ['POST', 'film-viewings', 'Bearer fresh'], ['POST', `film-viewings/${id}/release`, 'Bearer page']])
+  assert.equal(JSON.parse(sent[2][3]).looked, true)
   assert.ok(sent.every(r => !r[1].includes('fresh') && !r[3].includes('fresh')))
   await assert.rejects(createVideoApi({ tokenProvider: async () => 'page' }).films(id).signInAgain())
 })
@@ -92,4 +93,23 @@ test('seconds in a row are said once', () => {
 })
 test('a picture too large to be checked says which one and what to do', () => {
   assert.match(safetyText(refusal('picture_too_large_to_check', [row({ field: 'picture', number: 2, category: null, level: null })])), /^Shot 2, a reference image: too large.*smaller picture/)
+})
+test('a private look ends by itself after twenty minutes, whatever the clock does', () => {
+  const asked = Date.parse('2027-01-01T10:00:00Z')
+  assert.equal(timeLeft(asked, asked), 1200000)
+  assert.equal(timeLeft(asked, asked + 1199999), 1)
+  for (const now of [asked + 1200000, asked + 9e9, asked - 1]) assert.equal(timeLeft(asked, now), 0)
+})
+test('one press of "Check again" asks once, also when the answer is lost', async () => {
+  const asked = [], timers = [], settle = async () => { for (let i = 0; i < 20; i++) await null }
+  const mine = createFilmChecks({ publish: () => {}, setTimer: f => timers.push(f), clearTimer: () => { timers.length = 0 },
+    check: async (quote, version, again) => { asked.push(again); if (again) throw new Error('lost'); return { state: 'unchecked', findings: [] } } })
+  mine.feed([{ key: 'a', quote: 'a', version: null }]); await settle()
+  mine.again('a'); await settle()
+  while (timers.length) { timers.pop()(); await settle() }
+  assert.deepEqual(asked, [false, true, false])
+  mine.close()
+})
+test('what could not be checked beside a refusal is called that, not a finding', () => {
+  assert.match(safetyText(refusal('content_refused', [row({}), row({ number: 4, category: null, level: null })])), /Shot 3, the prompt: violence, medium\. Shot 4, the prompt: could not be checked\./)
 })

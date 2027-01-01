@@ -4,6 +4,7 @@ export interface Facts {
   signInTime: number | null
   signInTimeKind: 'missing' | 'whole number' | 'other'
   methods: string[] | null
+  problems: string[]
 }
 export interface Point { text: string; ok: boolean }
 export function facts(token: string): Facts

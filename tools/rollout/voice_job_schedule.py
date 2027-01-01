@@ -4,7 +4,7 @@ It reads what Azure says about the job (the JSON of a read) and answers with the
 The rollout script reads, asks here, writes, reads back and asks here again. Nothing else of the job is changed.
 
   python tools/rollout/voice_job_schedule.py plan  job.json      the change, as a PATCH body
-  python tools/rollout/voice_job_schedule.py back  job.json      the way back: every 300 seconds again
+  python tools/rollout/voice_job_schedule.py back  job.json      the way back: every 300 seconds again, nothing else
   python tools/rollout/voice_job_schedule.py check job.json      is the new schedule in place, and only that
   python tools/rollout/voice_job_schedule.py apart runs.json     no two of these runs overlap
 Exit 0 = yes, 2 = no; the reasons are printed.
@@ -62,27 +62,26 @@ def problems(job, seconds, *, switched=True):
     return bad
 
 
-def _patch(job, seconds, strategy):
-    """Azure replaces a list as a whole, so the rule goes back exactly as it was read, with its one added word."""
+def _patch(job, seconds):
+    """Azure replaces a list as a whole, so the rule goes back exactly as it was read. Counting visible messages only is right at
+    every speed: it is added if it is missing, and the way back leaves it. (The live job had it already on Dec 31, 2026.)"""
     event = json.loads(json.dumps(job["properties"]["configuration"]["eventTriggerConfig"]))
     event["scale"]["pollingInterval"] = seconds
     meta = event["scale"]["rules"][0]["metadata"]
-    meta.pop("queueLengthStrategy", None)
-    if strategy:
-        meta["queueLengthStrategy"] = strategy
+    meta["queueLengthStrategy"] = "visibleonly"
     return {"properties": {"configuration": {"eventTriggerConfig": event}}}
 
 
 def plan(job):
     """(change, problems). The switch must be on in the running program first."""
     bad = problems(job, BEFORE)
-    return (None, bad) if bad else (_patch(job, AFTER, "visibleonly"), [])
+    return (None, bad) if bad else (_patch(job, AFTER), [])
 
 
 def back(job):
     """The way back is open also when the switch is off: a slower look needs nothing."""
     bad = problems(job, AFTER, switched=False)
-    return (None, bad) if bad else (_patch(job, BEFORE, None), [])
+    return (None, bad) if bad else (_patch(job, BEFORE), [])
 
 
 def overlaps(runs):

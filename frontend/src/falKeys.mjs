@@ -28,11 +28,12 @@ export const WORDS = {
   key_version_changed: 'The key in use has changed since you opened this page. Nothing was saved.',
   key_version_missing: 'No key is in use for this purpose.',
   key_in_use: 'This key is in use, so it cannot be discarded.',
+  key_save_open: 'This save cannot be ended yet. Studio must have looked for it at least three times and for an hour.',
   key_unreadable: 'The text is not a Fal key. Copy it again in Fal.',
   key_not_the_checked_one: 'This is not the key that was checked. Nothing was saved.',
   vault_refused: 'The vault refused the key. Nothing was saved.',
   key_service_unavailable: 'The key service did not answer. Nothing was saved. Wait a minute, then paste the key again.',
-  key_outcome_unknown: 'The answer was lost, so it is not known yet whether the key was saved. Do not paste it again. Studio finds out by itself, in ten to twenty minutes.',
+  key_outcome_unknown: 'The answer was lost, so it is not known yet whether the key was saved. Do not paste it again. Studio looks for it. Until it is found, no other key can be saved and Resume is off.',
   sign_in_used: 'This sign-in was already used for another change. Sign in again.',
   sign_in_wrong_account: 'That was another Microsoft account. Sign in with your own.',
   sign_in_unreadable: 'The sign-in could not be read. Sign in again.',
@@ -77,14 +78,17 @@ export async function seal(key, publicKey, permit) {
 const HEX32 = /^[0-9a-f]{32}$/, HEX64 = /^[0-9a-f]{64}$/
 const time = v => typeof v === 'string' && Number.isFinite(Date.parse(v))
 const need = ok => { if (!ok) throw new Error('The Fal keys could not be read.') }
-const STATES = ['in_use', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
+const STATES = ['in_use', 'recorded', 'ended', 'wrong_key', 'proving', 'waiting_for_activation', 'waiting_for_first_run']
 
 export function readKeys(data) {
   need(data && typeof data.started === 'boolean' && Array.isArray(data.keys) && data.keys.length === (data.started ? 4 : 0))
   for (const [i, k] of data.keys.entries()) {
     need(k.purpose === PURPOSES[i] && HEX32.test(k.version) && time(k.expiresAt) && Number.isInteger(k.daysLeft) && STATES.includes(k.state)
-      && typeof k.warn === 'boolean' && typeof k.oldStillOn === 'boolean' && (k.candidateVersion === null || HEX32.test(k.candidateVersion)))
+      && typeof k.warn === 'boolean' && typeof k.oldStillOn === 'boolean' && (k.candidateVersion === null || HEX32.test(k.candidateVersion))
+      && (k.seenAt === null || time(k.seenAt)) && (k.savedBy === null || typeof k.savedBy === 'string'))
   }
+  const u = data.unclear
+  need(u === null || (PURPOSES.includes(u.purpose) && time(u.since) && Number.isInteger(u.looks) && typeof u.mayEnd === 'boolean'))
   return data
 }
 export function readCheck(data) {
@@ -98,6 +102,7 @@ export function createFalKeys({ request, project }) {
   const base = '/projects/' + project + '/fal-keys'
   const post = (path, body, signal, more = {}) => request(base + path, { method: 'POST', body, signal, interactive: false, ...more })
   const id = value => { need(HEX32.test(value)); return value }
+  const confirmOf = data => { need(HEX64.test(data.confirm)); return data.confirm }
   return {
     status: async signal => readKeys(await request(base, { signal, interactive: false })),
     check: async (purpose, print, signal) => id((await post('/checks', { purpose, ...(print ? { fingerprint: print } : {}) }, signal)).checkId),
@@ -123,7 +128,10 @@ export function createFalKeys({ request, project }) {
       return data
     },
     start: (confirm, ownerToken, signal) => post('/start', { confirm }, signal, { ownerToken }),
-    discard: (purpose, version, signal) => post('/discard', { purpose, version }, signal),
+    discardPreview: async (purpose, version, signal) => confirmOf(await post('/discard/preview', { purpose, version }, signal)),
+    discard: (purpose, version, confirm, ownerToken, signal) => post('/discard', { purpose, version, confirm }, signal, { ownerToken }),
+    unclearPreview: async signal => confirmOf(await post('/unclear/preview', {}, signal)),
+    endUnclear: (confirm, ownerToken, signal) => post('/unclear/close', { confirm }, signal, { ownerToken }),
   }
 }
 
@@ -205,6 +213,9 @@ export async function activate(setup, { signal, onProgress = () => {}, runCheck,
 export function stateWords(k) {
   if (k.state === 'waiting_for_activation') return 'New key saved, not in use yet'
   if (k.state === 'waiting_for_first_run') return k.failedRuns ? 'New key saved. Its first run did not work; one more try follows' : 'New key saved. Waiting for its first good run'
+  if (k.state === 'wrong_key') return 'STOP: the vault holds another key than the recorded one. The job does not use it'
+  if (k.state === 'ended') return 'Ended. It cannot be used any more'
+  if (k.state === 'recorded') return 'Written down. No job has confirmed it in the last 24 hours'
   if (k.state === 'proving') return 'In use. The old version goes after the first finished paid shot'
   return 'In use'
 }

@@ -11,6 +11,12 @@ export function facts(token) {
     issuedAt: Number.isInteger(claims.iat) ? claims.iat : null,
     signInTime: Number.isInteger(claims.auth_time) ? claims.auth_time : null,
     signInTimeKind: claims.auth_time === undefined ? 'missing' : Number.isInteger(claims.auth_time) ? 'whole number' : 'other',
+    problems: [
+      ['ver', claims.ver, typeof claims.ver === 'string'],
+      ['iat', claims.iat, Number.isInteger(claims.iat)],
+      ['auth_time', claims.auth_time, Number.isInteger(claims.auth_time)],
+      ['amr', claims.amr, Array.isArray(claims.amr) && claims.amr.every((m) => typeof m === 'string')],
+    ].filter(([, , good]) => !good).map(([name, value]) => `${name} ${value === undefined ? 'missing' : 'malformed'}`),
     methods: claims.amr === undefined ? null : Array.isArray(claims.amr) ? claims.amr.filter((m) => /^[a-z0-9_]{1,20}$/.test(m)) : [],
   }
 }
@@ -20,6 +26,7 @@ export function facts(token) {
 export function judge({ before, renewed, again, pressedAt }) {
   const all = [before, renewed, again]
   return [
+    ['Every token is of version 2.0', all.every((f) => f.version === '2.0')],
     ['The sign-in time is in every token, as a whole number', all.every((f) => f.signInTimeKind === 'whole number')],
     ['The sign-in methods are in every token', all.every((f) => f.methods !== null)],
     ['A second factor is reported after the new sign-in', again.methods?.includes('mfa') === true],

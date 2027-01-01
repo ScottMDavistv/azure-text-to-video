@@ -190,12 +190,18 @@ def main(argv=None, *, env=None, connect=None, deps=None, out=sys.stdout):
     except Exception:
         out.write(json.dumps({"job": "adopter", "refused": "adopter dependencies unavailable"}) + "\n")
         return 5
+    if versions:
+        try:
+            use_id = fal_key_jobs.clip_seen(client, env, proof, d["fal"])
+        except fal_key_jobs.KeyVersionUnknown:
+            out.write(json.dumps({"job": "adopter", "refused": "not the recorded key"}) + "\n")
+            return 5
     if args[:1] == ["assemble"] and len(args) == 2:
         code, report = assemble_only(client, d["container"], d["load"], args[1])
     elif not args:
         code, report = tick(client, d["fal"], d["container"], d["load"], validate=d["validate"])
         if versions:
-            report["falKeys"] = fal_key_jobs.clip_after(client, env, proof, report)
+            report["falKeys"] = fal_key_jobs.clip_after(client, env, use_id, report)
     else:
         out.write(json.dumps({"job": "adopter", "refused": "usage: ledger_adopter_main.py [assemble <approval_id>]"}) + "\n")
         return 64

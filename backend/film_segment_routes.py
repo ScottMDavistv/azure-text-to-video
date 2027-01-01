@@ -98,9 +98,9 @@ async def video_segments(project_id: UUID, quote_id: UUID, request: Request):
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
-def _used(client, quote, position, clip):
+def _used(client, quote, position, clip, mark=None):
     with lv._ledger_tables() as (_, ledger):
-        return seg.uses(ledger, client, quote.project_id, quote.owner_id, quote.quote_id, position, clip, datetime.now(timezone.utc), os.environ)
+        return seg.uses(ledger, client, quote.project_id, quote.owner_id, quote.quote_id, position, clip, datetime.now(timezone.utc), os.environ, (mark or {}).get("plans"))
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/uses")
@@ -113,7 +113,7 @@ async def segment_uses(project_id: UUID, quote_id: UUID, position: int, request:
         quote = _quote(pid, authorization, qid)
         client, _ = lv._r184_deps()
         clip = _clip(client, quote, position)
-        used_by, needed = _used(client, quote, position, clip)
+        used_by, needed = _used(client, quote, position, clip, _bin().read(qid, position)[0])
         return {"quote_id": qid, "position": position, "used_by": used_by, "in_use": needed, "confirm": seg.confirmation(clip, used_by)}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
@@ -129,13 +129,14 @@ async def to_bin(project_id: UUID, quote_id: UUID, position: int, request: Reque
         quote = _quote(pid, authorization, qid)
         client, _ = lv._r184_deps()
         clip = _clip(client, quote, position)
-        used_by, needed = _used(client, quote, position, clip)
+        looked = _bin().read(qid, position)[:2]                      # first the row, then the question: an approval in between changes the row
+        used_by, needed = _used(client, quote, position, clip, looked[0])
         seg._need(not needed, "segment_in_use")
         seg._need(doc["confirm"] == seg.confirmation(clip, used_by), "confirm_mismatch")
         fvr._writes()
-        _bin().put(pid, quote.owner_id, qid, position, clip)
-        # a plan that was approved a moment before the mark still finds the file; but the owner must hear of it
-        if _used(client, quote, position, clip)[1]:
+        _bin().put(pid, quote.owner_id, qid, position, clip, looked=looked)
+        # an older API beside this one holds no clip for its approvals; the file is still there, but the owner must hear of it
+        if _used(client, quote, position, clip, looked[0])[1]:
             _bin().back(pid, quote.owner_id, qid, position, what="back_in_use")
             raise seg.SegmentRefused("segment_in_use")
         with lv._saved_videos() as container:
@@ -159,12 +160,16 @@ async def from_bin(project_id: UUID, quote_id: UUID, position: int, request: Req
     return JSONResponse(await _run(write), headers=_NO_STORE)
 
 
-def _may_be_seen(client, quote):
+def _may_be_seen(client, quote, clip):
     """5.5 (R199): a clip has no check of its own. It was looked at as a part of its finished video, every second and both edges
-    of each shot, and its sound too if that video has the shots' sound. So it goes out only when that video may."""
+    of each shot, and its sound too if that video has the shots' sound. So it goes out only when that video passed. A release of
+    the video is for that one file and lets no clip go. From before the check is only a clip whose video, if it was ever
+    finished, is from before it as well."""
     final = seg._ledger(client, "final", {"approval_id": quote.quote_id})
     heard = final is not None and not quote.silent
-    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], quote.issued_at)
+    dates = [lv.finished_at(quote, x.get("committedAt") or "") for x in (clip, final) if x is not None]
+    made = None if None in dates else max(dates)
+    lv.may_be_seen(quote.project_id, lambda: [final["sha256"] if heard else "0" * 64], made, released=False)
 
 
 @router.get("/{project_id}/film-segments/{quote_id}/{position}/file")
@@ -183,7 +188,7 @@ async def segment_file(project_id: UUID, quote_id: UUID, position: int, request:
         mark = _bin().read(qid, position)[0]
         seg._need(mark is None or mark["state"] != seg.BINNED, "segment_in_bin")
         seg._need(mark is None or mark["state"] not in seg.OUT, "segment_gone")
-        _may_be_seen(client, quote)
+        _may_be_seen(client, quote, clip)
         with ExitStack() as resources:
             container = resources.enter_context(lv._saved_videos())
             found = PublishedVideo(pid, quote.owner_id, qid, clip["sizeBytes"], clip["sha256"], clip["blobEtag"], clip["blobKey"])
