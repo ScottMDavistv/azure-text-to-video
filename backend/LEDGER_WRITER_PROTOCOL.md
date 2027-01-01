@@ -714,14 +714,16 @@ covered since the baseline without a gap (`cov:`). Switched off, `record_coverag
 | | `only` | no longer reads every ID since the baseline on every run |
 | Writer `LEDGER_COVERAGE_RESIDUAL` | `accepted` | ADMIN accepts that a bill later than 89 days cannot be found at Fal |
 
-**`record_coverage`** (collector): `epoch`, `claim`, `gen`, `read`, `facts`; one part of one complete read of one list. `read` is
+### `record_coverage`
+- roles: Collect. owner: no. args: `epoch`, `claim`, `gen`, `read`, `facts`; one part of one complete read of one list. `read` is
 `{feed, kind, start, end, part, parts, digest}`; a part holds at most 45 requests or 90 bills. It answers `{state, problem}`:
 `partial`, `complete` or `refused`. Coverage moves only with the last part, in the same transaction, and only if the list is
 exactly the announced one, holds every fact known from its time unchanged, every bill is already in the ledger, and it starts at
 least 2 hours before the end of what is covered. Otherwise `problem` is `gap`, `contradicted`, `conflict`, `bill_not_recorded` or
 `too_many_open`. A part sent again is answered without a write; a missing, changed or reordered part is refused.
 
-**`coverage`** (collector, Api): `{baselineAt, feeds, sweep, problem}`. It names the next read that is wanted. Every read reaches
+### read `coverage`
+- roles: Collect, Api. body: `{}`. result, or null before a baseline: `{baselineAt, feeds, sweep, problem}`. It names the next read that is wanted. Every read reaches
 back to the oldest open request, the first send of the open plan and the newest fact known, so a list that wrongly comes back
 empty is a contradiction. `sweep` is an old piece to read again for late bills; all of the last 89 days are read again at
 least every 3 days, or nothing new is approved.
