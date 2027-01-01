@@ -817,22 +817,45 @@ def safe(project_id, items):
     on = _safety(project_id)
     if on is not None:
         store, client, conf = on
+        if (began := cs.since(os.environ)) is not None:
+            store.cutover(began)                                  # kept with the first paid work that was checked, whatever is set later
         cs.check(items(), project=project_id, store=store, client=client, conf=conf)
 
 
 def may_be_seen(project_id, shas, made_at, *, released=True):
     """5.5 (R199): a finished file is played, downloaded or worked on only when its own check passed or ADMIN released it.
     Files that were finished before the check began stay as they are; ``made_at``: when exactly this file was finished, by its
-    receipt, or None when that is not known: then it is not "from before". ``shas``: a function. This does not ask whether the
-    check is switched on now: what was held back stays held back."""
-    import content_safety as cs
-    began = cs.since(os.environ)
+    receipt, or None when that is not known: then it is not "from before"; or a function that says it. ``shas``: a function. This
+    does not ask whether the check is switched on now: what was held back stays held back."""
+    began = check_began()
     if began is None:
         return
+    import content_safety as cs
     from film_version_routes import _versions_table
     store = cs.Store(_versions_table())
-    if not from_before(store, began, made_at):
+    if not from_before(store, began, made_at() if callable(made_at) else made_at):
         store.may_be_seen(project_id, shas(), released=released)
+
+
+def smaller_picture(data):
+    """For a picture that is too large for Azure's check (ADMIN, December 31, 2026). The decision belongs to the original."""
+    import content_safety as cs
+    import reference_images
+    try:
+        return reference_images.smaller(data)
+    except reference_images.ReferenceRefused:
+        raise cs.SafetyRefused("safety_unavailable") from None
+
+
+def check_began():
+    """Since when finished videos need a check, or None: never. The setting, and without it the date that was kept with the first
+    use: taking all settings away again shows nothing that was held back."""
+    import content_safety as cs
+    began = cs.since(os.environ)
+    if began is not None or not os.environ.get("STUDIO_VERSIONS_TABLE"):
+        return began
+    from film_version_routes import _versions_table
+    return cs.Store(_versions_table()).kept_date()
 
 
 def from_before(store, began, made_at):
@@ -883,12 +906,7 @@ def _safe_quote(project_id, quote):
                 if sha256(data).hexdigest() != r.image:                 # the stored picture is named by its own bytes
                     raise cs.SafetyRefused("safety_unavailable")
                 return data
-            def shrink(data):
-                try:
-                    return reference_images.smaller(data)
-                except reference_images.ReferenceRefused:
-                    raise cs.SafetyRefused("safety_unavailable") from None
-            return cs.quote_items(quote, picture, shrink)
+            return cs.quote_items(quote, picture, smaller_picture)
     safe(project_id, items)
 
 
@@ -1021,8 +1039,10 @@ async def _r184_approve(project_id, quote_id, request):
                 return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
                                              owner_token=token, container=container, images=images)
         except ledger_studio.StudioHeld as held:
-            if str(held) in ("confirm_mismatch", "lane_fenced", "quote_expired"):      # nothing was approved, for certain
-                put_back()
+            if str(held) in ("confirm_mismatch", "lane_fenced", "quote_expired"):      # this press approved nothing, for certain;
+                there = client.read("approval", {"key": "approval:" + quote.quote_id})      # and another one that ran beside it did not either
+                if (there.kind, there.code) == ("refused", "not_found"):
+                    put_back()
             raise
         except reference_images.ReferenceRefused as refused:                 # not set up: nothing was asked for
             raise _image_problem(refused) from None

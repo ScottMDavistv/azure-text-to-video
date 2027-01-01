@@ -458,3 +458,106 @@ def test_a_clip_is_from_before_only_when_its_finished_video_is_too(monkeypatch):
         fsr._may_be_seen(None, quote, {"committedAt": clip})
     assert [m and m.month for m in seen] == [1, 12, 12, None, None]
 
+
+# ------------------------------------------------------------------ 5.5-V10, round 2 (January 1, 2027)
+def test_what_was_held_back_stays_so_when_every_setting_is_taken_away(on, monkeypatch):  # noqa: F811
+    st = on
+    st.bad_frame = 7
+    state(st)
+    st.look()
+    for name in [n for n in __import__("os").environ if n.startswith(("STUDIO_SAFETY", "STUDIO_CONTENT"))]:
+        monkeypatch.delenv(name)
+    assert cs.since({}) is None and code(st.s.play(st.quote_id)) == (409, "content_held")
+    assert st.get("film-versions").json()["safety"] is True
+    st.table.rows = {k: v for k, v in st.table.rows.items() if k[1] != "cutover"}          # never used: as in 5.4.4
+    assert st.s.play(st.quote_id).status_code == 200 and "safety" not in st.get("film-versions").json()
+
+
+def test_a_ledger_record_without_a_date_is_not_an_old_video():
+    import ledger_studio
+    from ledger_client import COMMITTED
+    row = {"approvalId": "q", "project": "p", "blobKey": "long-videos/p/q/final.mp4", "blobEtag": "e", "sizeBytes": 1, "sha256": "0" * 64, "committedAt": None}
+    got = ledger_studio.delivery(NS(read=lambda *a: NS(kind=COMMITTED, result=row)), {}, "p", "q")[1]
+    assert got is not None and lv.finished_at(NS(issued_at=NOW), got) is None
+
+
+def test_all_four_levels_of_every_part_count_in_the_finished_files_row(world):  # noqa: F811
+    class Two:
+        """A picture with two findings: only the worse one is listed."""
+        def image(self, data):
+            return {"Hate": 4, "SelfHarm": 2, "Sexual": 0, "Violence": 4} if data == b"b" else dict.fromkeys(cs.CATEGORIES, 0)
+        text = image
+    sha = "a" * 64
+    out = cs.look_at(sha, [(0, b"a"), (1, b"b")], None, 2, None, project="p", store=world.store, client=Two(), conf=world.conf, listen=lambda *a: "")
+    row = world.store.verdict("p", sha)
+    assert out == cs.REFUSED and row["worst"] == {"Hate": 4, "SelfHarm": 2, "Sexual": 0, "Violence": 4} and len(row["findings"]) == 1
+    assert row["evidence"]["parts"] == 2 and cs.SHA.fullmatch(row["evidence"]["sha256"])
+
+
+def test_words_in_another_order_or_from_a_mixed_up_channel_are_no_answer():
+    def raw(phrases, joined=None):
+        joined = joined if joined is not None else [{"text": "a kite flies"}]
+        return json.dumps({"durationMilliseconds": 5000, "combinedPhrases": joined,
+                           "phrases": [{"offsetMilliseconds": at, "durationMilliseconds": 500, "text": t, **({} if c is None else {"channel": c})} for at, t, c in phrases]})
+    assert cs.heard(raw([(0, "a kite", None), (600, "flies", None)]), 5000) == "a kite flies"
+    for bad in ([(0, "flies", None), (600, "a kite", None)], [(600, "a kite", None), (0, "flies", None)], [(0, "a kite", None)], [(0, "a kite", 0), (600, "flies", 1)]):
+        pytest.raises(cs.NoAnswer, cs.heard, raw(bad), 5000)
+    two = [{"channel": 0, "text": "a kite"}, {"channel": 1, "text": "flies"}]
+    assert cs.heard(raw([(0, "a kite", 0), (0, "flies", 1)], two), 5000) == "a kite flies"
+    pytest.raises(cs.NoAnswer, cs.heard, raw([(0, "a kite", 0), (0, "flies", 1)], [two[0], {**two[1], "channel": 0}]), 5000)
+
+
+def test_money_goes_back_only_to_the_day_it_was_counted_on(world):  # noqa: F811
+    w, day = world, world.store.clock
+    conf = {**w.conf, "read": day(), "daily": 1000}
+    assert w.store.set_aside("film:a", "p", 300, conf)
+    w.store.clock = lambda: day() + timedelta(days=1)
+    w.store.spend("p", 50, conf)
+    assert w.store.set_aside("film:a", "p", 400, conf) and w.store.spent() == 150              # 100 more, today
+    w.store.put_back("film:a", "p")
+    assert w.store.spent() == 50                                                            # yesterday's 300 are not taken off today's
+
+
+def test_a_refused_press_gives_nothing_back_when_another_one_made_the_version(on, monkeypatch):  # noqa: F811
+    st, back = on, []
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"])
+    shown = st.preview(doc).json()
+    monkeypatch.setattr(cs.Store, "put_back", lambda me, key, project: back.append(key))
+    real, there = fv.Store.begin, []
+
+    def begin(me, version_id, **kw):
+        if there:
+            real(me, version_id, **kw)
+        raise fv.VersionRefused("storage_full")
+    monkeypatch.setattr(fv.Store, "begin", begin)
+    for another in (False, True):
+        there[:] = [1] * another
+        sent = {**doc, "version_id": vid(7 + another), "settings_digest": shown["settings_digest"], "maximum_micro": shown["maximum_micro"], "approve_before": shown["approve_before"]}
+        assert code(st.s.api.post(st.url("film-versions"), json=sent, headers=OWNER_H))[1] == "storage_full"
+    assert len(back) == 1
+
+
+def test_a_logo_is_checked_before_a_still_or_a_price_shows_it(on):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    asked = []
+    real = lv._safety(None)[1]
+    real.image, before = (lambda data: asked.append(len(data)) or {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 6}), real.image
+    got = st.preview(st.ask(st.upload().json()["image"]))
+    assert code(got) == (422, "content_refused") and asked
+    assert got.json()["detail"]["where"][0]["field"] == "logo"
+    real.image = before
+
+
+def test_nothing_is_copied_out_of_a_voice_over_that_did_not_pass(on, monkeypatch):  # noqa: F811
+    called = []
+    monkeypatch.setattr(fvr, "_version_may_be_seen", lambda project, v, name=None: called.append(v["id"]) or (_ for _ in ()).throw(cs.SafetyRefused("content_not_checked")))
+    monkeypatch.setenv("STUDIO_FILM_ONE_FILE", "1")
+    v = {"id": vid(9), "state": fv.READY, "kind": "voice", "base": {"quote_id": on.quote_id}, "owner": "o"}
+    monkeypatch.setattr(fv.Store, "owned", lambda *a: v)
+    with pytest.raises(cs.SafetyRefused, match="content_not_checked"):
+        fvr._one(project_of(on), OWNER_H["Authorization"], {"from": vid(9), "quote_id": on.quote_id, "logo": None, "voice": None, "words": None})
+    assert called == [vid(9)]

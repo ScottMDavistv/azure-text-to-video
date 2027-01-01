@@ -72,7 +72,7 @@ test('only what the server lets go of is offered, by the place a person sees', (
   assert.deepEqual(heldItems(c), [{ place: 'Shot 3, the prompt', items: [{ kind: 'text', item: a }, { kind: 'text', item: b }] }])
   for (const other of [null, refusal('content_unchecked', [row({ item: a, kind: 'text' })]), refusal('content_refused', [row({ item: 'x', kind: 'text' })]), refusal('content_refused')]) assert.deepEqual(heldItems(other), [])
 })
-test('the new sign-in’s token is used for its one step, and the page’s own token for the rest', async () => {
+test('the new sign-in’s token is used for every step of a release, and the page’s own token for none', async () => {
   const id = '00000000-0000-4000-8000-000000000001', item = 'c'.repeat(64), sent = []
   const api = createVideoApi({ tokenProvider: async () => 'page', freshTokenProvider: async () => 'fresh', fetcher: async (url, o) => {
     sent.push([o.method, url.split('/').slice(3).join('/'), o.headers.Authorization, o.body ?? ''])
@@ -80,8 +80,8 @@ test('the new sign-in’s token is used for its one step, and the page’s own t
   const fresh = await api.signInAgain()
   await api.releaseItem({ kind: 'text', item, reason: 'a kite' }, fresh)
   await api.beginViewing(id, null, item, fresh)
-  await api.releaseFilm(id, item, 'a kite')
-  assert.deepEqual(sent.map(r => r.slice(0, 3)), [['POST', 'content-overrides', 'Bearer fresh'], ['POST', 'film-viewings', 'Bearer fresh'], ['POST', `film-viewings/${id}/release`, 'Bearer page']])
+  await api.releaseFilm(id, item, 'a kite', fresh)
+  assert.deepEqual(sent.map(r => r.slice(0, 3)), [['POST', 'content-overrides', 'Bearer fresh'], ['POST', 'film-viewings', 'Bearer fresh'], ['POST', `film-viewings/${id}/release`, 'Bearer fresh']])
   assert.equal(JSON.parse(sent[2][3]).looked, true)
   assert.ok(sent.every(r => !r[1].includes('fresh') && !r[3].includes('fresh')))
   await assert.rejects(createVideoApi({ tokenProvider: async () => 'page' }).films(id).signInAgain())

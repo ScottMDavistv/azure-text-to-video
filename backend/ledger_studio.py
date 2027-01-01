@@ -399,7 +399,7 @@ def delivery(client, env, project_id, quote_id):
         if (r["approvalId"] != quote_id or r["project"] != project_id
                 or r["blobKey"] != f"long-videos/{project_id}/{quote_id}/final.mp4"):
             raise StudioHeld("export_publication_unverified")
-        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}, r.get("committedAt")
+        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}, r.get("committedAt") or ""      # a missing date is not "before 5.3"
     if got.kind != REFUSED or got.code != "not_found":
         raise StudioHeld("ledger_unavailable")
     return final_receipt(env, project_id, quote_id), None

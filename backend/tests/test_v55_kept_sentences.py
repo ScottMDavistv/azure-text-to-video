@@ -269,3 +269,45 @@ def test_switched_off_everything_is_as_before(studio):  # noqa: F811
 def test_the_image_of_the_job_holds_the_new_file():
     from pathlib import Path
     assert "finishing_kept.py" in (Path(job.__file__).parent / "Dockerfile.finishing").read_text() and set(SERVICES)
+
+
+# ------------------------------------------------------------------ 5.5-V16 HIGH 1 (January 1, 2027): language tasks too
+def test_a_language_task_pays_once_for_an_answer_that_was_saved(shop, monkeypatch):
+    """The run dies after the model answered and before its result was stored: the next run takes the kept answer."""
+    st = shop
+    asked = ask(st, "words", words={"task": "shorten", "script": keep(st, THREE).json()["script"], "language": "en", "line": 1, "characters": 20})
+    seen = st.preview(asked)
+    if seen.status_code != 200:
+        pytest.fail(seen.text)
+    assert st.approve(asked, seen.json(), 5).status_code == 202
+    held = fv.Store(st.table).get(vid(5))
+    assert fv.keeps(held) and held["heldBytes"] == fv.whole_room("words", held["base"], held["settings"], True)
+    real, died = job._keep, []
+
+    def dies(outputs, key, path, kind, go):
+        if not died:
+            died.append(1)
+            raise Killed
+        return real(outputs, key, path, kind, go)
+    monkeypatch.setattr(job, "_keep", dies)
+    with pytest.raises(Killed):
+        run(st)
+    paid = len(st.azure.calls)
+    later(st)
+    assert run(st)[1]["state"] == "ready"
+    assert [c[0] for c in st.azure.calls[paid:] if c[0] in ("model", "speech", "translate")] == []
+
+
+def test_another_task_never_takes_a_kept_answer(shop):
+    st, asked = shop, []
+    approved(st)
+
+    class Model:
+        def ask(self, *what, most):
+            asked.append(what)
+            return {"text": f"answer {len(asked)}"}
+    one = lambda *what: kept(st, Model()).ask(*what, most=10)                              # noqa: E731
+    assert one("rules", "given", {"a": 1}) == one("rules", "given", {"a": 1}) == {"text": "answer 1"}
+    for other in (("rules", "other", {"a": 1}), ("Rules", "given", {"a": 1}), ("rules", "given", {"a": 2})):
+        assert one(*other)["text"] == f"answer {len(asked)}"
+    assert len(asked) == 4

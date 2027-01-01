@@ -68,7 +68,7 @@ def content_check(films, patch):
     import content_safety as cs
     import long_video_routes as lv
     import test_r55_content_safety as made
-    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000", "STUDIO_SAFETY_OVERRIDE": "1"}
+    env = {**made.ENV, "STUDIO_SAFETY_SINCE": "2020-01-01T00:00:00+00:00", "STUDIO_SAFETY_ADMIN": __import__("r53_synthetic").ws.OWNER_OID, "STUDIO_SAFETY_PRICES_READ": films.s.clock().date().isoformat(), "STUDIO_SAFETY_DAILY_MICRO": "100000000", "STUDIO_SAFETY_OVERRIDE": "1"}
     for k, v in env.items():
         patch.setenv(k, v)
     films.env.update(env)
