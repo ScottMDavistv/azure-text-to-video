@@ -324,11 +324,39 @@ def test_real_runs_are_compared_and_one_without_an_end_proves_nothing(tmp_path, 
             vs.overlaps(odd)
     busy = [{"name": f"r{n}", "start": f"2027-01-13T{n // 4:02d}:{n % 4 * 15:02d}:00Z", "end": f"2027-01-13T{n // 4:02d}:{n % 4 * 15 + 14:02d}:59Z"} for n in range(96)]
     assert vs.overlaps(busy) == [] and 517 < vs.dear(busy)["2027-01-13"] < 519                       # a whole day without a pause
+    early = {"name": "early", "start": "2027-01-12T23:00:00Z", "end": "2027-01-12T23:01:00Z"}
+    whole = [{"at": "2027-01-14T00:00:30Z", "runs": [early, *busy]}]
+    (tmp_path / "busy.json").write_text(json.dumps(whole))
+    assert vs.main(["apart", str(tmp_path / "busy.json")]) == 0
     with monkeypatch.context() as m:
         m.setattr(vs, "CEILING_CENTS", 500)
-        (tmp_path / "busy.json").write_text(json.dumps(busy))
+        capsys.readouterr()
         assert vs.main(["apart", str(tmp_path / "busy.json")]) == 2 and "cost 5.1" in capsys.readouterr().out
-    for name, doc, code in (("apart", [r("a", 0, 30), r("b", 5, 6)], 2), ("apart", [r("a", 0, None)], 2), ("plan", live(), 0), ("check", live(), 2), ("back", live(), 2)):
+    at = "2027-01-15T00:00:00Z"
+    for name, doc, code in (("apart", [{"at": at, "runs": [r("a", 0, 30), r("b", 5, 6)]}], 2), ("apart", [{"at": at, "runs": [r("a", 0, None)]}], 2), ("apart", [r("a", 0, 30)], 2), ("apart", [{"at": at, "runs": []}], 2), ("plan", live(), 0), ("check", live(), 2), ("back", live(), 2)):
         path = tmp_path / "in.json"
         path.write_text(json.dumps(doc))
         assert vs.main([name, str(path)]) == code and json.loads(capsys.readouterr().out)["ok"] is (code == 0)
+
+
+def test_a_list_that_azure_cut_off_never_counts_as_a_whole_day():
+    """Review V14, number 4: 101 runs in one day, and Azure's list holds the last hundred."""
+    runs = [{"name": "before", "start": "2027-01-12T23:50:00Z", "end": "2027-01-12T23:51:00Z"}]
+    runs += [{"name": f"r{n:03d}", "start": f"2027-01-13T{n * 14 // 60:02d}:{n * 14 % 60:02d}:00Z", "end": f"2027-01-13T{n * 14 // 60:02d}:{n * 14 % 60 + 1:02d}:00Z" if n * 14 % 60 < 59 else f"2027-01-13T{n * 14 // 60:02d}:59:30Z"} for n in range(101)]
+    end = "2027-01-14T00:01:00Z"
+    assert vs.days([{"at": end, "runs": runs}])["2027-01-13"] > 0                                           # all of it: a day
+    cut = [{"at": end, "runs": runs[-100:]}]
+    assert vs.days(cut)["2027-01-13"] is None                                                              # one is missing, and so is the day
+    noon = {"at": "2027-01-13T12:00:00Z", "runs": [r for r in runs if r["start"] < "2027-01-13T12:00:00Z"]}
+    assert vs.days([noon, *cut]) == {**vs.days([{"at": end, "runs": runs}])}                                 # two reads that hold on to each other show it whole
+    early = {**noon, "runs": runs[:1]}
+    assert vs.days([early, {"at": end, "runs": runs[-50:]}])["2027-01-13"] is None                           # a gap between two reads stays a gap
+    with pytest.raises(ValueError, match="changed between"):
+        vs.days([noon, {"at": end, "runs": [{**r, "end": "2027-01-13T23:59:59Z"} if r["name"] == "r010" else r for r in runs]}])
+
+
+def test_a_run_still_at_work_leaves_its_day_open():
+    runs = [{"name": "a", "start": "2027-01-12T23:00:00Z", "end": "2027-01-12T23:01:00Z"}, {"name": "b", "start": "2027-01-13T23:58:00Z", "end": None}]
+    assert vs.days([{"at": "2027-01-14T00:02:00Z", "runs": runs}])["2027-01-13"] is None
+    with pytest.raises(ValueError, match="no proven time"):
+        vs.days([{"at": "2027-01-14T09:00:00Z", "runs": runs}])

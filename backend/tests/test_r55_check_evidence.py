@@ -127,7 +127,7 @@ def test_a_language_that_nobody_can_hear_needs_its_whole_record_and_the_scene_is
     assert look(world, "a" * 64, language="ar", script="s" * 64)[0] == cs.UNCHECKED
     cs.check(items, project="p", passed=[("s" * 64, "ar", "en")], **clients(world, Azure()))
     assert look(world, "b" * 64, language="ar", script="s" * 64, scene=b"scene") == (cs.PASSED, [(b"scene", None)])        # the original sound goes on under the voice
-    assert look(world, "c" * 64, language="ar", script="s" * 64, scene=b"scene", said=BAD)[0] == cs.REFUSED
+    assert look(world, "c" * 64, language="ar", script="s" * 64, scene=b"another scene", said=BAD)[0] == cs.REFUSED
     assert look(world, "d" * 64, language="ar", script="t" * 64)[0] == cs.UNCHECKED
     with pytest.raises(cs.SafetyRefused):
         cs.check([cs.Item("line", 1, BAD, "ar")], project="p", **clients(world, Azure()))
@@ -389,25 +389,19 @@ def test_one_refused_language_stops_neither_the_look_at_another_nor_its_captions
     assert [c["language"] for c in captions.json()["captions"]] == ["fr"]
 
 
-def test_a_refused_approval_gives_the_money_back_and_a_larger_one_adds_to_it(world):  # noqa: F811
+def test_what_was_set_aside_is_never_given_back_and_a_larger_approval_adds_to_it(world):  # noqa: F811
     s, conf = world.store, {**world.conf, "daily": 1000}
     assert s.set_aside("version:1", "p", 300, conf) is True and s.set_aside("version:1", "p", 300, conf) is False
     assert s.set_aside("version:1", "p", 500, conf) is True and s.spent() == 500           # two languages more
-    s.put_back("version:1", "p")
-    s.put_back("version:1", "p")
-    assert s.spent() == 0
-    assert s.set_aside("version:1", "p", 300, conf) is True and s.spent() == 300           # approved after all
     s.spend("p", 100, conf, "version:1")
-    s.put_back("version:1", "q")
-    s.put_back("version:1", "p")
-    assert s.spent() == 100                                                                # what was asked for stays counted
-    s.set_aside("version:2", "p", 200, conf)
+    assert s.spent() == 500                                                                # paid from what was set aside
     s.clock = lambda: NOW + timedelta(days=1)
-    s.put_back("version:2", "p")
-    assert s.spent() == 0 and s.set_aside("version:2", "p", 200, conf) is True and s.spent() == 200
+    assert s.set_aside("version:1", "p", 500, conf) is False and s.spent() == 0            # approved again tomorrow: still its own money
+    assert s.set_aside("version:1", "p", 600, conf) is True and s.spent() == 100
+    assert not hasattr(cs.Store, "put_back")
 
 
-def test_work_that_is_refused_uses_up_nothing_of_the_days_limit(on, monkeypatch):  # noqa: F811
+def test_work_that_is_refused_keeps_its_share_and_counts_once(on, monkeypatch):  # noqa: F811
     st = on
     state(st)
     st.look()
@@ -420,8 +414,9 @@ def test_work_that_is_refused_uses_up_nothing_of_the_days_limit(on, monkeypatch)
         m.setattr(fv.Store, "begin", busy)
         for _ in range(3):
             assert st.approve(doc, seen).status_code == 422 or True
-    assert st.store.spent() == before
-    assert st.approve(doc, seen).status_code == 202 and st.store.spent() > before
+        kept = st.store.spent()
+    assert kept > before                                     # an approval whose answer is late may still be on its way
+    assert st.approve(doc, seen).status_code == 202 and st.store.spent() == kept
 
 
 def test_nothing_is_sold_that_could_never_be_shown(on, monkeypatch):  # noqa: F811
@@ -440,15 +435,6 @@ def test_nothing_is_sold_that_could_never_be_shown(on, monkeypatch):  # noqa: F8
     assert st.preview(ask(st, "voice", voice=voiced(name, "en", "fr"))).status_code == 200
 
 
-def test_the_one_file_of_an_old_voice_over_is_as_old_as_its_parts(monkeypatch):
-    parts = {"kind": "voice", "endedAt": "2027-01-01T00:00:00+00:00", "owner": "o"}
-    monkeypatch.setattr(fvr.fv.Store, "__init__", lambda me, table: None)
-    monkeypatch.setattr(fvr, "_versions_table", lambda: None)
-    monkeypatch.setattr(fvr.fv.Store, "owned", lambda me, project, owner, vid: parts)
-    assert fvr._made("p", {"kind": "one", "owner": "o", "endedAt": "2027-02-01T00:00:00+00:00", "settings": {"one": {"from": "x"}}}).month == 1 == fvr._made("p", parts).month
-
-
-# ------------------------------------------------------------------ 5.5-V10, round 2 (January 1, 2027)
 def test_what_was_held_back_stays_so_when_every_setting_is_taken_away(on, monkeypatch):  # noqa: F811
     st = on
     st.bad_frame = 7
@@ -496,36 +482,31 @@ def test_words_in_another_order_or_from_a_mixed_up_channel_are_no_answer():
     pytest.raises(cs.NoAnswer, cs.heard, raw([(0, "a kite", 0), (0, "flies", 1)], [two[0], {**two[1], "channel": 0}]), 5000)
 
 
-def test_money_goes_back_only_to_the_day_it_was_counted_on(world):  # noqa: F811
-    w, day = world, world.store.clock
-    conf = {**w.conf, "read": day(), "daily": 1000}
-    assert w.store.set_aside("film:a", "p", 300, conf)
-    w.store.clock = lambda: day() + timedelta(days=1)
-    w.store.spend("p", 50, conf)
-    assert w.store.set_aside("film:a", "p", 400, conf) and w.store.spent() == 150              # 100 more, today
-    w.store.put_back("film:a", "p")
-    assert w.store.spent() == 50                                                            # yesterday's 300 are not taken off today's
-
-
-def test_a_refused_press_gives_nothing_back_when_another_one_made_the_version(on, monkeypatch):  # noqa: F811
-    st, back = on, []
+def test_an_approval_that_finishes_late_still_finds_its_money(on, monkeypatch):  # noqa: F811
+    """Two presses at once: one is refused while the other one still makes the version. Nothing is refunded to either."""
+    st = on
     state(st)
     st.look()
     doc = st.ask(st.upload().json()["image"])
     shown = st.preview(doc).json()
-    monkeypatch.setattr(cs.Store, "put_back", lambda me, key, project: back.append(key))
-    real, there = fv.Store.begin, []
+    sent = {**doc, "version_id": vid(7), "settings_digest": shown["settings_digest"], "maximum_micro": shown["maximum_micro"], "approve_before": shown["approve_before"]}
+    real, late = fv.Store.begin, []
 
     def begin(me, version_id, **kw):
-        if there:
-            real(me, version_id, **kw)
+        late.append(lambda: real(me, version_id, **kw))
         raise fv.VersionRefused("storage_full")
     monkeypatch.setattr(fv.Store, "begin", begin)
-    for another in (False, True):
-        there[:] = [1] * another
-        sent = {**doc, "version_id": vid(7 + another), "settings_digest": shown["settings_digest"], "maximum_micro": shown["maximum_micro"], "approve_before": shown["approve_before"]}
-        assert code(st.s.api.post(st.url("film-versions"), json=sent, headers=OWNER_H))[1] == "storage_full"
-    assert len(back) == 1
+    assert code(st.s.api.post(st.url("film-versions"), json=sent, headers=OWNER_H))[1] == "storage_full"
+    kept, _ = st.store._read("aside:version:" + vid(7))
+    late[0]()                                                # the other press arrives after the refusal
+    assert kept["left"] == kept["micro"] > 0 and st.store._read("aside:version:" + vid(7))[0] == kept
+
+
+def test_without_the_table_nobody_may_say_that_there_was_never_a_check(monkeypatch):
+    for name in ("STUDIO_CONTENT_SAFETY", "STUDIO_SAFETY_SINCE", "STUDIO_VERSIONS_TABLE"):
+        monkeypatch.delenv(name, raising=False)
+    assert refused(lv.check_began)[0] == "safety_unavailable"
+    assert refused(lambda: lv.may_be_seen("p", lambda: ["0" * 64], NOW))[0] == "safety_unavailable"
 
 
 def test_a_logo_is_checked_before_a_still_or_a_price_shows_it(on):  # noqa: F811
@@ -550,3 +531,145 @@ def test_nothing_is_copied_out_of_a_voice_over_that_did_not_pass(on, monkeypatch
     with pytest.raises(cs.SafetyRefused, match="content_not_checked"):
         fvr._one(project_of(on), OWNER_H["Authorization"], {"from": vid(9), "quote_id": on.quote_id, "logo": None, "voice": None, "words": None})
     assert called == [vid(9)]
+
+
+class Counted:
+    """Azure, with what it does at each call: a number is a status, None a lost answer, "ok" a clean one."""
+
+    def __init__(self, *does):
+        self.does, self.asked = list(does), []
+
+    def __call__(self, url, **kw):
+        self.asked.append(kw["body"])
+        do = self.does.pop(0) if self.does else "ok"
+        if do is None:
+            raise OSError("lost")
+        return (do, b"") if do != "ok" else (200, json.dumps({"categoriesAnalysis": [{"category": c, "severity": 0} for c in cs.CATEGORIES]}).encode())
+
+
+def once(world, azure, *words):
+    cs.check([cs.Item("shot", n, w) for n, w in enumerate(words, 1)], project="p", store=world.store, client=cs.Client(world.conf, lambda: "t", azure), conf=world.conf)
+
+
+@pytest.mark.parametrize("lost", [None, 500, 502, 504, 408])
+def test_a_lost_answer_is_asked_for_once_more_and_never_a_third_time(world, lost):  # noqa: F811
+    azure = Counted(lost, lost)
+    for asked in (1, 2, 2, 2):
+        before = world.store.spent()
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked"
+        assert len(azure.asked) == asked
+    assert world.store.spent() == before                     # what is not asked costs nothing
+    once(world, azure, "a boat")                             # another text is not touched by it
+
+
+@pytest.mark.parametrize("busy", [429, 503, 403])
+def test_a_clear_refusal_of_azure_does_not_count(world, busy):  # noqa: F811
+    azure = Counted(*[busy] * 5, None, busy, None)
+    for _ in range(8):
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked"
+    assert len(azure.asked) == 8                             # five busy, one lost, one busy, one lost: two that count
+    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and len(azure.asked) == 8
+
+
+def test_an_answer_on_record_is_not_paid_again_after_an_interruption(world, monkeypatch):  # noqa: F811
+    azure = Counted()
+    with monkeypatch.context() as m:
+        def dies(*a, **k):
+            raise cs.SafetyRefused("safety_unavailable")
+        m.setattr(cs.Store, "keep", dies)
+        assert refused(lambda: once(world, azure, "a kite"))[0] == "safety_unavailable"
+    spent = world.store.spent()
+    once(world, azure, "a kite")
+    assert len(azure.asked) == 1 and world.store.spent() == spent
+
+
+def test_only_the_part_without_an_answer_is_asked_again(world):  # noqa: F811
+    long = " ".join(f"word{n}" for n in range(3000))
+    item = cs.Item("look", None, long)
+    assert len(item.parts) > 2
+    azure = Counted("ok", None)
+    assert refused(lambda: once(world, azure, long))[0] == "content_unchecked" and len(azure.asked) == len(item.parts)
+    once(world, azure, long)
+    assert len(azure.asked) == len(item.parts) + 1
+
+
+def test_two_checks_at_once_send_at_most_two_and_a_dead_one_stays_counted(world):  # noqa: F811
+    part = cs.Item("shot", 1, "a kite").marks[0]
+    assert world.store.begin_asking("p", [part]) == {part}   # this one dies before its answer
+    assert world.store.begin_asking("p", [part]) == {part}
+    assert world.store.begin_asking("p", [part]) == set()
+    azure = Counted()
+    assert refused(lambda: once(world, azure, "a kite"))[0] == "content_unchecked" and azure.asked == []
+
+
+def test_more_parts_than_one_write_can_hold(world):  # noqa: F811
+    parts = [("image", cs.sha256(str(n).encode()).hexdigest()) for n in range(200)]
+    assert world.store.begin_asking("p", parts) == set(parts) and len(world.store.asked_before("p", parts)[1]) == 200
+
+
+def test_listening_follows_the_same_rule(world):  # noqa: F811
+    def go(sha, listen):
+        return cs.look_at(sha, [(0, b"frame")], b"voice", 9, "en", project="p", listen=listen, **clients(world, Azure()))
+    asked = []
+
+    def lost(*a):
+        asked.append(a)
+        raise cs.NoAnswer
+    for n in "abc":
+        assert go(n * 64, lost) == cs.UNCHECKED
+    assert len(asked) == 2
+    assert cs.look_at("d" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lambda *a: asked.append(a) or "a kite", **clients(world, Azure())) == cs.PASSED
+    assert cs.look_at("e" * 64, [(0, b"frame")], b"other", 9, "en", project="p", listen=lost, **clients(world, Azure())) == cs.PASSED      # heard already
+    assert len(asked) == 3
+
+
+def test_a_still_is_checked_by_itself_before_anybody_sees_it(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"], kind="stills")
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202 and st.look()["state"] == "ready"
+    got = st.get(f"film-versions/{vid(1)}/stills")
+    assert got.status_code == 200 and got.json()["stills"]
+    for f in fv.Store(st.table, clock=st.s.clock).get(vid(1))["receipt"]["files"]:
+        assert st.store.known(project_of(st), NS(kind="image", sha=f["sha256"]))[1] is True
+    monkeypatch.setattr(cs.Store, "_decision", lambda *a: (None, None))
+    assert code(st.get(f"film-versions/{vid(1)}/stills")) == (409, "content_not_checked")
+
+
+def test_a_still_that_azure_refuses_is_never_stored(on, monkeypatch):  # noqa: F811
+    st = on
+    state(st)
+    st.look()
+    doc = st.ask(st.upload().json()["image"], kind="stills")
+    assert st.approve(doc, st.preview(doc).json()).status_code == 202
+    monkeypatch.setattr(cs.Client, "image", lambda me, data: {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 6})
+    report = st.look()
+    assert report["state"] != "ready" and code(st.get(f"film-versions/{vid(1)}/stills"))[0] in (404, 409)
+
+
+def test_the_one_file_made_after_the_check_began_is_not_from_before(on, monkeypatch):  # noqa: F811
+    made = {"kind": "one", "endedAt": NOW.isoformat(), "owner": "o", "settings": {"one": {"from": vid(3)}}}
+    monkeypatch.setattr(fv.Store, "owned", lambda *a: pytest.fail("its own date counts, not that of the voice-over"))
+    assert fvr._made("p", made) == NOW
+
+
+def test_the_evidence_of_a_file_names_what_was_found_in_each_part(world):  # noqa: F811
+    def sum_of(sha, level):
+        cs.look_at(sha, [(0, b"frame" + sha[:1].encode())], None, 1, None, project="p", store=world.store, conf=world.conf, listen=lambda *a: "",
+                   client=NS(image=lambda data: {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": level}))
+        return world.store.verdict("p", sha)["evidence"]["sha256"]
+    first = sum_of("a" * 64, 0)
+    world.store.keep("p", NS(kind="image", sha=cs.sha256(b"framea").hexdigest()), {**dict.fromkeys(cs.CATEGORIES, 0), "Violence": 2})
+    world.store.verdict("p", "a" * 64)
+    assert cs.look_at("c" * 64, [(0, b"framea")], None, 1, None, project="p", store=world.store, conf=world.conf, listen=lambda *a: "", client=NS(image=lambda d: pytest.fail("known")))
+    assert world.store.verdict("p", "c" * 64)["evidence"]["sha256"] != first                 # the same picture with another level is other evidence
+
+
+def test_the_one_file_keeps_what_its_parts_passed_with(world):  # noqa: F811
+    for sha in ("a" * 64, "b" * 64):
+        world.store.keep_verdict("p", sha, cs.PASSED)
+    assert world.store.copied("p", "c" * 64, ["a" * 64]) is True and world.store.copied("p", "d" * 64, ["a" * 64, "b" * 64]) is True
+    one, two = (world.store.verdict("p", s * 64)["evidence"] for s in "cd")
+    assert (one["copies"], two["copies"]) == (1, 2) and one["sha256"] != two["sha256"]
+    assert world.store.copied("p", "e" * 64, ["a" * 64, "f" * 64]) is False and world.store.verdict("p", "e" * 64) is None      # a part without a result

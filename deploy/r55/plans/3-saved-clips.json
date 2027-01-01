@@ -159,6 +159,14 @@
    "keep": []
   }
  },
+ "off_at_start": {
+  "api": [
+   "STUDIO_SEGMENT_LIBRARY"
+  ],
+  "studio": [
+   "STUDIO_ENABLE_SEGMENT_LIBRARY"
+  ]
+ },
  "stages": [
   {
    "name": "saved clips: the API first, then Studio",
@@ -178,17 +186,27 @@
     {
      "id": "api-library-visitors",
      "part": "api",
+     "needs": [
+      "api-library"
+     ],
      "traffic": "ca-textvideo-api-v44-pilot--r55-550-clips"
     },
     {
      "id": "api-library-old-off",
      "part": "api",
+     "needs": [
+      "api-library-visitors"
+     ],
      "stop_revision": "@@API_REVISION_IS@@",
      "quiet_seconds": 300
     },
     {
      "id": "studio-library",
      "part": "studio",
+     "needs": [
+      "api-library-old-off"
+     ],
+     "quiet_seconds": 0,
      "env": {
       "STUDIO_ENABLE_SEGMENT_LIBRARY": "true"
      },

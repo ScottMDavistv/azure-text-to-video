@@ -221,6 +221,56 @@
    ]
   }
  ],
+ "off_at_start": {
+  "voice": [
+   "STUDIO_FILM_ONE_FILE",
+   "STUDIO_SPEECH_HD_MICRO_PER_MILLION",
+   "STUDIO_VOICE_TONES",
+   "STUDIO_FINISHING_ONE_AT_A_TIME",
+   "STUDIO_CONTENT_SAFETY",
+   "STUDIO_KEEP_SENTENCES"
+  ],
+  "api": [
+   "STUDIO_FILM_ONE_FILE",
+   "STUDIO_SPEECH_HD_MICRO_PER_MILLION",
+   "STUDIO_VOICE_TONES",
+   "STUDIO_FILM_PRICES",
+   "STUDIO_SEGMENT_LIBRARY",
+   "STUDIO_FAL_KEYS",
+   "STUDIO_FAL_EXPIRY_DAYS",
+   "STUDIO_CONTENT_SAFETY",
+   "STUDIO_SAFETY_OVERRIDE",
+   "STUDIO_WORK_IDS",
+   "STUDIO_MONEY_APART",
+   "STUDIO_QUOTE_WORDS_BOUND",
+   "LEDGER_PRICE_CARDS",
+   "LEDGER_PRICE_EXACT"
+  ],
+  "studio": [
+   "STUDIO_WAKE_API_AT_START",
+   "STUDIO_ENABLE_SEGMENT_LIBRARY",
+   "STUDIO_ENABLE_FAL_KEYS",
+   "STUDIO_ENABLE_WORK_IDS",
+   "STUDIO_ENABLE_MONEY_APART"
+  ],
+  "writer": [
+   "LEDGER_KEY_VERSIONS",
+   "LEDGER_PRICE_CARDS",
+   "LEDGER_PRICE_EXACT"
+  ],
+  "reader": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "settlement": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "clip": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "render": [
+   "LEDGER_KEY_VERSIONS"
+  ]
+ },
  "stages": [
   {
    "name": "programs that understand the old and the new, every switch off",
@@ -228,11 +278,17 @@
     {
      "id": "voice",
      "part": "voice",
+     "before": [
+      "services"
+     ],
      "image": "@@VOICE_IMAGE@@"
     },
     {
      "id": "api",
      "part": "api",
+     "needs": [
+      "voice"
+     ],
      "revision": "r55-550",
      "no_visitors": true,
      "probes": [
@@ -243,17 +299,27 @@
     {
      "id": "api-visitors",
      "part": "api",
+     "needs": [
+      "api"
+     ],
      "traffic": "ca-textvideo-api-v44-pilot--r55-550"
     },
     {
      "id": "api-old-off",
      "part": "api",
+     "needs": [
+      "api-visitors"
+     ],
      "stop_revision": "@@API_REVISION_IS@@",
      "quiet_seconds": 300
     },
     {
      "id": "studio",
      "part": "studio",
+     "needs": [
+      "api-old-off"
+     ],
+     "quiet_seconds": 0,
      "image": "@@STUDIO_IMAGE@@",
      "revision": "r55-550",
      "web": [
@@ -284,6 +350,13 @@
     {
      "id": "voice-switches",
      "part": "voice",
+     "needs": [
+      "voice",
+      "api-old-off"
+     ],
+     "before": [
+      "services"
+     ],
      "env": {
       "STUDIO_FILM_ONE_FILE": "1",
       "STUDIO_SPEECH_HD_MICRO_PER_MILLION": "@@HD_SPEECH_MICRO@@",
@@ -295,11 +368,18 @@
     {
      "id": "voice-every-minute",
      "part": "voice",
+     "needs": [
+      "voice-switches"
+     ],
      "event": "@@VOICE_EVENT@@"
     },
     {
      "id": "api-switches",
      "part": "api",
+     "needs": [
+      "api-old-off",
+      "voice-switches"
+     ],
      "revision": "r55-550-mp4",
      "no_visitors": true,
      "probes": [
@@ -316,17 +396,27 @@
     {
      "id": "api-switches-visitors",
      "part": "api",
+     "needs": [
+      "api-switches"
+     ],
      "traffic": "ca-textvideo-api-v44-pilot--r55-550-mp4"
     },
     {
      "id": "api-switches-old-off",
      "part": "api",
+     "needs": [
+      "api-switches-visitors"
+     ],
      "stop_revision": "ca-textvideo-api-v44-pilot--r55-550",
      "quiet_seconds": 300
     },
     {
      "id": "studio-wakes-the-api",
      "part": "studio",
+     "needs": [
+      "studio"
+     ],
+     "quiet_seconds": 0,
      "env": {
       "STUDIO_WAKE_API_AT_START": "true"
      },

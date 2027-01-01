@@ -19,7 +19,7 @@ JOB = {"properties": {"provisioningState": "Succeeded",
                       "configuration": {"triggerType": "Event", "replicaRetryLimit": 0, "replicaTimeout": 900, "secrets": None, "scheduleTriggerConfig": None, "eventTriggerConfig": {
                           "parallelism": 1, "replicaCompletionCount": 1, "scale": {"maxExecutions": 1, "minExecutions": 0, "pollingInterval": 300, "rules": [
                               {"identity": "id", "name": "finishing", "type": "azure-queue", "metadata": {"accountName": "synthetic", "queueLength": "1", "queueLengthStrategy": "visibleonly", "queueName": "q"}}]}}},
-                      "template": {"containers": [{"name": "c", "image": "x", "resources": {"cpu": 2.0, "memory": "4Gi"}, "env": [{"name": "A", "value": "b"}]}]}}}
+                      "environmentId": "/env", "template": {"containers": [{"name": "c", "image": "x", "resources": {"cpu": 2.0, "memory": "4Gi"}, "env": [{"name": "A", "value": "b"}]}]}}}
 
 
 def image(name):
@@ -29,8 +29,15 @@ def image(name):
 def values(plan):
     text = json.dumps(plan)
     out = {}
-    for name in set(sp.MARK.findall(text)) - {"VOICE_EVENT"}:
+    for name in set(sp.MARK.findall(text)) - {"VOICE_EVENT", "SWITCHED"}:
         out[name] = image(name.lower()) if name.endswith(("_IS", "_IMAGE")) and name != "API_REVISION_IS" else f"https://{name.lower().replace('_', '-')}.example" if name.endswith("_URL") else "v-" + name.lower()
+    out["START"] = {}
+    for k, p in plan["parts"].items():
+        doc = json.loads(json.dumps(JOB)) if p["kind"] == "jobs" else {"activeRevisions": [p["name"] + "--old"], "properties": {"provisioningState": "Succeeded", "template": {"revisionSuffix": "old", "containers": [{"name": "c", "env": []}]}, "configuration": {
+            "activeRevisionsMode": "Multiple" if k == "api" else "Single", "ingress": {"traffic": [{"revisionName": p["name"] + "--old", "weight": 100}]}}}}
+        doc["name"] = p["name"]
+        doc["properties"]["template"]["containers"][0]["image"] = out[p["image_now"].strip("@")]
+        out["START"][k] = doc
     return out
 
 
@@ -101,9 +108,9 @@ def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path,
     assert "voice-every-minute" not in [s["id"] for g in got["stages"] for s in g["steps"]]
     with pytest.raises(sp.NotWhole, match="no such step"):
         sp.seal(plan, v, root=ROOT / "deploy/r55", job=JOB, leave_out=["voice-evry-minute"])
+    (tmp_path / "start.json").write_text(json.dumps(v.pop("START")))
     (tmp_path / "v.json").write_text(json.dumps(v))
-    (tmp_path / "job.json").write_text(json.dumps(JOB))
-    args = [str(PLANS[0]), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--job", str(tmp_path / "job.json")]
+    args = [str(PLANS[0]), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json")]
     assert sp.main(args) == 0 and sha256((tmp_path / "out.json").read_bytes()).hexdigest() in capsys.readouterr().out
     assert sp.main(args) == 2 and "there already" in capsys.readouterr().out               # a sealed plan is never written over
 
@@ -114,3 +121,59 @@ def test_the_schedule_change_is_the_tools_own_and_a_job_that_is_not_as_expected_
     odd["properties"]["configuration"]["eventTriggerConfig"]["scale"]["maxExecutions"] = 2
     with pytest.raises(sp.NotWhole, match="runs at once"):
         sp.voice_event(odd)
+
+
+# ------------------------------------------------------------------ review V14, numbers 1 and 7
+def sealed(plan, v, **kw):
+    return json.loads(sp.seal(plan, v, root=ROOT / "deploy/r55", job=JOB, **kw))
+
+
+def put(v, part, **env):
+    v["START"][part]["properties"]["template"]["containers"][0].setdefault("env", []).extend({"name": k, "value": x} for k, x in env.items())
+
+
+def test_the_whole_start_is_sealed_and_a_wrong_one_refused():
+    plan = json.loads(PLANS[0].read_text())
+    v = values(plan)
+    got = sealed(plan, v)
+    assert all(p["start"] == v["START"][k] for k, p in got["parts"].items())
+    for change, why in ((lambda s: s.pop("writer"), "--start"), (lambda s: s["api"].update(name="other"), "another part"), (lambda s: s["api"]["properties"].update(provisioningState="InProgress"), "not finished"),
+                        (lambda s: s["voice"]["properties"]["configuration"].update(secrets=[{"name": "a", "value": "b"}]), "shows a secret")):
+        odd = json.loads(json.dumps(v))
+        change(odd["START"])
+        with pytest.raises(sp.NotWhole, match=why):
+            sealed(plan, odd)
+
+
+@pytest.mark.parametrize("path", PLANS, ids=lambda p: p.stem)
+def test_every_new_switch_must_be_off_at_the_start(path):
+    plan = json.loads(path.read_text())
+    for part, names in plan["off_at_start"].items():
+        for name in names:
+            v = values(plan)
+            put(v, part, **{name: "0"})                                                 # there at all is not off: 5.4.4 never had it
+            with pytest.raises(sp.NotWhole, match=f"{part} has settings that must be off at the start: {name}"):
+                sealed(plan, v)
+    brought = {(s["part"], k) for g in plan["stages"] for s in g["steps"] for k in s.get("env", {})}
+    assert brought - {(p, n) for p, names in plan["off_at_start"].items() for n in names} <= {("voice", "STUDIO_FINISHING_PRICES_READ"), ("api", "STUDIO_FINISHING_PRICES_READ"), ("render", "LEDGER_DEPLOYMENT_IMAGE_DIGEST")}
+
+
+@pytest.mark.parametrize("path", PLANS, ids=lambda p: p.stem)
+def test_needs_name_earlier_steps_and_no_switch_goes_without_its_programs(path):
+    seen = []
+    for g in json.loads(path.read_text())["stages"]:
+        for s in g["steps"]:
+            assert set(s.get("needs", [])) <= set(seen), s["id"]
+            assert s.get("needs") or not seen, s["id"]                                   # only the first step needs nothing
+            assert "env" not in s or "image" in s or s["part"] != "voice" or s["before"]
+            seen.append(s["id"])
+
+
+def test_a_step_that_others_need_is_left_out_only_when_the_start_shows_it():
+    plan = json.loads(PLANS[0].read_text())
+    v = values(plan)
+    with pytest.raises(sp.NotWhole, match="voice is left out, other steps need it"):
+        sealed(plan, v, leave_out=["voice"])
+    v["START"]["voice"]["properties"]["template"]["containers"][0]["image"] = v["VOICE_IS"] = v["VOICE_IMAGE"]
+    got = sealed(plan, v, leave_out=["voice"])
+    assert got["done_before"] == ["voice"] and got["stages"][0]["steps"][0]["id"] == "api"
