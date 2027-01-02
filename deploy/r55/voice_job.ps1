@@ -85,8 +85,8 @@ $code = & $engine {
             # ``over``: a failed run, which Azure never gives an end. The rule is that of ``Confirm-OldRuns`` in the engine: older than twice
             # its limit, and no copy of it is left
             $over = { param($x) $a = When $x.start; if ($x.status -cne 'Failed' -or $null -ne $x.end -or $null -eq $a -or ((Now) - $a).TotalSeconds -lt [math]::Max(900, 2 * $l)) { return $false }
-                $r = (Read-Azure ([ordered]@{ "copies of $($x.name)" = @('containerapp', 'job', 'replica', 'list', '-g', $Group, '-n', $Job, '--execution', $x.name, '--subscription', $Subscription) })).PSBase.Values | Select-Object -First 1
-                return $null -ne $r -and -not @($r | Where-Object { $_ }).Count }       # no answer is no list: only an empty list says that no copy is left
+                $read = Read-Azure ([ordered]@{ copies = @('containerapp', 'job', 'replica', 'list', '-g', $Group, '-n', $Job, '--execution', $x.name, '--subscription', $Subscription) }); $r = $read['copies']
+                return $r -is [array] -and $r.Count -eq 0 }       # only a real list with nothing in it says that no copy is left; no answer, one word, or a list with an empty entry does not
             $runs = @($all.PSBase.Values | ForEach-Object { $o = [ordered]@{ name = $_.name; status = $_.status; start = $_.start; end = $_.end }; if (& $over $_) { $o.over = $true }; $o }); $proven = Now       # the proof that a failed run is over comes after the list, so it has a time of its own
             $c = $was.configuration; $box = @($was.template.containers)[0]; $rest = Copy-Doc $was; $rest.configuration.eventTriggerConfig.scale.Remove('pollingInterval')
             if ((Get-FaceSha (Read-Parts @('voice')).voice) -cne (Get-FaceSha $doc)) { Stop-Rollout 'the job changed during this look' }

@@ -225,9 +225,10 @@ def test_4_the_proof_that_a_failed_run_is_over_has_a_time_of_its_own_after_azure
     assert doc["seen"] < asked[-1][:23] + "Z" < doc["proven"], (doc["seen"], asked, doc["proven"])
 
 
-@pytest.mark.parametrize("reply,over", [("[]", True), ("", False), ("null", False), ('[{"name": "copy"}]', False)])
+@pytest.mark.parametrize("reply,over", [("[]", True), (" [ ] ", True), ("", False), ("null", False), ('[{"name": "copy"}]', False),
+                                        ("[null]", False), ('[""]', False), ("[0]", False), ("[false]", False), ("[[]]", False), ("[{}]", False), ("{}", False), ('{"value": []}', False), ('""', False), ("0", False), ("false", False)])
 def test_4_only_an_empty_list_says_that_no_copy_of_a_failed_run_is_left(v, tmp_path, monkeypatch, reply, over):
-    """A fresh reviewer, round 8: no answer at all counted as an empty list."""
+    """A fresh reviewer and WorkSpace, V12b round 8: no answer at all, and a list with an empty entry, counted as an empty list."""
     bin_ = tmp_path / "reply-bin"
     bin_.mkdir()
     (tmp_path / "reply").write_text(reply)
