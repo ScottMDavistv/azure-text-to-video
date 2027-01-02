@@ -545,12 +545,13 @@ class FalEvidenceSource:
         if not self._coverage_asked and not self.coverage_tried:
             return []
         left = [] if self._coverage_ended else [(feed, "unusable", start, end) for feed, start, end in list(self._coverage_wanted.values())]      # first: its names move to ``coverage_tried``
-        known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads) if kind in ("dense", "failed")}
+        known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads)
+                 if kind == "dense" or kind == "failed" and not self._coverage_part(feed, start, end)}
         return left + [(x[0], known.get(x, "unusable"), x[1], x[2]) for x in list(self.coverage_tried)]
 
     def _coverage_begins(self, feed, now):
         self._coverage_asked = True
-        if self._coverage_closed:
+        if self.coverage and self._coverage_closed:
             raise ReadFailed("this tick is over")
         for start in self._coverage_from(feed, now):
             self._coverage_try(feed, start, now, (feed, "recent"))
@@ -567,13 +568,15 @@ class FalEvidenceSource:
         for name, (feed, start, end) in list(self._coverage_wanted.items()):
             if start < end and self._coverage_part(feed, start, end, too_long=False):
                 self._coverage_try(feed, start, end, name)
+        # a list that came later in this tick can hold a part of what an earlier read brought nothing of
+        self.coverage_reads = [(x[0], "unusable", *x[2:]) if x[1] == "failed" and self._coverage_part(x[0], x[2], x[3]) else x for x in self.coverage_reads]
         said = {(feed, start, end) for feed, _, start, end, _ in self.coverage_reads}
         self.coverage_reads += [(feed, "unusable", start, end, []) for feed, start, end in self.coverage_tried if (feed, start, end) not in said]
         self._coverage_ended = True
 
     def _coverage_part(self, feed, start, end, too_long=True):
         """Whether any list of this tick that holds some of this time came only in part, or cannot be used."""
-        return any(f == feed and a < end and start < b and (too_long or not long) for f, a, b, long in self._coverage_cut)
+        return any(f == feed and a < end and start < b and (too_long or not long) for f, a, b, long in list(self._coverage_cut))
 
     @contextlib.contextmanager
     def _coverage_list(self, feed, start, end):

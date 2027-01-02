@@ -1132,3 +1132,23 @@ def test_a_run_whose_time_is_over_begins_no_list_any_more(w):
     source.coverage_plan(1)
     source._coverage_begins("bill", w.clock())                              # the other order: then it is seen
     assert {x[0] for x in source.coverage_open()} == {"bill", "tag", "req"}
+
+
+@pytest.mark.parametrize("ends", ["by itself", "cut off"])
+def test_h2_a_part_that_comes_after_no_answer_counts_too(w, ends):
+    """First a piece gets nothing; then another list of the same run, which holds its time as well, comes only in part."""
+    started(w)
+    source, at = w.run.source, w.clock() - 9 * HOUR
+    source.coverage_plan(1)
+    source._coverage_begins("bill", w.clock())
+    answers = [les.NoAnswer("500"), les.NoAnswer("500"), les.ReadFailed("page 2")]
+    source.reader.pages = lambda *a, **k: (_ for _ in ()).throw(answers.pop(0))
+    other = (at - 9 * HOUR, at - 8 * HOUR)
+    for start, end in ((at, at + HOUR), other, (at - HOUR, at + 2 * HOUR)):
+        assert source._read_facts("bill", "check", start, end, 1) is None
+    if ends == "by itself":
+        source._coverage_end()
+        said = {(s, e): k for f, k, s, e, _ in source.coverage_reads}
+    else:
+        said = {(s, e): k for f, k, s, e in source.coverage_open()}
+    assert said[(at, at + HOUR)] == said[(at - HOUR, at + 2 * HOUR)] == "unusable" and said[other] == "failed"
