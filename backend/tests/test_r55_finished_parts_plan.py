@@ -98,6 +98,17 @@ def test_a_card_has_to_be_good_for_25_more_days(monkeypatch, days, good):
     assert (ask(monkeypatch, [card(days=days)])[1] == 0) is good                              # it was read an hour ago: 25 days from then are not 25 days from now
 
 
+def test_the_first_day_on_which_a_card_ends_is_found_by_time_and_not_by_text(monkeypatch):
+    """WorkSpace, 5.5-V18. The ledger takes only UTC, but in more than one spelling, and then the smaller text can be the later time."""
+    late = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=28)
+    soon = late - timedelta(days=1)
+    there = [late.isoformat(), soon.strftime("%Y%m%dT%H%M%SZ")]
+    assert min(there) == there[0]                                                             # as a text
+    got, code = ask(monkeypatch, [card(expiresAt=there[0]), card(endpoint="wan/v2.6/text-to-video", usdPerUnit="0.15", expiresAt=there[1])])
+    assert code == 0 and got["ends"] == soon.isoformat(), got
+    assert ask(monkeypatch, [card(expiresAt=late.astimezone(timezone(timedelta(hours=-7))).isoformat())])[1] == 1       # another time zone is refused
+
+
 @pytest.mark.parametrize("odd", ["Fal's page\nread by ADMIN", "Fal's page,\u00a0read by ADMIN", "tab\tthere", "zero\u200bwidth"])
 def test_a_text_that_studio_would_not_show_is_refused_by_the_ledger_and_the_check(monkeypatch, odd):
     import importlib.util

@@ -89,7 +89,7 @@ def link(folder, before, *, pace=1):
         cps.append(cp)
     _need(cps and cps[0]["state"] == "base" and cps[0]["step"] == "start", f"{said} never began")
     receipts = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in sorted(folder.glob("receipt-*.json"))]
-    receipts = [(f, r) for f, r in receipts if not r["check_only"]]
+    receipts = [(f, r) for f, r in receipts if not r["check_only"] and r.get("counts") is not False]         # a run that was refused or changed nothing is no part of it
     _need(receipts, f"{said} has no receipt")
     file, receipt = receipts[-1]
     _need(receipt["plan"] == plan_sha and receipt["script"] == cps[0]["script"] and receipt["last_checkpoint"] == last and receipt["pace"] == pace, f"{said}: the receipt does not belong to its checkpoints")
@@ -124,6 +124,10 @@ def link(folder, before, *, pace=1):
             _need(False, f"{said}: an unknown checkpoint")
     lost = sorted(set(begun) - arrived)
     _need(not lost, f"{said}: nobody knows yet what became of {', '.join(lost)}. No other plan can be sealed before it is settled (-Settle)")
+    # that no file is open proves nothing: only a receipt of -Settle does, for exactly the last checkpoint, and every checkpoint lies in a window that such a receipt names
+    _need(receipt["result"] == "SETTLED" and receipt["activity_confirmed"] is True, f"{said} has not finished its evidence: no receipt of -Settle for its last checkpoint; run it once more with -Settle")
+    windows = [(_when(r["window"]["since"]), _when(r["window"]["until"])) for _, r in receipts if r["result"] == "SETTLED" and r["activity_confirmed"] is True and r["plan"] == plan_sha and r["window"]]
+    _need(all(any(a <= _when(cp["at"]) <= b for a, b in windows) for cp in cps), f"{said}: no receipt of -Settle covers every checkpoint")
     for name, cp in begun.items():                                     # it arrived, but it was not found good: the state is known, the step is not done
         end[cp["part"]] = {**end[cp["part"]], "face": cp["after"], "revisions": None}
     for name, drained in done.items():                                 # a revision that one step switched off, and a later one of the same plan proved
@@ -133,8 +137,6 @@ def link(folder, before, *, pace=1):
             _need(s["stop_revision"] in proven, f"{said}: {s['stop_revision']} is not proven stopped twice")
         elif "revision" in s and plan["parts"][s["part"]]["start"]["properties"]["configuration"]["activeRevisionsMode"] == "Single":
             _need(drained, f"{said}: step {name} did not prove twice that the old program is stopped")
-    if receipt["result"] == "PASS":
-        _need(set(done) == set(steps) and not begun and receipt["activity_confirmed"] is True, f"{said} says PASS, but not every step is done")
     return {"name": plan["name"], "plan": plan_sha, "receipt": sha256(file.read_bytes()).hexdigest(), "result": receipt["result"], "last": last, "not_good": sorted(begun), "done": done, "end": end}
 
 
@@ -162,6 +164,23 @@ def older(step, start):
              **({"drains": names} if n == len(names) else {"drained_by": f"{step['id']}-{len(names)}"})} for n, name in enumerate(names, 1)]
 
 
+def needs_way_back(plan, leave_out=()):
+    """After these steps Studio can no longer go back to plain 5.4.4, so the prepared one has to be there first."""
+    return bool(({s["id"] for g in plan["stages"] for s in g["steps"]} - set(leave_out)) & set(plan.get("way_back", {}).get("needed_by", [])))
+
+
+def prepared(plan, values, receipt, root):
+    """The image and the page in ``values`` are exactly those of the receipt, and the receipt is about the reviewed program."""
+    way = plan["way_back"]
+    build = json.loads((root / way["build"]).read_text(encoding="utf-8"))
+    _need(receipt.get("step") == "studio-back-build" and receipt.get("result") == "PASS", "the build of Studio's way back has no PASS")
+    _need(all(receipt.get(k) == build[k] for k in ("commit", "context_sha256", "page_sha256", "gateway_sha256", "versions_sha256", "lists_sha256")), "the receipt of Studio's way back is about another program than the reviewed one")
+    image, page = (values.get(way[k].strip("@")) for k in ("image", "page"))
+    _need(IMAGE.fullmatch(str(receipt.get("image"))) and receipt["image"].startswith(f"{build['registry']}/{build['repository']}@") and image == receipt["image"], "the image of Studio's way back is not the one of its receipt")
+    _need(page == build["page_sha256"], "the page of Studio's way back is not the one of its receipt")
+    _need("STUDIO_IMAGE" not in values or values["STUDIO_IMAGE"] != image, "Studio's new image and its way back are the same")
+
+
 def seal(plan, values, *, root, job=None, leave_out=()):
     """``values["START"]``: how every part is now (``--start``). ``job``: the voice job, if it is not to come from there."""
     values = dict(values)
@@ -180,6 +199,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         job = start.get("voice")
     for name in values:
         _need(re.fullmatch(r"[A-Z0-9_]+", name) and not SECRET.search(name), f"{name} does not belong into a plan")
+    for q, check in plan["probes"].items():                     # the one number that the ledger raises by itself; anything else that moves is a change
+        _need(check.get("moves", []) in ([], ["collectorEpoch"] if q == plan["ledger_probe"] else []), f"the check {q} lets something move that must stay as it was")
     for name, form in plan.get("forms", {}).items():
         _need(re.fullmatch(form, str(values.get(name, ""))), f"{name} does not have its form")
     steps = {s["id"] for g in plan["stages"] for s in g["steps"]}
@@ -195,7 +216,9 @@ def seal(plan, values, *, root, job=None, leave_out=()):
                 s["quiet_seconds"] = max(TWICE, s["quiet_seconds"])
         g["steps"] = [x for s in g["steps"] for x in (older(s, start) if s.get("stop_older") else [s])]
     plan["stages"] = [g for g in plan["stages"] if g["steps"]]
-    _need(plan["stages"], "nothing is left to do")
+    _need(bool(plan["stages"]) is not (plan.get("look_only") is True), "nothing is left to do" if not plan.get("look_only") else "a plan that only looks changes nothing")
+    if not needs_way_back(plan):
+        plan.pop("way_back", None)
     if job is not None and "@@VOICE_EVENT@@" in json.dumps(plan):
         values["VOICE_EVENT"] = voice_event(job)
     used = set()
@@ -267,12 +290,17 @@ def main(argv=None):
     p.add_argument("--start", type=Path, required=True)
     p.add_argument("--receipts", nargs="+", required=True)
     p.add_argument("--looks", type=Path, help="plan 4 only: the folder of the looks at the voice job; a whole day must be OK")
+    p.add_argument("--way-back", type=Path, help="the receipt of the build of Studio's way back (back/build_studio.ps1)")
     p.add_argument("--leave-out", nargs="*", default=[])
     a = p.parse_args(argv)
     try:
         _need(not a.out.exists(), f"{a.out} is there already")
         held = json.loads(a.plan.read_text(encoding="utf-8")).get("held_for")
         _need(not held, f"this plan is not for this release; it waits for {held}")
+        raw = json.loads(a.plan.read_text(encoding="utf-8"))
+        if needs_way_back(raw, a.leave_out):
+            _need(a.way_back, "after this Studio cannot go back to plain 5.4.4; the receipt of its prepared way back is missing (--way-back)")
+            prepared(raw, json.loads(a.values.read_text(encoding="utf-8-sig")), json.loads(a.way_back.read_text(encoding="utf-8-sig")), a.plan.resolve().parents[1])
         if "@@VOICE_EVENT@@" in a.plan.read_text(encoding="utf-8"):
             _need(a.looks, "the voice job may look every minute only after a day of watching (--looks)")
             part = next(s["part"] for g in json.loads(a.plan.read_text(encoding="utf-8"))["stages"] for s in g["steps"] if "@@VOICE_EVENT@@" in json.dumps(s))

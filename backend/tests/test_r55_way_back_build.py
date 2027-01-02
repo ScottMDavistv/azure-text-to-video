@@ -4,9 +4,11 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 from hashlib import sha256
 
 import pytest
@@ -21,7 +23,7 @@ pwsh = pytest.mark.skipif(not shutil.which("pwsh"), reason="needs PowerShell 7")
 lines = pytest.mark.skipif(not hasattr(sp, "needs_way_back"), reason="the lines for seal_plan.py are not in yet (v5.5-lane-1.md, For Lane 3)")
 
 FAKE = '''#!{python}
-import json, os, sys, hashlib, pathlib
+import json, os, sys, time, hashlib, pathlib
 here = pathlib.Path(__file__).parent
 w = json.loads((here / "world.json").read_text())
 a, who = sys.argv[1:], pathlib.Path(sys.argv[0]).name
@@ -32,6 +34,8 @@ has = lambda *x: all(k in a for k in x)
 fail = next((f for f in w["fail"] if f in " ".join([who, *a])), None)
 if fail:
     end("", 1)
+if w.get("hang") and w["hang"] in " ".join([who, *a]):                 # ADMIN has time to press Ctrl+C here
+    (here / "world.json").write_text(json.dumps({{**w, "hang": ""}})); (here / "hangs").touch(); time.sleep(60)
 if who == "az":
     if has("account", "show"): end(a[a.index("--subscription") + 1])
     if has("show-tags"): end(json.dumps(w["tags"]))
@@ -46,6 +50,9 @@ if "python" in a: end("reads 11 lists of 5.5 and asks for nothing new")
 if "imagetools" in a: end("Name: x\\nMediaType: application/vnd.oci.image.manifest.v1+json\\nDigest:    " + w.get("staged", w["digest"]) + "\\n")
 end()
 '''
+
+
+GO_ON = ("-Build", "-NobodyElse")
 
 
 class Kit:
@@ -101,7 +108,7 @@ def test_without_build_it_only_looks(kit):
 
 @pwsh
 def test_it_builds_tries_pushes_copies_and_closes_the_registry(kit):
-    assert kit.run("-Build") == 0 and kit.receipt["result"] == "PASS", kit.said
+    assert kit.run(*GO_ON) == 0 and kit.receipt["result"] == "PASS", kit.said
     assert kit.receipt["image"] == f"{BUILD['registry']}/{BUILD['repository']}@sha256:{'d' * 64}" and kit.receipt["commit"] == BUILD["commit"]
     order = [next(k for k in ("build", "python", "push", "true", "import", "false") if k in c) for c in kit.world()["calls"] if {"build", "python", "push", "import", "--allow-trusted-services"} & set(c)]
     assert order == ["build", "python", "push", "true", "import", "false"] and kit.world()["bypass"] == "None"
@@ -114,7 +121,7 @@ def test_it_builds_tries_pushes_copies_and_closes_the_registry(kit):
 def test_another_file_than_the_reviewed_one_stops_it(kit, name):
     with open(kit.tmp / "kit" / name, "ab") as f:
         f.write(b" ")
-    assert kit.run("-Build") == 2 and f"{name} is another file" in kit.said and not kit.did("build"), kit.said
+    assert kit.run(*GO_ON) == 2 and f"{name} is another file" in kit.said and not kit.did("build"), kit.said
 
 
 @pwsh
@@ -123,20 +130,48 @@ def test_another_file_than_the_reviewed_one_stops_it(kit, name):
     ({"bypass": "AzureServices"}, "is not private", False), ({"staged": "sha256:" + "e" * 64}, "exactly the image that was tried", True), ({"fail": ["docker build"]}, "the build failed", False)])
 def test_every_other_doubt_stops_it_before_production(kit, over, why, pushed):
     kit.world(**over)
-    assert kit.run("-Build") == 2 and why in kit.said and kit.receipt["image"] is None, kit.said
+    assert kit.run(*GO_ON) == 2 and why in kit.said and kit.receipt["image"] is None, kit.said
     assert bool(kit.did("push")) is pushed and not kit.did("import") and not kit.did("--allow-trusted-services")
 
 
 @pwsh
 def test_a_copy_that_fails_still_closes_the_registry(kit):
     kit.world(fail=["acr import"])
-    assert kit.run("-Build") == 2 and "did not take the image" in kit.said and kit.world()["bypass"] == "None" and kit.receipt["image"] is None and len(kit.did("import")) == 6, kit.said
+    assert kit.run(*GO_ON) == 2 and "did not take the image" in kit.said and kit.world()["bypass"] == "None" and kit.receipt["image"] is None and len(kit.did("import")) == 6, kit.said
 
 
 @pwsh
 def test_a_registry_that_stays_open_is_said_loudly_and_is_no_pass(kit):
     kit.world(fail=["--allow-trusted-services false"])
-    assert kit.run("-Build") == 1 and "NOT PROVEN PRIVATE" in kit.said and kit.receipt["result"] == "REGISTRY NOT PROVEN PRIVATE" and kit.receipt["image"] is None, kit.said
+    assert kit.run(*GO_ON) == 1 and "NOT PROVEN PRIVATE" in kit.said and kit.receipt["result"] == "REGISTRY NOT PROVEN PRIVATE" and kit.receipt["image"] is None, kit.said
+
+
+@pwsh
+def test_without_admins_word_nothing_is_built(kit):
+    assert kit.run("-Build") == 2 and "no rollout is unfinished" in kit.said and not kit.did("build") and not kit.did("push"), kit.said
+
+
+@pwsh
+@pytest.mark.parametrize("closes", [True, False])
+def test_ctrl_c_during_the_copy_closes_the_registry_or_says_loudly_that_it_is_open(kit, closes):
+    """Review of the way back, round 2, number 1."""
+    kit.world(hang="acr import", fail=[] if closes else ["--allow-trusted-services false"])
+    env = {"PATH": f"{kit.bin}:{os.environ['PATH']}", "HOME": str(kit.tmp / "home"), "STUDIO_BACK_TEST": "1"}
+    with open(kit.tmp / "said.txt", "w") as out:
+        p = subprocess.Popen(["pwsh", "-NoProfile", "-File", str(kit.tmp / "kit/build_studio.ps1"), *GO_ON], cwd=kit.tmp / "run", env=env, stdout=out, stderr=out, start_new_session=True)
+        for _ in range(600):
+            if (kit.bin / "hangs").exists():
+                break
+            time.sleep(0.1)
+        os.killpg(p.pid, signal.SIGINT)                                                   # as the keyboard does: to everything in this window
+        code = p.wait(60)
+    said = " ".join((kit.tmp / "said.txt").read_text().split())
+    receipt = json.loads(next((kit.tmp / "run").glob("studio-back-receipt-*.json")).read_text())
+    assert receipt["image"] is None and receipt["result"] != "PASS" and kit.did("--allow-trusted-services", "false")
+    if closes:
+        assert code != 0 and kit.world()["bypass"] == "None" and "NOT PROVEN PRIVATE" not in said, said
+    else:
+        assert code == 1 and receipt["result"] == "REGISTRY NOT PROVEN PRIVATE" and "REGISTRY IS NOT PROVEN PRIVATE" in said and "What closes it" in said, said
 
 
 def test_the_reviewed_fingerprints_are_those_of_the_branch():
@@ -169,7 +204,7 @@ PASS = {"step": "studio-back-build", "result": "PASS", **{k: BUILD[k] for k in (
 def built_now(tmp, image=PASS["image"]):
     """``back/studio.json`` as it is once the real build has given its digest (back/README.md)."""
     plan = json.loads(GO.read_text())
-    plan.pop("held_for")
+    plan.pop("held_for", None)
     plan["forms"]["STUDIO_BACK_IMAGE"] = image.replace(".", "\\.")
     for d in ("plans", "back", "checks"):
         shutil.copytree(ROOT / "deploy/r55" / d, tmp / "r55" / d, dirs_exist_ok=True)
@@ -178,13 +213,16 @@ def built_now(tmp, image=PASS["image"]):
 
 
 def test_the_way_back_cannot_be_sealed_before_its_image_is_built(tmp_path, monkeypatch, capsys):
-    plan = json.loads(GO.read_text())
+    plan = json.loads(GO.read_text())                                     # as it is until the build, also once the real digest stands there
+    plan["held_for"] = plan.get("held_for") or "the real build of Studio's way back"
+    plan["forms"]["STUDIO_BACK_IMAGE"] = plan["forms"]["STUDIO_BACK_IMAGE"].split("@")[0] + "@sha256:not-built-yet"
+    (tmp_path / "studio.json").write_text(json.dumps(plan))
     v = {**values(plan), "STUDIO_BACK_IMAGE": PASS["image"], "PAGE_SHA256": BUILD["page_sha256"]}
     with pytest.raises(sp.NotWhole, match="STUDIO_BACK_IMAGE does not have its form"):       # also past the line that holds it
         sp.seal(plan, v, root=ROOT / "deploy/r55")
     for n in ("v", "s"):
         (tmp_path / f"{n}.json").write_text("{}")
-    assert sp.main([str(GO), str(tmp_path / "v.json"), str(tmp_path / "o.json"), "--start", str(tmp_path / "s.json"), "--receipts", "x"]) == 2 and "the real build of Studio's way back" in capsys.readouterr().out
+    assert sp.main([str(tmp_path / "studio.json"), str(tmp_path / "v.json"), str(tmp_path / "o.json"), "--start", str(tmp_path / "s.json"), "--receipts", "x"]) == 2 and "the real build of Studio's way back" in capsys.readouterr().out
 
 
 PLAIN = "acrv437adb5497afca.azurecr.io/v43/bc54864a6f2a/studio@sha256:" + "4" * 64                        # the live 5.4.4 is another digest in the same place

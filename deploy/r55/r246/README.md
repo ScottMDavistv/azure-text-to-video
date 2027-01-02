@@ -30,7 +30,7 @@ The old rule decides, so **an open doubt in the record stops nothing by itself. 
 
 ## Only looking
 `look-recording.json` is for the time while only plan 6 is in effect, `look-deciding.json` for the time after plan 7. They have no step, and the script refuses them without `-CheckOnly`. They only start short check runs in existing jobs and change nothing.
-1. Read the start and seal the plan as every other one. **One sealed plan serves for every look** as long as the writer, the balance reader and the settlement job have not changed since. ADMIN approves it once, and says for how long.
+1. Read the start and seal the plan as every other one. **One sealed plan serves for every look** as long as no other plan has changed anything since, also not in another part: the look compares every part with how the last rollout left it. Otherwise seal it anew. ADMIN approves it once, and says for how long.
 2. Both Stops of the ledger are set; the voice services may run.
 3. `rollout.ps1 -Plan look-recording.sealed.json -PlanSha256 <hash> -EngineSha256 <hash> -CheckOnly`. It can take about 20 minutes, because it waits until Azure's own log shows its starts.
 4. The line "the check coverage said" names `problem`, `open` and `residual`. **Only `CHECKED` at the end is a good look.** After `STOP`, see "While only plan 6 is in effect".

@@ -138,6 +138,9 @@ def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path,
     (tmp_path / "v.json").write_text(json.dumps(v))
     monkeypatch.setattr(sp, "chain", lambda paths: built(plan))
     args = [str(MP4), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json"), "--receipts", "receipt.json"]
+    assert sp.main(args) == 2 and "--way-back" in capsys.readouterr().out                # its second half needs Studio's prepared way back; what the receipt must say: test_r55_way_back_build.py
+    args += ["--way-back", str(tmp_path / "v.json")]
+    monkeypatch.setattr(sp, "prepared", lambda *a: None)
     assert sp.main(args) == 0 and sha256((tmp_path / "out.json").read_bytes()).hexdigest() in capsys.readouterr().out
     assert sp.main(args) == 2 and "there already" in capsys.readouterr().out               # a sealed plan is never written over
 
@@ -331,3 +334,27 @@ def test_a_part_that_moved_since_the_last_proven_state_is_not_sealed():
         v["BUILT_ON"][-1]["end"] = {"api": odd}
         with pytest.raises(sp.NotWhole, match="api is not as"):
             sealed(plan, v)
+
+
+def test_only_the_ledgers_own_epoch_may_move_and_every_plan_says_so():
+    """It rises by itself when a run of the balance reader is cut off. A Resume still shows in the stop number, which may not move."""
+    seen = 0
+    for f in sorted((ROOT / "deploy/r55").rglob("*.json")):
+        for name, q in json.loads(f.read_text()).get("probes", {}).items():
+            assert q.get("moves", []) == (["collectorEpoch"] if name == "ledger" else []), f"{f.name}: {name}"
+            seen += name == "ledger"
+            assert name != "ledger" or {"collectorEpoch", "stopVersion", "postedNano"} <= set(q["keep"]), f.name
+    assert seen >= 16
+
+
+@pytest.mark.parametrize("check,moves,good", [("ledger", ["collectorEpoch"], True), ("ledger", [], True), ("ledger", ["stopVersion"], False), ("ledger", ["collectorEpoch", "postedNano"], False), ("services", ["stops"], False),
+                                              ("services", ["collectorEpoch"], False)])
+def test_only_the_ledgers_own_epoch_may_move_in_a_sealed_plan(check, moves, good):
+    """A fresh reviewer, V14 round 6: nothing but ADMIN's eyes kept another number out of it."""
+    plan = json.loads((ROOT / "deploy/r55/plans/3-saved-clips.json").read_text())
+    plan["probes"][check]["moves"] = moves
+    if good:
+        assert sealed(plan, values(plan))["probes"][check]["moves"] == moves
+    else:
+        with pytest.raises(sp.NotWhole, match=f"the check {check} lets something move"):
+            sealed(plan, values(plan))

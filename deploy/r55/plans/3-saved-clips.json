@@ -108,6 +108,9 @@
     "collectorEpoch",
     "stopVersion",
     "postedNano"
+   ],
+   "moves": [
+    "collectorEpoch"
    ]
   },
   "services": {
