@@ -1547,13 +1547,11 @@ def test_round_5_after_a_stop_a_foreign_entry_can_be_excused_too(w):
 
 
 def test_round_5_two_approvals_arrive_through_the_script_that_admin_starts(w):
-    """"pwsh -File" hands over "a,b" as one text."""
-    assert w.run("-Stage", "1") == 0, w.said
-    foreign_click(w, 2)
-    assert w.go_on("-Settle") == 2
-    two = ",".join(harmless(w, f) for f in entries(w))
-    plan_file, folder = w.tmp / "plan.json", w.tmp / "rollout-plan"
-    shutil.copytree(w.folder, folder)
-    done = subprocess.run(["pwsh", "-NoProfile", "-NoLogo", "-File", str(ROOT / "deploy/r55/rollout.ps1"), "-Plan", str(plan_file), "-PlanSha256", sha(plan_file.read_text()), "-EngineSha256", sha256(ENGINE.read_bytes()).hexdigest(), "-CheckOnly", "-Evidence", two],
+    """"pwsh -File" hands over "a,b" as one text. The second of the two closes the open question."""
+    lost_check(w)
+    found = evidence(w)
+    w.edit(lambda x: x["reports"]["read-services"].update(stopped=False))         # so that it ends soon after
+    plan_file = w.tmp / "plan.json"
+    done = subprocess.run(["pwsh", "-NoProfile", "-NoLogo", "-File", str(ROOT / "deploy/r55/rollout.ps1"), "-Plan", str(plan_file), "-PlanSha256", sha(plan_file.read_text()), "-EngineSha256", sha256(ENGINE.read_bytes()).hexdigest(), "-CheckOnly", "-Evidence", "0" * 64 + "," + found],
                           capture_output=True, text=True, timeout=300, env={"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(w.tmp), "ROLLOUT_WORLD": str(w.file), "ROLLOUT_DEBUG": "1"})
-    assert "Cannot validate argument" not in done.stdout + done.stderr and "no script of ours sent" in done.stdout, done.stdout + done.stderr
+    assert "closed by ADMIN's evidence" in done.stdout and "the check quiet: stopped is not what the plan says" in done.stdout, done.stdout + done.stderr
