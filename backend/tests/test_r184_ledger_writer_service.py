@@ -330,7 +330,7 @@ def test_every_ledger_command_is_routed_or_deliberately_internal():
     routed_reads = {"pending_items", "approve_preview", "owner_preview", "read_bind", "read_archive", "read_op", "read_challenge",
                     "read_fence", "read_activation", "read_freeze",
                     "read_final", "read_pending_finals", "read_builds", "read_build", "read_open_challenge",
-                    "read_tag_floor", "read_key_policy"}     # ledger methods served as reads
+                    "read_tag_floor", "read_key_policy", "read_coverage"}     # ledger methods served as reads
     assert {r[len("read_"):] if r.startswith("read_") else r for r in routed_reads} <= set(READ_ROLES)
     assert public - internal - routed_reads == set(COMMANDS), public ^ set(COMMANDS)
 
@@ -1107,7 +1107,7 @@ def test_contract_fixture_matches_the_code():
     import ledger_writer_service as svc
     c = _contract()
     names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane", svc._shots: "shots",
-             svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows",
+             svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows", svc._facts: "coverage_facts",
              svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
     assert c["protocol"] == svc.PROTOCOL_VERSION
     assert set(c["commands"]) == set(svc.COMMANDS)
