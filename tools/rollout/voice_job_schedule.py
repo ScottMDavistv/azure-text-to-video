@@ -11,16 +11,18 @@ The rollout script reads, asks here, writes, reads back and asks here again. Not
 Exit 0 = yes or OK, 2 = no or HOLD, 3 = BACK; the reasons are printed.
 
 ``watch`` reads the files that ``deploy/r55/voice_job.ps1 -Look`` writes, one every half hour while the job looks every minute.
-  BACK   two runs at once, or a UTC day or the last 24 hours cost more than ADMIN allowed, even if only a part of them is known.
+Only what touches the last 24 hours is judged; an old fault does not stay one for ever.
+  BACK   two runs at once, or a UTC day or the last 24 hours cost more than ADMIN allowed, even if only a part of them is known, or
+         something else cannot be read. Only what is proven counts here.
          Then the job goes back to 300 seconds: ``voice_job.ps1 -Back``.
   HOLD   the last 24 hours are not known without a gap: no list, an empty or a cut-off one, a gap between two lists, a run without an
-         end that is not at work in the last look, a run that left the list too early, a look at another job or another size of it, a
+         end that is not at work in the last look (Azure never gives a failed run one: see ``_spans``), a run that left the list too early, a look at another job or another size of it, a
          job that is not the same as a day ago but for its schedule, a way back that is not approved for the job as it is, a run that only the lasting log names, or no fresh look. Nothing is called within the limit then. If the next look does
          not clear it, the job goes back to 300 seconds as well.
   OK     the last 24 hours are known whole, one run at a time, within the limit.
 Azure's list ends after about a hundred runs and has hidden new ones before. So each look also asks the lasting log which runs wrote
 there, and a look reaches back only to its oldest run. A missed look is named. It is no HOLD by itself, because the next one reaches back over it; but
-plan 4 cannot be sealed before a whole day without one (``ready``). The sum is our own count at the list price, not Azure's bill.
+plan 4 cannot be sealed before a whole day without one, about exactly the job in its sealed start, with the way back approved (``ready``). The sum is our own count at the list price, not Azure's bill.
 
 Why more than one number changes: Azure's queue rule counts hidden messages too unless told otherwise. A message that waits
 (after a Stop, or for a later try) would then start the job every minute for nothing.
@@ -41,6 +43,7 @@ AT_WORK = ("Running", "Processing")                             # Azure's words 
 SIZE = {"cpu": CPU, "memory": MEMORY, "limit": RUN_SECONDS, "retries": 0, "at_once": 1, "copies": 1, "containers": 1}    # what one run is counted with
 LOOKS_A_DAY = 40                                                # of 48; fewer is no steady watch
 FRESH = timedelta(hours=1)                                      # a look is made every half hour
+DAY = timedelta(days=1)
 USELESS_SECONDS = 60                                            # a start that finds the turn taken; measured at the install
 
 
@@ -166,55 +169,172 @@ def joined(looks):
     return list(runs.values()), since
 
 
-def verdict(looks, now):
-    """{"verdict", "why", "last24h", "days"}; amounts in cents, None: not known whole."""
-    hold, back, out = [], [], {"last24h": None, "days": {}, "missed": []}
+ODD = (ValueError, KeyError, TypeError, AttributeError)
+
+
+def _ahead(look, now):
+    for word in ("at", "seen"):
+        try:
+            if _at(look[word]) > now:
+                return True
+        except ODD:
+            continue
+    return False
+
+
+def _window(looks, hold):
+    """(used, near, until): the looks of the last 24 hours, and with them the one right before. What lies further back decides nothing
+    any more. ``until``: when the newest list had been read."""
+    good = []
+    for x in looks:
+        try:
+            good.append((_at(x["at"]), x))
+        except ODD:
+            hold.append("a look does not say when it was made")
+    good.sort(key=lambda p: p[0])
+    until = None
+    while good and until is None:
+        try:
+            until = _at(good[-1][1]["seen"])
+            if until < good[-1][0]:
+                raise ValueError
+        except ODD:
+            until = None
+            hold.append("the newest look is not whole")
+            good.pop()
+    if until is None:
+        return [], [], None
+    near = [x for at, x in good if at >= until - DAY]
+    # the one before only helps to reach back. If it is broken or about something else it is not used, and what is then unknown is a HOLD
+    before, odd = [x for at, x in good if at < until - DAY][-1:], []
     try:
-        if not looks:
-            raise ValueError("there is no look at the runs")
-        runs, since = joined(looks)
-        until = max(_at(x["at"]) for x in looks)
+        whole = bool(before) and bool(_readable(before, odd)) and not odd and before[0]["job"].lower() == good[-1][1]["job"].lower() and _at(before[0]["seen"])
+    except ODD:
+        whole = False
+    return (before if whole else []) + near, near, until
+
+
+def _readable(looks, hold):
+    """name -> (start, end or None, the newest word about it). A run whose times cannot be read or contradict each other is left out and
+    named, so that it hides nothing about the others."""
+    runs, bad = {}, {}
+    for x in looks:
+        try:
+            listed = list(x["runs"])
+        except ODD:
+            hold.append("a look has no list of runs")
+            continue
+        for r in listed:
+            name = r.get("name") if isinstance(r, dict) else None
+            try:
+                begin, end = _at(r["start"]), None if r.get("end") is None else _at(r["end"])
+                was = runs.get(name)
+                if not isinstance(name, str) or not name or end is not None and end < begin or was and (was[0] != begin or was[1] is not None and was[1] != end):
+                    raise ValueError
+                runs[name] = (begin, end, r)
+            except ODD:
+                bad[str(name)] = f"run {name!r} has no proven time"
+    hold += bad.values()
+    return {n: v for n, v in runs.items() if n not in bad}
+
+
+def _listed(look):
+    """The runs of a look that can be read at all. That others cannot is said elsewhere (``_readable``, ``joined``)."""
+    runs = look.get("runs")
+    return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+
+
+def _spans(runs, used, until, hold):
+    """(sure, most): what is proven of each run, and the most that it can have been. They differ only for a failed run, which never gets an
+    end from Azure: it is over (``over``, the rule of the rollout), but when? Not after its time limit, and not after the first list that
+    shows it as failed."""
+    newest = {r["name"]: r for r in _listed(used[-1]) if r.get("name") in runs}
+    latest = max([until, *(runs[n][0] for n in newest)])
+    sure, most = [], []
+    for n, (begin, end, r) in runs.items():
+        least = end
+        if end is None and n in newest and r.get("status") in AT_WORK:        # it is at work until now: money, and beside every other one
+            least = end = latest
+            if until - begin > timedelta(seconds=2 * RUN_SECONDS):
+                hold.append("a run has no proven end")
+        elif end is None and r.get("status") == "Failed" and r.get("over") is True:
+            failed = []
+            for x in used:
+                if any(q.get("name") == n and q.get("status") == "Failed" for q in _listed(x)):
+                    try:
+                        failed.append(_at(x["seen"]))
+                    except ODD:
+                        hold.append("a look does not say when its list had been read")
+            # a look that still showed it at work proves that it was there until then
+            least = max([begin, *(_at(x["at"]) for x in used if any(q.get("name") == n and q.get("status") in AT_WORK for q in _listed(x)))])
+            end = max(least, min([begin + timedelta(seconds=RUN_SECONDS), *failed]))
+        elif end is None:
+            hold.append("a run has no proven end")
+            continue
+        for out, e in ((sure, least), (most, end)):
+            out.append({"name": n, "start": begin.isoformat(), "end": e.isoformat()})
+    return sure, most
+
+
+def verdict(looks, now):
+    """{"verdict", "why", "last24h", "days"}; amounts in cents, None: not known whole. First what can be read is judged, because a proven
+    fault stays one whatever else is unknown; then everything that is missing is a HOLD."""
+    hold, back, out = [], [], {"last24h": None, "days": {}, "missed": []}
+    # a look from the future (the PC's clock was wrong once) may not push the last 24 hours away from what the others prove
+    ahead = [x for x in looks if _ahead(x, now)]
+    if ahead:
+        hold.append(f"{len(ahead)} looks are dated in the future")
+    used, near, until = _window([x for x in looks if not _ahead(x, now)], hold)
+    if until is None:
+        return {"verdict": "HOLD", "why": [*hold, "there is no look at the runs"], **out}
+    since, sure, most, first = None, [], [], until - DAY
+    try:
+        sure, most = _spans(_readable(used, hold), used, until, hold)
+        back += [f"{a} and {b} ran at the same time" for a, b in overlaps([r for r in sure if _at(r["end"]) > first])]
+        # two that the newest list shows at work at the same moment: whatever the clocks say
+        at_work = sorted({r["name"] for r in _listed(used[-1]) if r.get("status") in AT_WORK and r.get("end") is None})
+        if len(at_work) > 1 and not back:
+            back.append(f"{at_work[0]} and {at_work[1]} ran at the same time")
+        if not back:
+            hold += [f"{a} failed without an end; whether {b} ran beside it is not known" for a, b in overlaps([r for r in most if _at(r["end"]) > first])]
+    except ODD as exc:
+        hold.append(str(exc) or "the looks cannot be understood")
+    try:
+        since = joined(used)[1]
         if not timedelta(0) <= now - until <= FRESH:
             hold.append(f"the last look is from {until.isoformat()}")
-        day_ago = until - timedelta(days=1)
-        near = [x for x in looks if _at(x["at"]) >= day_ago]
-        newest = max(near, key=lambda x: _at(x["at"]))
-        if len({x["job"] for x in looks}) != 1 or any(x["size"] != SIZE for x in near):
+        newest = near[-1] if near else used[-1]
+        if len({x["job"].lower() for x in used}) != 1 or any(x["size"] != SIZE for x in near):
             hold.append("the looks are not about one job of the size that is counted with")
         if len({x["rest"] for x in near}) != 1:
             hold.append("the job was changed within the last day, and not only its schedule")
         if newest["every"] not in (BEFORE, AFTER) or newest["every"] == AFTER and not (newest["back"]["approved"] is True and newest["back"]["open"] is False):
             hold.append("the way back is not approved for the job as it is, or an earlier attempt is open")
         out["missed"] = missed(near, now)
-        names = {r["name"] for r in runs}
-        unseen = sorted({g for x in looks for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
+        names = {r["name"] for x in looks if isinstance(x, dict) for r in _listed(x) if isinstance(r.get("name"), str)}
+        unseen = sorted({g for x in near for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
         if unseen:
             hold.append(f"{len(unseen)} runs are in the lasting log and in no list, the first {unseen[0]}")
-        # a run at work has cost money until the last look, and was there beside every other one until then. Its end is known only if the
-        # last look itself still shows it at work, and not longer than a run may take
-        last = {r["name"] for x in looks if _at(x["at"]) == until for r in x["runs"]}
-        begun = [r for r in runs if not r.get("end")]
-        if any(r["name"] not in last or r.get("status") not in AT_WORK or not timedelta(0) <= until - _at(r["start"]) <= timedelta(seconds=2 * RUN_SECONDS) for r in begun):
-            hold.append("a run has no proven end")
-        done = [r if r.get("end") else {**r, "end": max(until, _at(r["start"])).isoformat()} for r in runs]
-        back += [f"{a} and {b} ran at the same time" for a, b in overlaps(done)]
-        day = datetime(since.year, since.month, since.day, tzinfo=timezone.utc)
-        while day <= until:
-            end, cents = day + timedelta(days=1), cost(done, day, day + timedelta(days=1))
-            out["days"][day.date().isoformat()] = cents if since < day and end <= until and not hold else None
-            if cents > CEILING_CENTS:
-                back.append(f"{day.date()} cost {cents / 100:.2f} dollars")
-            day = end
-        cents = cost(done, until - timedelta(days=1), until)
-        if cents > CEILING_CENTS:
-            back.append(f"the last 24 hours cost {cents / 100:.2f} dollars")
-        if since >= until - timedelta(days=1):
+        if since >= until - DAY:
             hold.append(f"the runs are known without a gap only since {since.isoformat()}")
-        elif not hold:
-            out["last24h"] = cents
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except ODD as exc:
         hold.append(str(exc) or "the looks cannot be understood")
-    return {"verdict": "BACK" if back else "HOLD" if hold else "OK", "why": back + hold, **out}
+    day = datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
+    parts = [("the last 24 hours", first, until, None)]
+    while day <= until:
+        parts.append((str(day.date()), day, day + DAY, day.date().isoformat()))
+        day += DAY
+    for name, a, b, _ in parts:
+        if cost(sure, a, b) > CEILING_CENTS:
+            back.append(f"{name} cost {cost(sure, a, b) / 100:.2f} dollars")
+        elif cost(most, a, b) > CEILING_CENTS:
+            hold.append(f"{name} may have cost more than ADMIN allowed")
+    for _, a, b, key in parts:
+        if key:
+            out["days"][key] = cost(most, a, b) if not hold and since < a and b <= until else None
+    if not hold:
+        out["last24h"] = cost(most, first, until)
+    return {"verdict": "BACK" if back else "HOLD" if hold else "OK", "why": list(dict.fromkeys(back + hold)), **out}
 
 
 def missed(looks, now):
@@ -223,15 +343,46 @@ def missed(looks, now):
     return [f"no look between {a.isoformat()} and {b.isoformat()}" for a, b in zip(at, at[1:]) if b - a > FRESH]
 
 
-def ready(looks, now):
-    """Everything that is missing before the job may look every minute: a whole day, watched without a gap, and OK."""
+def ready(looks, now, start=None):
+    """Everything that is missing before the job may look every minute: a whole day, watched without a gap, and OK. ``start``: the job as
+    it is in the sealed plan (``--start``). The looks must be about exactly this job in exactly this state, and the way back from it must
+    be approved already, with no attempt open. Without ``start`` the answer is never good."""
     got = verdict(looks, now)
-    near = [x for x in looks if now - timedelta(days=1) <= _at(x["at"]) <= now] if got["verdict"] == "OK" else []
-    return got["why"] or got["missed"] or ([] if len(near) >= LOOKS_A_DAY else [f"only {len(near)} looks in the last 24 hours, not {LOOKS_A_DAY}"])
+    bad = got["why"] or got["missed"]
+    if bad:
+        return bad
+    near = sorted((x for x in looks if now - DAY <= _at(x["at"]) <= now), key=lambda x: _at(x["at"]))
+    times = {_at(x["at"]) for x in near}
+    if len(times) < LOOKS_A_DAY:
+        bad.append(f"only {len(times)} looks in the last 24 hours, not {LOOKS_A_DAY}")
+    if not near or _at(near[0]["at"]) > now - DAY + FRESH:
+        return [*bad, "the looks do not reach back over a whole day"]
+    last, job = near[-1], start if isinstance(start, dict) else {}
+    try:
+        if not isinstance(job.get("id"), str) or not isinstance(job.get("face"), str) or last["job"].lower() != job["id"].lower() or last["face"] != job["face"]:
+            bad.append("the looks are not about the voice job as it is in the sealed start")
+        if last["every"] != BEFORE:
+            bad.append(f"the job does not look every {BEFORE} seconds now")
+        if last["back"]["approved"] is not True or last["back"]["open"] is not False:
+            bad.append("the way back is not approved yet, or an earlier attempt is open")
+    except ODD:
+        bad.append("the newest look is not whole")
+    return bad
 
 
 def read_looks(folder):
-    return [json.loads(p.read_text(encoding="utf-8-sig")) for p in sorted(Path(folder).glob("look-*.json"))]
+    """Every look in the folder. Of a file that cannot be read, only the time in its name is known: it counts as a broken look of then."""
+    out = []
+    for p in sorted(Path(folder).glob("look-*.json")):
+        try:
+            x = json.loads(p.read_text(encoding="utf-8-sig"))
+            if not isinstance(x, dict):
+                raise ValueError
+        except ValueError:
+            t = re.fullmatch(r"look-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)(\d{3})Z\.json", p.name)
+            x = {"at": "{}-{}-{}T{}:{}:{}.{}Z".format(*t.groups()) if t else None}
+        out.append(x)
+    return out
 
 
 def main(argv, now=None):
@@ -249,7 +400,7 @@ def main(argv, now=None):
     if argv[0] == "watch":
         try:
             looks = read_looks(argv[1])
-        except (OSError, ValueError):
+        except OSError:
             looks = [None]
         got = verdict(looks, now or datetime.now(timezone.utc))
         print(json.dumps(got, indent=1))

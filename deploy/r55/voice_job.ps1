@@ -55,25 +55,34 @@ $code = & $engine {
         if ($every -notin 60, 300) { Stop-Rollout "it looks every $every s; this is only for 60 and 300" }
         $part = $script:S.plan.parts.voice; $path = Get-Path $part; $was = Get-Face $doc; $was.configuration.eventTriggerConfig.scale.pollingInterval = [long]60; $want = Copy-Doc $was; $want.configuration.eventTriggerConfig.scale.pollingInterval = [long]300; $after = Get-Sha (Canon $want)
         $body = [ordered]@{ properties = [ordered]@{ configuration = [ordered]@{ eventTriggerConfig = $want.configuration.eventTriggerConfig } } }
-        $tries = @(Get-ChildItem -LiteralPath $script:S.notes -Filter 'ask-*.json' | Sort-Object Name | ForEach-Object { $t = [IO.File]::ReadAllText($_.FullName); $a = Read-Json $t; if ((Get-Field $a 'step') -ceq 'voice-job-back' -and $a.path -ceq $path) { , @($_.FullName, $a, $t) } })
+        # Azure does not care about capitals in these names, so an attempt is found and counted however they were typed
+        $tries = @(Get-ChildItem -LiteralPath $script:S.notes -Filter 'ask-*.json' | Sort-Object Name | ForEach-Object { $t = [IO.File]::ReadAllText($_.FullName); $a = Read-Json $t; if ((Get-Field $a 'step') -ceq 'voice-job-back' -and $a.path -ieq $path) { , @($_.FullName, $a, $t) } })
         $open = @($tries | Where-Object { -not (Test-Path -LiteralPath ($_[0] -replace 'ask-(\d+\.json)$', 'run-$1')) })
         foreach ($t in $tries) { $script:S.asked[$t[1].number] = @{ file = $t[0]; ask = $t[1]; closed = $null } }
-        $sha = Get-Sha (Canon ([ordered]@{ job = $path; from = (Get-Sha (Canon $was)); body = $body; attempt = $tries.Count + 1 }))
+        $sha = Get-Sha (Canon ([ordered]@{ job = $path.ToLowerInvariant(); from = (Get-Sha (Canon $was)); body = $body; attempt = $tries.Count + 1 }))
         if ($Look) {
             # the log first, then the list: a run that starts in between is in the list and not missing from it
             $at = Now; $rows = Read-Lasting 'the lasting log' "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(26h) | where ContainerGroupName_s startswith '$Job-' | summarize by g=ContainerGroupName_s" @('g')
             $logged = @($rows | ForEach-Object { [string]$_[0] } | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive)
-            $runs = @((Read-AllRuns 'voice' -Repair).PSBase.Values | ForEach-Object { [ordered]@{ name = $_.name; status = $_.status; start = $_.start; end = $_.end } })
+            $all = Read-AllRuns 'voice' -Repair; $seen = Now       # a run that is at work in this list was there at least until the list was read, not only until ``at``
+            # ``over``: a failed run, which Azure never gives an end. The rule is that of ``Confirm-OldRuns`` in the engine: older than twice
+            # its limit, and no copy of it is left
+            $over = { param($x) $a = When $x.start; if ($x.status -cne 'Failed' -or $null -ne $x.end -or $null -eq $a -or ((Now) - $a).TotalSeconds -lt [math]::Max(900, 2 * $l)) { return $false }
+                $r = (Read-Azure ([ordered]@{ "copies of $($x.name)" = @('containerapp', 'job', 'replica', 'list', '-g', $Group, '-n', $Job, '--execution', $x.name, '--subscription', $Subscription) })).PSBase.Values | Select-Object -First 1
+                return -not @($r | Where-Object { $_ }).Count }
+            $runs = @($all.PSBase.Values | ForEach-Object { $o = [ordered]@{ name = $_.name; status = $_.status; start = $_.start; end = $_.end }; if (& $over $_) { $o.over = $true }; $o })
             $c = $was.configuration; $box = @($was.template.containers)[0]; $rest = Copy-Doc $was; $rest.configuration.eventTriggerConfig.scale.Remove('pollingInterval')
             if ((Get-FaceSha (Read-Parts @('voice')).voice) -cne (Get-FaceSha $doc)) { Stop-Rollout 'the job changed during this look' }
             $size = [ordered]@{ cpu = (Get-Field $box 'resources.cpu'); memory = (Get-Field $box 'resources.memory'); limit = (Get-Field $c 'replicaTimeout'); retries = (Get-Field $c 'replicaRetryLimit'); at_once = (Get-Field $c 'eventTriggerConfig.parallelism'); copies = (Get-Field $c 'eventTriggerConfig.replicaCompletionCount'); containers = @($was.template.containers).Count }
             $file = Join-Path $Folder "look-$($at.ToString('yyyyMMddTHHmmssfffZ')).json"; $h = [IO.File]::Open($file, 'CreateNew', 'Write', 'None')
-            try { $b = [Text.Encoding]::UTF8.GetBytes((Canon ([ordered]@{ at = (Stamp $at); job = $path; every = $every; rest = (Get-Sha (Canon $rest)); size = $size; runs = $runs; logged = $logged; back = [ordered]@{ sha256 = $sha; approved = ($Approved -ceq $sha); open = [bool]$open.Count } }))); $h.Write($b, 0, $b.Length); $h.Flush($true) } finally { $h.Dispose() }
+            try { $b = [Text.Encoding]::UTF8.GetBytes((Canon ([ordered]@{ at = (Stamp $at); seen = (Stamp $seen); job = $path; every = $every; face = (Get-FaceSha $doc); rest = (Get-Sha (Canon $rest)); size = $size; runs = $runs; logged = $logged; back = [ordered]@{ sha256 = $sha; approved = ($Approved -ceq $sha); open = [bool]$open.Count } }))); $h.Write($b, 0, $b.Length); $h.Flush($true) } finally { $h.Dispose() }
             Say "  looks every $every s; $($runs.Count) runs known, $($logged.Count) in the log of the last 26 hours; way back $sha$(if ($Approved -ceq $sha) { ', approved' } else { ', NOT approved' })"; return 0
         }
         $state = [string](Get-Field $doc 'properties.provisioningState'); $now = Get-FaceSha $doc
         foreach ($t in $open) {
-            $f, $a, $text = $t; if ($now -ceq $a.after) { Close-Note $f ([ordered]@{ done = $true }); Say "  the attempt of $($a.asked) arrived"; continue }
+            $f, $a, $text = $t
+            if ($now -ceq $a.after -and $state -cne 'Succeeded') { Stop-Rollout "the attempt of $($a.asked) is there, but Azure says $(if ($state) { $state } else { 'nothing about its state' }). It counts as open until Azure says Succeeded; nothing is sent" }
+            if ($now -ceq $a.after) { Close-Note $f ([ordered]@{ done = $true }); Say "  the attempt of $($a.asked) arrived"; continue }
             $no = Get-Refusal $a; $d = $(if ($no) { $null } else { Get-Evidence $script:S.asked[$a.number] $Evidence })
             if ($no) { Close-Note $f ([ordered]@{ refused = $no }); Say "  Azure's own log says that the attempt of $($a.asked) was refused ($no)" }
             elseif ($d) {
@@ -86,6 +95,9 @@ $code = & $engine {
         if (-not $Approved) { return 0 }
         if ($Approved -cne $sha) { Stop-Rollout 'this is not the approved change, or its one attempt was used; the job or the number of attempts is not as it was then' }
         $number = [guid]::NewGuid().ToString(); $note = Add-Note ([ordered]@{ asked = (Stamp (Now)); plan = $sha; step = 'voice-job-back'; part = 'voice'; number = $number; path = $path; does = 'microsoft.app/jobs/write'; from = $now; after = $after })
+        # the job once more, right before sending: what was read before the older attempts were looked at can be old
+        try { $last = (Read-Parts @('voice')).voice; $same = (Get-FaceSha $last) -ceq $now -and [string](Get-Field $last 'properties.provisioningState') -ceq 'Succeeded' } catch { Close-Note $note ([ordered]@{ withdrawn = $true }); throw }
+        if (-not $same) { Close-Note $note ([ordered]@{ withdrawn = $true }); Stop-Rollout 'the job changed while this was prepared. Nothing was sent. Another attempt needs a new approval' }
         $r = Send-Azure 'patch' $path $body 'back' $number
         if (Get-Field $r 'refused') { Stop-Rollout "Azure said no to the change ($($r.error)). What counts is its own log; the next -Back asks it. Another attempt needs a new approval" }
         if ($r.Contains('failed')) { Say "  Azure's answer: $($r.error). Nothing is sent again; looking what became of it" }
