@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import * as f from '../src/filmVersions.mjs'
 import { placedLogo, shownPart, treatPixels } from '../src/logoLook.mjs'
@@ -86,4 +87,13 @@ test('a part is shown only when the server says plainly that it is on', async ()
   assert.deepEqual(on({}), [false, false, false, false])
   assert.deepEqual(on({ work: 'true', amounts: 1, keys: null }), [false, false, false, false])
   for (const [i, k] of ['segments', 'work', 'amounts', 'keys'].entries()) assert.deepEqual(on({ [k]: true }), [0, 1, 2, 3].map(n => n === i))
+})
+
+test('Studio, the release notes and the scripts name the same two folders that must stay on ADMIN\'s PC', () => {
+  const read = p => readFileSync(new URL(p, import.meta.url), 'utf8')
+  const page = read('../src/FilesOnPc.tsx'), notes = read('../../docs/release-5.5.0.md'), pages = read('../src/StudioPages.tsx')
+  for (const [folder, script] of [['.r55-rollout', '../../deploy/r55/Rollout.psm1'], ['.r55-voice-back', '../../deploy/r55/voice_job.ps1']]) {
+    assert.ok(page.includes(`'${folder}'`) && notes.includes(`\`${folder}\``) && read(script).includes(`'${folder}'`), folder)
+  }
+  assert.ok(page.includes('Never delete') && notes.includes('Never delete') && /page === 'money'[\s\S]{0,900}<FilesOnPc \/>/.test(pages))
 })

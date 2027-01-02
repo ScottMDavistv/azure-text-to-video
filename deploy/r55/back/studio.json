@@ -1,6 +1,7 @@
 {
  "name": "studio-back",
  "release": "5.5.0, way back of Studio after the first one-file video or HD voice: the prepared 5.4.4 that reads them",
+ "held_for": "the real build of Studio's way back: its digest then goes into `forms`, and this line goes away (back/README.md)",
  "after": {
   "1-mp4": [
    "studio",
@@ -76,6 +77,10 @@
    "name": "job-r184-lane-long",
    "image_now": "@@RENDER_IS@@"
   }
+ },
+ "forms": {
+  "STUDIO_BACK_IMAGE": "acrv437adb5497afca\\.azurecr\\.io/v43/bc54864a6f2a/studio@sha256:not-built-yet",
+  "PAGE_SHA256": "fec864c688628583b4f564e3ec3d07d27194ff85709b9b8e9c6207c3e3e54316"
  },
  "probes": {
   "ledger": {
@@ -166,6 +171,14 @@
   }
  },
  "off_at_start": {},
+ "way_back": {
+  "build": "back/studio-build.json",
+  "needed_by": [
+   "back-studio"
+  ],
+  "image": "@@STUDIO_BACK_IMAGE@@",
+  "page": "@@PAGE_SHA256@@"
+ },
  "stages": [
   {
    "name": "no new video with all languages in one file: the API first, then the voice job",

@@ -248,3 +248,58 @@ def test_3_a_failed_run_without_an_end_is_over_by_the_rollouts_own_rule_or_hold_
         over = {"start": iso(minutes=over["start"])}
     v.edit(lambda x: x["parts"][NAME]["runs"].append(a_run(NAME, 3, status="Failed", **{"start": iso(hours=1), **over})))
     assert v.look() == code and ('"verdict": "OK"' if code == 0 else '"verdict": "HOLD"') in v.said, v.said
+
+
+# ------------------------------------------------------------------ WorkSpace, V12b round 5, HIGH 2: what is missing or damaged restores no approval
+def used_up(v):
+    """One attempt that Azure refused, and that is closed. Its approval."""
+    key = sha(v)
+    v.fault("--method patch", "refuse", error="ERROR: connection was reset", logged="Conflict")
+    assert again(v, "-Approved", key) == 2 and again(v, "-Approved", key) == 2 and "was refused (Conflict)" in v.said and patches(v) == 1 and open_notes(v) == [], v.said
+    return key
+
+
+def test_an_intact_closure_needs_a_new_approval(v):
+    key = used_up(v)
+    assert again(v, "-Approved", key) == 2 and "its one attempt was used" in v.said and patches(v) == 1
+    assert again(v, "-Approved", sha(v)) == 0 and patches(v) == 2 and v.every() == 300
+
+
+@pytest.mark.parametrize("gone", ["note", "chain", "both words of it", "note changed", "chain changed", "all notes", "the whole chain"])
+def test_a_missing_or_changed_attempt_sends_nothing_whatever_is_approved(v, gone):
+    key = used_up(v)
+    notes, chain = v.tmp / ".r55-rollout/notes", v.tmp / ".r55-voice-back"
+    ask, = notes.glob("ask-*.json")
+    link, = chain.glob("attempt-*.json")
+    if gone in ("note", "both words of it", "all notes"):
+        ask.unlink()
+    if gone in ("both words of it", "all notes"):
+        for f in notes.glob("run-*.json"):
+            f.unlink()
+    if gone == "note changed":
+        ask.write_text(ask.read_text().replace("voice-job-back", "voice-job-b"))
+    if gone in ("chain", "the whole chain"):
+        link.unlink()
+    if gone == "chain changed":
+        link.write_text(link.read_text()[:-20])
+    for args in (("-Approved", key), ("-Approved", "0" * 64), ()):
+        assert again(v, *args) == 2 and "not whole" in v.said and patches(v) == 1 and v.every() == 60, v.said
+    assert v.look("-Approved", key) == 2 and "HOLD" in v.said and patches(v) == 1
+
+
+@pytest.mark.parametrize("damage", [lambda t, d: "", lambda t, d: t[:-9], lambda t, d: json.dumps({**d, "number": "another"}), lambda t, d: json.dumps({k: x for k, x in d.items() if k != "refused"}), lambda t, d: json.dumps({**d, "at": "2020-01-01T00:00:00.000Z"}), lambda t, d: json.dumps({**d, "done": True})],
+                         ids=["empty", "cut off", "another attempt", "no word", "older than the question", "two words"])
+def test_a_damaged_closure_counts_as_open_and_sends_nothing(v, damage):
+    key = used_up(v)
+    run, = (v.tmp / ".r55-rollout/notes").glob("run-*.json")
+    run.write_text(damage(run.read_text(), json.loads(run.read_text())))
+    v.edit(lambda x: [x.pop(k, None) for k in ("activity",)])
+    assert v.look("-Approved", key) == 2 and "HOLD" in v.said
+    assert again(v, "-Approved", key) == 2 and patches(v) == 1 and v.every() == 60, v.said
+
+
+def test_a_gap_in_the_notes_is_seen_before_anything_is_written(v):
+    key = sha(v)
+    notes = v.tmp / ".r55-rollout/notes"
+    (notes / "ask-0002.json").write_text(json.dumps({"step": "another", "number": "n", "asked": iso(hours=1)}))
+    assert again(v, "-Approved", key) == 2 and "not whole" in v.said and patches(v) == 0 and not list((v.tmp / ".r55-voice-back").glob("*")), v.said

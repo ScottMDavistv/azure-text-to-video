@@ -613,3 +613,63 @@ def test_6_a_broken_look_in_between_hides_no_proven_fault(broken):
         next(x for x in looks if x["at"] == over.isoformat()).update(broken)
         got = vs.verdict(looks, END)
         assert got["verdict"] == "BACK" and "a and b ran at the same time" in got["why"], (over, got)
+
+
+def test_only_a_counted_run_of_this_job_answers_a_name_in_the_lasting_log():
+    """WorkSpace, V12b round 5, HIGH 1: a look from before the chain, or at another job, says nothing about a run that the log names."""
+    def judge(*older, run=()):
+        return vs.verdict([*older, look(END, [EARLY, *run], logged=["hidden-x1"])], END)
+    hidden = r("hidden", END - timedelta(hours=3))
+    assert judge(run=[hidden])["verdict"] == "OK"
+    for older in ([look(END - timedelta(days=5), [EARLY, hidden], logged=[])] + [look(END - timedelta(days=2), [EARLY], logged=[])], [look(END - timedelta(hours=1), [EARLY, hidden], logged=[], job="/another/job")], []):
+        got = judge(*older)
+        assert got["verdict"] == "HOLD" and (any("in the lasting log and in no list" in w for w in got["why"]) or older[-1:] and older[-1]["job"] != "/the/job"), got
+    assert judge(run=[{**hidden, "start": "yesterday"}])["verdict"] == "HOLD"                      # listed, but nobody knows when it ran
+
+
+@pytest.mark.parametrize("an_hour", [1, 3, 4, 10])
+def test_a_busy_healthy_job_is_ok_although_azures_list_ends_after_a_hundred_runs(an_hour):
+    """Four days of looks. The oldest judged look names runs in its log that only looks from before the chain have seen."""
+    runs = [r(f"n{i:05d}", END - timedelta(hours=96) + timedelta(minutes=60 / an_hour) * i) for i in range(96 * an_hour)]
+    runs = [x for x in runs if x["end"] <= END.isoformat()]
+    looks = []
+    for h in range(0, 193):
+        at = END - timedelta(minutes=30 * (192 - h))
+        there = [x for x in runs if x["end"] <= at.isoformat()][-100:]
+        if there:
+            looks.append(look(at, there, logged=[x["name"] + "-x1" for x in runs if (at - timedelta(hours=26)).isoformat() <= x["start"] <= at.isoformat() and x["end"] <= at.isoformat()]))
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == "OK", got["why"]
+    if an_hour == 10:                                                                    # the same older look no longer counts if the run reached into the judged day, or is about another job
+        name = next(n for n in looks[-48]["logged"] if all(n[:-3] != x["name"] for y in looks[-49:] for x in y["runs"]))
+        for y in looks:
+            y["runs"] = [x for x in y["runs"] if x["name"] != name[:-3]]
+        assert vs.verdict(looks, END)["verdict"] == "HOLD"
+
+
+@pytest.mark.parametrize("shown,good", [(25, True), (23, False), (None, False)], ids=["over in a list before the judged day", "over only in a later list", "never shown as over"])
+def test_a_failed_run_without_an_end_answers_the_log_only_if_a_list_proves_it_was_over_before_the_judged_day(shown, good):
+    """WorkSpace, V12b round 6: its start and a time limit prove nothing about when it ended."""
+    first = END - vs.DAY
+    failed = {"name": "failed", "status": "Failed", "start": (first - timedelta(hours=3)).isoformat(), "end": None}
+    looks = [look(END - timedelta(hours=27), [EARLY, {**failed, "status": "Running"}], logged=[])]
+    if shown:
+        looks.append(look(END - timedelta(hours=shown), [EARLY, {**failed, "over": True}] if shown == 25 else [EARLY], logged=[]))
+        if shown == 23:                                                                    # an older look saw it fail, but not yet that it was over
+            looks.insert(1, look(END - timedelta(hours=26), [EARLY, {**failed}], logged=[]))
+    looks += [look(END - timedelta(hours=24, minutes=30), [EARLY], logged=[]), look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])]
+    got = vs.verdict(looks, END)
+    assert any("in the lasting log and in no list" in w for w in got["why"]) is not good, got
+
+
+def test_a_failed_run_that_was_seen_over_only_inside_the_judged_day_is_not_taken_as_over_before_it():
+    """Its start and the limit of 900 seconds lie before the judged day, but the list that showed it as over was read inside that day."""
+    first = END - vs.DAY
+    ago = lambda m: (first - timedelta(minutes=m)).isoformat()  # noqa: E731
+    failed = {"name": "failed", "status": "Failed", "start": ago(40), "end": None, "over": True}
+    looks = [look(first - timedelta(minutes=2), [EARLY, failed], logged=[], seen=ago(-5)), look(first - timedelta(minutes=1), [EARLY], logged=[], seen=ago(-6)),
+             look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])]
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == "HOLD" and any("in the lasting log and in no list" in w for w in got["why"]), got
+    looks[0]["seen"] = ago(1)                                                              # the same list, read before the judged day
+    assert vs.verdict(looks, END)["verdict"] == "OK"

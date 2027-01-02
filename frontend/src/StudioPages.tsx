@@ -12,6 +12,7 @@ import { createApprovals, createAutoDownload, createDescriptions, createPlayer, 
 import { MoneyReading, WorkReading } from './moneyReading'
 import { createReading, type ReadingView } from './filmWork.mjs'
 import type { FilmsApi, LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
+import { FilesOnPc } from './FilesOnPc'
 import { StudioServices } from './StudioServices'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { StudioLogo } from './StudioLogo'
@@ -283,7 +284,7 @@ export function StudioPages(parts: StudioExtras & {
     </>
   } else if (page === 'clips') body = parts.segments ? <StudioSegments api={parts.segments} nameOf={nameOf} saveFile={saveFile} /> : null
   else if (page === 'money') body = <>{readLedger && stopLedger && services && <StudioServices readLedger={readLedger} stopLedger={stopLedger} services={services} builds={buildView?.builds ?? null} openSetup={openSetup} changed={parts.onRefresh} />}
-    <section className="studio-card">{parts.moneyPanel ?? <p>Reading…</p>}</section>{readKey && <KeyCard read={readKey} openSetup={openSetup} />}</>
+    <section className="studio-card">{parts.moneyPanel ?? <p>Reading…</p>}</section>{readKey && <KeyCard read={readKey} openSetup={openSetup} />}<FilesOnPc /></>
   else if (!picked) body = nothing
   else if (page === 'watch') body = <>{picker}<Watch key={picked.id} checks={safety ? checks : null} checkAgain={id => checking.current?.again(id)} title={nameOf(picked.id, picked.at)} about={names.get(picked.id)?.about ?? ''} id={picked.id} at={picked.at} build={picked.build} versions={mine}
     problem={versions.problem} player={player} canPlay={canDownload} saving={saving} films={films} off={versions.off === true} canRedo={!!picked.build && picked.build.film.length > 1} go={go}

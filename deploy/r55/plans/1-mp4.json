@@ -273,6 +273,15 @@
    "LEDGER_KEY_VERSIONS"
   ]
  },
+ "way_back": {
+  "build": "back/studio-build.json",
+  "needed_by": [
+   "voice-switches",
+   "api-switches"
+  ],
+  "image": "@@STUDIO_BACK_IMAGE@@",
+  "page": "@@STUDIO_BACK_PAGE@@"
+ },
  "stages": [
   {
    "name": "programs that understand the old and the new, every switch off",
