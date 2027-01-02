@@ -1822,3 +1822,23 @@ def test_round_8_in_one_call_stage_2_changes_nothing_before_the_reports_of_stage
     assert json.loads(sorted(w.folder.glob("cp-*.json"))[-1].read_text())["step"] == "api-old-off"                       # stage 1 is done, and stage 2 never began
     w.edit(lambda x: x.pop("lasting"))
     assert w.go_on() == 0 and w.changes == ALL and not list(w.folder.glob("twice-job-reader-h0101.json")), w.said
+
+
+def test_round_8_what_a_look_at_the_finished_stage_found_is_confirmed_before_going_on(w):
+    """The look is no part of the rollout and spoils nothing, but its contradiction still holds the next change."""
+    last_look_open(w)
+    last = w.receipt["last_checkpoint"]
+    assert w.go_on("-Settle") == 0, w.said
+    was, one = sealable(w), f"job-reader-h{w.load()['n'] + 1:04d}"
+    w.edit(lambda x: x.update(lasting={one: [f'R55CHECK {{"pass": false, "run": "{one}"}}']}))
+    assert w.run("-CheckOnly") == 2 and f"something else about run {one}" in w.receipt["why"], w.receipt["why"]
+    assert w.run("-Continue", last) == 2 and f"something else about run {one}" in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+    assert sealable(w) == was
+    w.edit(lambda x: x.pop("lasting"))
+    assert w.run("-Continue", last) == 0 and w.changes == ALL and not list(w.folder.glob("look-*/twice-*.json")), w.said
+
+
+def test_round_8_in_one_call_the_ledger_is_read_again_after_the_reports_of_stage_1(w):
+    assert w.run() == 0, w.said
+    after = w.said.split("Stage 2: the rest")[1]
+    assert after.index("reports are the same") < after.index("the ledger was read") < after.index("  reader: sent to"), after[:1500]
