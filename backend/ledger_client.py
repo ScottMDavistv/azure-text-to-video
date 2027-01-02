@@ -106,6 +106,7 @@ ARG_TYPES = {
                           and all(_str(k) and _nano(x) for k, x in v.items())),
     "evidence_rows": lambda v: (type(v) is list and 1 <= len(v) <= LIMITS["maxEvidenceRows"]
                                 and all(type(r) is dict for r in v)),
+    "coverage_facts": lambda v: type(v) is list and len(v) <= 90 and all(type(f) is list for f in v),
     "payload_b64": lambda v: type(v) is str and 1 <= len(v) <= 200_000,
     "sha256": lambda v: type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None,
     "object": lambda v: type(v) is dict,

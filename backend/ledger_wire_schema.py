@@ -2,7 +2,7 @@
 
 One small type language, used for v3 results and reads:
   str (1..maxStr chars, or any length for URLs/keys up to 2048), str? (null allowed), int (0..maxNano),
-  bool, true, sha256 (64 lowercase hex), iso (ISO-8601 with offset), object, list[str], any,
+  bool, true, sha256 (64 lowercase hex), iso (ISO-8601 with offset), object, list[str], list[object], any,
   enum:a|b|c.
 A value must carry exactly the declared fields (no extras); a field may be absent only where the
 contract marks it optional (``challenge`` attestation fields appear once attested).
@@ -48,6 +48,8 @@ def type_ok(tok, v):
         return type(v) is dict
     if tok == "list[str]":
         return type(v) is list and all(type(x) is str and x for x in v)
+    if tok == "list[object]":
+        return type(v) is list and all(type(x) is dict for x in v)
     if tok.startswith("enum:"):
         return type(v) is str and v in tok[5:].split("|")
     raise ValueError("unknown wire type " + tok)
