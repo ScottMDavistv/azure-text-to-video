@@ -1095,6 +1095,8 @@ class DurableOwnerGateway(OwnerGateway):
         if route.name in versions.NAMES | segments.NAMES:
             try:
                 answer = (versions if route.name in versions.NAMES else segments).read(route.name, await asyncio.to_thread(_response_object, response))
+                if route.name == "lv-version-list":
+                    answer = versions.only_open(answer, {k for k, on in (("segments", self.segments), ("work", self.work_ids), ("amounts", self.money_apart), ("keys", self.fal_keys)) if on})
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Video versions unavailable.")
                 return route.name, 502, "upstream-unexpected"

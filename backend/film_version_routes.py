@@ -735,6 +735,14 @@ async def start_services(project_id: UUID, request: Request):
     return await _switch(project_id, request, lambda store, pid: store.start(pid))
 
 
+def _shown_when_on():
+    """5.5 (R242, R188, R205): Studio shows "All approved jobs", the amounts of each shot and the Fal keys page only when this says so."""
+    import fal_key_routes
+    import find_work                                            # it reads this module too
+    import long_video_money
+    return {"work": find_work.on, "amounts": long_video_money.on, "keys": fal_key_routes.keys_on}
+
+
 @router.get("/{project_id}/film-versions")
 async def list_versions(project_id: UUID, request: Request):
     limits = _on(project_id)
@@ -745,6 +753,7 @@ async def list_versions(project_id: UUID, request: Request):
         out = {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner) if v["kind"] != "check"], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
         out |= {"safety": True} if lv.check_began() is not None else {}
         out |= {"segments": True} if film_segments.on(os.environ) else {}              # 5.5 (R220): Studio shows the page "Saved clips"
+        out |= {k: True for k, on in _shown_when_on().items() if on(os.environ)}
         return out | ({"hd_voices": {c: list(names) for c, names in voice.HD.items()}} if hd_on(limits) else {}) | ({"tones": {c: tones_on() for c in sorted(voice.TONED)}} if hd_on(limits) and tones_on() else {}) | ({"one_file": True} if one_file_on() else {}) \
             | ({"prices": {"film": fv.MAX_RUNS["film"] * limits.run}} if os.environ.get("STUDIO_FILM_PRICES") == "1" else {})     # 5.5 (R241): an estimate for the page; only a preview can be approved
     return JSONResponse(await _run(read), headers=_NO_STORE)
