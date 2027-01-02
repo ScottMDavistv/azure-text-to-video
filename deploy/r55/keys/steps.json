@@ -1,4 +1,17 @@
 {
+ "name": "keys",
+ "after": {
+  "1-mp4": [
+   "api-old-off",
+   "studio"
+  ],
+  "2-ledger-and-jobs": [
+   "writer",
+   "reader",
+   "clip",
+   "render"
+  ]
+ },
  "parts": {
   "key-service": {
    "kind": "containerApps",
