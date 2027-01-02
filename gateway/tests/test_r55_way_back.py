@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve()
 ANSWERS = json.loads((HERE.parent / "fixtures/r55-versions.json").read_text(encoding="utf-8"))
 READS = {k: v for k, v in ANSWERS.items() if v[0] not in ("lv-version-file", "lv-version-preview")}
 FILES = {k: v for k, v in ANSWERS.items() if v[0] == "lv-version-file"}
-EXTRA = {"hd_voices", "one_file", "prices", "tones"}
+EXTRA = {"hd_voices", "one_file", "prices", "tones", "segments", "work", "amounts", "keys"}
 LIST = ANSWERS["mixed"][2]
 BY = {v["version_id"][-1]: v for v in LIST["versions"]}
 

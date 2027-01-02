@@ -265,7 +265,7 @@ def receipt(name, d, sent):
 
 
 # 5.5: what its API offers beside the list while its switches are on. This Studio offers none of it, so the page never hears of it
-_OFFERED_LATER = frozenset({"hd_voices", "one_file", "prices", "tones", "safety", "segments"})
+_OFFERED_LATER = frozenset({"hd_voices", "one_file", "prices", "tones", "safety", "segments", "work", "amounts", "keys"})
 
 
 def read(name, d):
