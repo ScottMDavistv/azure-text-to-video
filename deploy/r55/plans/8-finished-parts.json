@@ -286,7 +286,7 @@
    ]
   },
   {
-   "name": "price cards, only if ADMIN wants them: Fal's exact estimate first, then the cards in the ledger",
+   "name": "price cards (ADMIN, January 1, 2027: switch them on): Fal's exact estimate first, then the cards in the ledger",
    "steps": [
     {
      "id": "parts-exact",
