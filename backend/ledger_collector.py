@@ -93,6 +93,56 @@ def batches(rows, size=None, epoch=0, max_bytes=None):
     return out
 
 
+def cover(client, reads, *, now, scope, epoch, claim, gen, before_call):
+    """R246: each complete read of one of Fal's lists, in parts. Returns [[feed, kind, how it ended]]. The same part is sent
+    again only after an unclear answer; the writer answers a part it already has without writing. A list that could not be read is told
+    first, and one that the writer did not take right away: that it is open has to be on record. If even that cannot be written, this run must
+    not end as a good one; its evidence of money is already published, and without its last row nothing new is allowed."""
+    from fal_capacity_ledger import COVERAGE_PART, coverage_digest
+    ended = []
+
+    def failed(feed, start, end, kind):
+        read = {"feed": feed, "kind": kind, "start": start.isoformat(), "end": end.isoformat(), "part": 1, "parts": 1, "digest": coverage_digest([]), "scope": scope}
+        for _ in range(MAX_TRIES_PER_BATCH):
+            before_call()
+            o = client.command("record_coverage", {"epoch": epoch, "claim": claim, "gen": gen, "read": read, "facts": []})
+            if o.kind == COMMITTED:
+                return
+            if o.kind == REFUSED:
+                break
+        raise CollectorHalt("coverage failure not recorded", batch_index=None, code=o.code if o.kind == REFUSED else "unconfirmed")
+    for feed, kind, start, end, facts in sorted(reads, key=lambda r: r[1] not in ("failed", "unusable")):
+        if kind in ("failed", "unusable"):
+            failed(feed, start, end, kind)
+            ended.append([feed, "history" if end != now else "recent", "read_failed" if kind == "failed" else "answer_not_usable"])
+            continue
+        size = COVERAGE_PART[feed]
+        chunks = [facts[i:i + size] for i in range(0, len(facts), size)] or [[]]
+        digest, how = coverage_digest(facts), "unconfirmed"
+        for n, chunk in enumerate(chunks, 1):
+            read = {"feed": feed, "kind": kind, "start": start.isoformat(), "end": end.isoformat(), "part": n, "parts": len(chunks), "digest": digest, "scope": scope}
+            for _ in range(MAX_TRIES_PER_BATCH):
+                before_call()                                  # raises if this run no longer owns the claim
+                o = client.command("record_coverage", {"epoch": epoch, "claim": claim, "gen": gen, "read": read, "facts": chunk})
+                if o.kind in (COMMITTED, REFUSED):
+                    break
+            how = o.result["problem"] or o.result["state"] if o.kind == COMMITTED else o.code if o.kind == REFUSED else "unconfirmed"
+            if o.kind != COMMITTED:
+                failed(feed, start, end, "unusable")                # Fal did answer: what it said is not in the ledger
+                break
+        ended.append([feed, "history" if kind == "recent" and end != now else kind, how])
+    return ended
+
+
+def coverage_receipt(client, ended):
+    """Whether THIS run left a complete record: all three lists read up to now, and the writer knows of no problem. A run can
+    end well, with a good balance, without it; whoever switches R246 on waits for this, not for the run's exit code."""
+    got = client.read("coverage")
+    problem = (got.result or {}).get("problem", "no_baseline") if got.kind == COMMITTED else "unconfirmed"
+    live = {feed for feed, kind, how in ended if (kind, how) == ("recent", "complete")}
+    return {"complete": problem is None and live == {"bill", "req", "tag"}, "problem": problem}
+
+
 def publish(client, epoch, rows, *, claim, before_retry=None, size=None, max_bytes=None):
     recorded = 0
     for index, batch in enumerate(batches(list(rows), size, epoch, max_bytes)):   # all split before sending
