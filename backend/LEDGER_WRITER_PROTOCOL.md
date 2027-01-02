@@ -759,8 +759,10 @@ or a run that stopped before anybody knew; `dense`, a piece
 holds more than a run can carry, so the next one is half as long.
 - The reader notes every wanted time before its first call. When a run is cut off, each of them stays `unusable` unless its own outcome
 is known. Only a run that ends before it asked for the first list can still say that nothing came; a killed one cannot.
-- A list that several questions share counts for every wanted time that it holds. If it came only in part, or could not be used, none of
-these times can be `failed`, and one that no read of its own has named is `unusable`.
+- `failed` is said only of a time of which no list of that run, whoever asked for it, brought anything or may have brought anything. It does
+not matter whether the list could be used, in which order the reads came, or how the run ended.
+- A time that no read of its own has named is `unusable` if a list that holds it came only in part, or says something about it that cannot be
+used. A list that was too long came only in its first pages. A time that no read has named is then not reported; the writer still wants it.
 
 ### A contradiction
 Something shown before is missing (`contradicted`), or is different now (`conflict`): also an ended request that is open again, a

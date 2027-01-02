@@ -48,9 +48,10 @@ def test_1_a_piece_that_used_up_the_runs_time_is_open_from_that_run_on(w, monkey
         if hit:
             break
     (feed, lo, hi), = hit
-    assert [k for k in rows(w, f"covhole:{feed}:read_failed:")] and any(p == "read_failed" and a <= lo and hi <= b for p, a, b in gaps(w))
+    word = "answer_not_usable" if w.run.source._coverage_held(feed, L._fact_at(lo), L._fact_at(hi)) else "read_failed"      # another list of that run may have held this time
+    assert [k for k in rows(w, f"covhole:{feed}:{word}:")] and any(p == word and a <= lo and hi <= b for p, a, b in gaps(w))
     assert w.problem() == "answer_not_usable" and usable(w) == (False, False)      # the lists that Fal did answer in this run were thrown away with it
-    assert {k for k, _, _ in gaps(w)} == {"read_failed", "answer_not_usable"}
+    assert {k for k, _, _ in gaps(w)} == {word, "answer_not_usable"}
     w.caught_up(20)                                                    # and it is closed by reading exactly that time
     w.minutes()
     assert usable(w) == (True, True) and not gaps(w)
@@ -133,7 +134,7 @@ def test_1_until_it_is_written_no_later_run_counts_as_good(w, monkeypatch):
     started(w)
     hit = too_late(w, monkeypatch)
     real = ledger_client.LedgerClient.command
-    monkeypatch.setattr(ledger_client.LedgerClient, "command", lambda self, name, args=None, **kw: Outcome("unknown") if name == "record_coverage" and args["read"]["kind"] == "failed" else real(self, name, args, **kw))
+    monkeypatch.setattr(ledger_client.LedgerClient, "command", lambda self, name, args=None, **kw: Outcome("unknown") if name == "record_coverage" and args["read"]["kind"] in ("failed", "unusable") else real(self, name, args, **kw))
     for _ in range(30):
         w.minutes(ok=False)
         if hit:
@@ -143,7 +144,7 @@ def test_1_until_it_is_written_no_later_run_counts_as_good(w, monkeypatch):
         assert got["halted"] == "coverage failure not recorded" and w.problem() is not None and usable(w)[0] is False
     monkeypatch.setattr(ledger_client.LedgerClient, "command", real)
     w.minutes()
-    assert rows(w, f"covhole:{hit[0][0]}:read_failed:")
+    assert rows(w, f"covhole:{hit[0][0]}:")
 
 
 def test_1_the_state_row_is_as_before_while_it_is_off(w):
@@ -544,13 +545,13 @@ def test_b_what_the_reader_says_about_an_answer(w):
     w.minutes(2)
     source, now = w.run.source, w.clock()
     source.reader.begin(None)
-    source._tick_now, source._feeds = now, {}
+    source._tick_now, source._feeds, source._coverage_came = now, {}, []
     said = lambda: (source._read_facts("bill", "check", now - HOUR, now - HOUR / 2, 1), source.coverage_reads[-1][1])[1]       # noqa: E731
     w.fal.broken.add("bill")
     assert said() == "failed" and said() == "failed"
     w.fal.broken.clear()
     source.reader.begin(None)
-    source.coverage_reads, source.coverage_tried = [], []
+    source.coverage_reads, source.coverage_tried, source._coverage_came = [], [], []
     w.fal.bills[("x", 0)] = dict(request_id="x", endpoint_id=base.ENDPOINT, at=now - 0.9 * HOUR, nano=5, tag=None, seen_from=now - HOUR)
     assert said() == "unusable" and said() == "unusable"
     source.reader.begin(None)
@@ -1034,7 +1035,7 @@ def holes_of(w, feed, lo, hi):
 
 
 @pytest.mark.parametrize("feed", ["bill", "tag", "req"])
-@pytest.mark.parametrize("shared,word", [("in part", "answer_not_usable"), ("nothing", "read_failed"), ("whole", "read_failed")])
+@pytest.mark.parametrize("shared,word", [("in part", "answer_not_usable"), ("nothing", "read_failed"), ("whole", "answer_not_usable")])
 def test_h2_a_shared_list_that_came_in_part_counts_for_the_history_that_it_holds(w, monkeypatch, feed, shared, word):
     started(w)
     with monkeypatch.context() as m:
@@ -1152,3 +1153,94 @@ def test_h2_a_part_that_comes_after_no_answer_counts_too(w, ends):
     else:
         said = {(s, e): k for f, k, s, e in source.coverage_open()}
     assert said[(at, at + HOUR)] == said[(at - HOUR, at + 2 * HOUR)] == "unusable" and said[other] == "failed"
+
+
+# ================================================================== the fresh look at round 6: one rule in one place. Did anything come?
+def spoil(w, m, feed, at, own_read):
+    """The shared list comes whole with one row that cannot be used; the piece's own read, if there is one, gets a 500."""
+    from urllib.parse import parse_qsl, urlsplit
+    real, seen = type(w.fal).__call__, []
+    stamp = at.isoformat().replace("+00:00", "Z")
+    bad = {"bill": {"request_id": "not-a-uuid", "endpoint_id": base.ENDPOINT, "timestamp": stamp, "quantity": 1, "unit_price": 1, "percent_discount": 0, "unit": "second", "cost_estimate_nano_usd": 5},
+           "tag": {"request_id": str(uuid.uuid4()), "endpoint_id": base.ENDPOINT, "timestamp": stamp, "quantity": 1, "unit_price": 1, "percent_discount": 0, "unit": "second", "cost_estimate_nano_usd": 5, "tags": {"team": 5}},
+           "req": {"request_id": str(uuid.uuid4()), "endpoint_id": base.ENDPOINT, "started_at": stamp, "sent_at": "yesterday", "ended_at": stamp, "status_code": 200}}[feed]
+
+    def call(self, method, url, headers, body, timeout):
+        parts = urlsplit(url)
+        q = dict(parse_qsl(parts.query))
+        mine = "by-endpoint" in parts.path if feed == "req" else q.get("source") == {"bill": "billed", "tag": "tagged-billed"}[feed]
+        if not mine or "end" not in q:
+            return real(self, method, url, headers, body, timeout)
+        whole = L._utc(q["end"].replace("Z", "+00:00")) >= w.clock() - timedelta(seconds=30)
+        seen.append("shared" if whole else "own")
+        if not whole:
+            return (500, b"{}") if own_read else real(self, method, url, headers, body, timeout)
+        status, raw = real(self, method, url, headers, body, timeout)
+        doc = json.loads(raw)
+        if doc["has_more"] is False and L._utc(q["start"].replace("Z", "+00:00")) <= at:
+            doc["items" if feed == "req" else "billing_events"].append(bad)
+        return status, json.dumps(doc).encode()
+    m.setattr(type(w.fal), "__call__", call)
+    return seen
+
+
+@pytest.mark.parametrize("own_read", [True, False])
+@pytest.mark.parametrize("feed", ["bill", "tag", "req"])
+def test_h2_a_shared_list_that_came_whole_and_cannot_be_used_counts_too(w, monkeypatch, feed, own_read):
+    started(w)
+    with monkeypatch.context() as m:
+        lo, hi = history_want(w, m, feed, calls=9 if own_read else 0)
+        seen = spoil(w, m, feed, lo + HOUR / 2, own_read)
+        w.minutes(ok=False)
+    assert "shared" in seen and ("own" in seen) is own_read and holes_of(w, feed, lo, hi) == {"answer_not_usable"} and usable(w)[0] is False
+    w.caught_up(20)
+    w.minutes()
+    assert w.problem() is None and not gaps(w)
+    assert usable(w) == (True, feed == "tag")                              # the invented bill, or the end of an invented request, is unknown to the ledger: no Resume, and that is right
+
+
+@pytest.mark.parametrize("how", ["hangs", "breaks"])
+def test_h2_a_list_that_was_still_being_read_when_the_run_was_cut_off_counts(w, how):
+    """A piece got nothing. Then the run is over inside another list that holds the same time."""
+    from ledger_worker_main import PreflightTimeout
+    started(w)
+    source, at = w.run.source, w.clock() - 9 * HOUR
+    source.coverage_plan(1)
+    source._coverage_begins("bill", w.clock())
+    answers = [les.NoAnswer("500"), les.NoAnswer("500"), {"hangs": PreflightTimeout, "breaks": RuntimeError}[how]()]
+    source.reader.pages = lambda *a, **k: (_ for _ in ()).throw(answers.pop(0))
+    other = (at - 9 * HOUR, at - 8 * HOUR)
+    for start, end in ((at, at + HOUR), other):
+        assert source._read_facts("bill", "check", start, end, 1) is None
+    with pytest.raises((PreflightTimeout, RuntimeError)):
+        source._read_facts("bill", "sweep", at - HOUR, at + 2 * HOUR, 1)
+    said = {(s, e): k for f, k, s, e in source.coverage_open()}
+    assert said[(at, at + HOUR)] == said[(at - HOUR, at + 2 * HOUR)] == "unusable" and said[other] == "failed"
+
+
+@pytest.mark.parametrize("own", ["nothing", None])
+def test_h2_a_list_that_was_too_long_forbids_failed_but_reports_no_piece_that_had_no_turn(w, monkeypatch, own):
+    """Only its first pages came. ADMIN and WorkSpace know this rule: otherwise every busy hour would block."""
+    from urllib.parse import parse_qsl, urlsplit
+    started(w)
+    with monkeypatch.context() as m:
+        lo, hi = history_want(w, m, "req", calls=9 if own else 0)
+        real, pages = type(w.fal).__call__, []
+
+        def call(self, method, url, headers, body, timeout):
+            q = dict(parse_qsl(urlsplit(url).query))
+            if "by-endpoint" not in url or "end" not in q:
+                return real(self, method, url, headers, body, timeout)
+            end, start = (L._utc(q[k].replace("Z", "+00:00")) for k in ("end", "start"))
+            if end < w.clock() - timedelta(seconds=30):
+                return (500, b"{}") if own and start == lo else real(self, method, url, headers, body, timeout)
+            if start < w.clock() - 20 * HOUR:
+                pages.append(1)
+                return 200, json.dumps({"items": [], "next_cursor": f"c{len(pages)}", "has_more": True}).encode()
+            return real(self, method, url, headers, body, timeout)
+        m.setattr(type(w.fal), "__call__", call)
+        m.setattr(w.run.source, "_coverage_from", lambda feed, now, real=w.run.source._coverage_from: [now - HOUR * 2] if feed == "req" else real(feed, now))
+        w.minutes(ok=False)
+    assert pages
+    mine = {k for f, k, s, e, _ in w.run.source.coverage_reads if (f, s, e) == ("req", lo, hi)}
+    assert mine == ({"unusable"} if own else set())
