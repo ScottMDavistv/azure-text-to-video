@@ -97,10 +97,6 @@ def link(folder, before, *, pace=1):
     _need([(b["name"], b["receipt"]) for b in plan["built_on"]] == [(b["name"], b["receipt"]) for b in before], f"{said} was built on other receipts than these")
     open_ = sorted(f.name[6:-5] for f in folder.glob("twice-*.json"))
     _need(not open_ and not receipt["last_look"] and not list(folder.glob("activity-open.json")), f"{said} has not finished its evidence; run it once more with -Settle")
-    # that no file is open proves nothing: only a receipt of -Settle does, for exactly the last checkpoint, and every checkpoint lies in a window that such a receipt names
-    _need(receipt["result"] == "SETTLED" and receipt["activity_confirmed"] is True, f"{said} has not finished its evidence: no receipt of -Settle for its last checkpoint; run it once more with -Settle")
-    windows = [(_when(r["window"]["since"]), _when(r["window"]["until"])) for _, r in receipts if r["result"] == "SETTLED" and r["activity_confirmed"] is True and r["plan"] == plan_sha and r["window"]]
-    _need(all(any(a <= _when(cp["at"]) <= b for a, b in windows) for cp in cps), f"{said}: no receipt of -Settle covers every checkpoint")
     who = {n: {k: p[k] for k in ("kind", "group", "name")} for n, p in plan["parts"].items()}
     end = {n: {"who": who[n], "face": face, "revisions": cps[0]["revisions"].get(n)} for n, face in cps[0]["base"].items()}
     _need(set(end) == set(who), f"{said}: its first checkpoint does not name every part")
@@ -128,6 +124,10 @@ def link(folder, before, *, pace=1):
             _need(False, f"{said}: an unknown checkpoint")
     lost = sorted(set(begun) - arrived)
     _need(not lost, f"{said}: nobody knows yet what became of {', '.join(lost)}. No other plan can be sealed before it is settled (-Settle)")
+    # that no file is open proves nothing: only a receipt of -Settle does, for exactly the last checkpoint, and every checkpoint lies in a window that such a receipt names
+    _need(receipt["result"] == "SETTLED" and receipt["activity_confirmed"] is True, f"{said} has not finished its evidence: no receipt of -Settle for its last checkpoint; run it once more with -Settle")
+    windows = [(_when(r["window"]["since"]), _when(r["window"]["until"])) for _, r in receipts if r["result"] == "SETTLED" and r["activity_confirmed"] is True and r["plan"] == plan_sha and r["window"]]
+    _need(all(any(a <= _when(cp["at"]) <= b for a, b in windows) for cp in cps), f"{said}: no receipt of -Settle covers every checkpoint")
     for name, cp in begun.items():                                     # it arrived, but it was not found good: the state is known, the step is not done
         end[cp["part"]] = {**end[cp["part"]], "face": cp["after"], "revisions": None}
     for name, drained in done.items():                                 # a revision that one step switched off, and a later one of the same plan proved

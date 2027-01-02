@@ -1762,3 +1762,40 @@ def test_round_7_every_link_needs_its_own_receipt_of_settle(w, change, why):
     f = sorted(w.folder.glob("receipt-*.json"))[-1]
     f.write_text(json.dumps({**json.loads(f.read_text()), **change}))
     assert why in sealable(w)
+
+
+MOVED = "[IO.File]::Move($new, $Path, $true)"
+
+
+def test_round_7_the_power_fails_while_the_receipt_is_being_saved(w):
+    """A fresh reviewer: a file that was cut off blocked every later run. Now it has its own name only once it is whole."""
+    assert w.run("-Stage", "1") == 0, w.said
+    last, before = w.receipt["last_checkpoint"], sorted(f.name for f in w.folder.glob("receipt-*.json"))
+    dead = patched(w, MOVED, "if ($Path -like '*receipt-*') { [IO.File]::WriteAllText($new, '{\"resu'); [Environment]::Exit(9) }; " + MOVED)
+    assert run_with(w, dead, "-Settle", "-Continue", last, "-ScriptSha", sha(ENGINE.read_text())) == 9
+    assert sorted(f.name for f in w.folder.glob("receipt-*.json")) == before and list(w.folder.glob("new-receipt-*.tmp")) and "has not finished its evidence" in sealable(w)
+    assert w.run("-Settle", "-Continue", last) == 0 and w.receipt["counts"] is True, w.said
+    assert len(sealable(w)["done"]) == 4
+
+
+def test_round_7_a_file_that_cannot_be_read_is_named(w):
+    assert w.run("-Stage", "1") == 0, w.said
+    (w.folder / "evidence-x.json").write_text("")
+    assert w.run("-CheckOnly") == 2 and "the file evidence-x.json cannot be read" in w.receipt["why"], w.receipt["why"]
+
+
+def test_round_7_admins_own_evidence_with_a_mistake_stops_only_what_asks_for_it(w):
+    assert w.run("-Stage", "1") == 0, w.said
+    (w.folder / "evidence-foreign-0123456789abcdef.json").write_text("{ not finished")
+    assert w.run("-CheckOnly") == 0, w.said
+
+
+def test_round_7_the_window_names_no_moment_for_which_the_log_had_no_time(w):
+    w.edit(lambda x: x.update(health="Unhealthy"))
+    assert w.run("-Stage", "1") == 2, w.said
+    w.pace = 0.01                                                                             # 20 minutes are 12 seconds
+    assert w.run("-Settle", "-Continue", w.receipt["last_checkpoint"]) == 0, w.said
+    at = lambda t: datetime.fromisoformat(t.replace("Z", "+00:00"))  # noqa: E731
+    r, newest = w.receipt, json.loads(sorted(w.folder.glob("cp-*.json"))[-1].read_text())["at"]
+    assert at(newest) <= at(r["window"]["until"]) and (at(r["ended"]) - at(r["window"]["until"])).total_seconds() >= 11.9, r["window"]
+

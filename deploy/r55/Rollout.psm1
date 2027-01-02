@@ -61,6 +61,12 @@ function Canon($o) {
     if ($o -is [bool]) { return $(if ($o) { 'true' } else { 'false' }) }
     return ([System.IConvertible]$o).ToString([cultureinfo]::InvariantCulture)
 }
+# What is kept is written whole under another name, brought to the disk, and only then gets its own name. So a power loss leaves the file as it was, or none.
+function Write-Whole([string]$Path, [string]$Text) {
+    $new = Join-Path (Split-Path $Path -Parent) "new-$(Split-Path $Path -Leaf).tmp"; $b = [Text.Encoding]::UTF8.GetBytes($Text)
+    $f = [IO.File]::Open($new, 'Create', 'Write', 'None'); try { $f.Write($b, 0, $b.Length); $f.Flush($true) } finally { $f.Dispose() }; [IO.File]::Move($new, $Path, $true)
+}
+function Read-Kept([string]$Path) { try { return , (Read-Json ([IO.File]::ReadAllText($Path))) } catch { Stop-Rollout "the file $(Split-Path $Path -Leaf) cannot be read. Nothing was changed. Do not delete it; tell the chat" } }
 function Get-Sha([string]$Text) { return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant() }
 function Copy-Doc($o) { return (Read-Json (Canon $o)) }
 # Where two documents differ: the names only, never a value.
@@ -291,7 +297,7 @@ function Confirm-OldRuns([string]$Part, [datetime]$Since) {
         }
         $kept[$x.name] = [ordered]@{ run = $x; shape = (Get-Shape $y.properties.template); proven = (Stamp (Now)) }; $fresh++
     }
-    [IO.File]::WriteAllText($file, (Canon $kept))
+    Write-Whole $file (Canon $kept)
     Say "  $($p.name): $($kept.Count - $fresh) old runs known, $fresh proven now$(if ($open.Count) { ", $($open.Count) still open" })"
     return , $open
 }
@@ -346,7 +352,7 @@ function Read-Report([string]$Part, [string]$Run, $Want) {
     $lines = @(([string]$own) -split "`n" | Where-Object { $_.Contains($Want.marker) })
     if (-not $lines.Count) { $null = Select-Report $Run (Read-Lines $Run) $Want; return $null }
     $r = Select-Report $Run $lines $Want
-    if ($null -ne $r) { $f = Join-Path (Get-Work) "twice-$Run.json"; if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText($f, (Canon ([ordered]@{ run = $Run; want = [ordered]@{ marker = $Want.marker; lines = (Get-Field $Want 'lines') }; sha = (Get-Sha (Canon $r)) }))) } }
+    if ($null -ne $r) { $f = Join-Path (Get-Work) "twice-$Run.json"; if (-not (Test-Path -LiteralPath $f)) { Write-Whole $f (Canon ([ordered]@{ run = $Run; want = [ordered]@{ marker = $Want.marker; lines = (Get-Field $Want 'lines') }; sha = (Get-Sha (Canon $r)) })) } }
     return $r
 }
 # Every report that was read from a run's own log stands in the lasting log too, and says the same. The names of the files say what is open,
@@ -354,7 +360,7 @@ function Read-Report([string]$Part, [string]$Run, $Want) {
 function Confirm-Reports {
     $ends = (Now).AddSeconds(1500 * $script:S.pace + 20); $n = 0
     foreach ($f in @(Get-ChildItem -LiteralPath (Get-Work) -Filter 'twice-*.json' | Sort-Object Name)) {
-        $w = Read-Json ([IO.File]::ReadAllText($f.FullName)); $want = $w.want; if ($null -eq $want.lines) { $want.Remove('lines') }
+        $w = Read-Kept $f.FullName; $want = $w.want; if ($null -eq $want.lines) { $want.Remove('lines') }
         while ($null -eq ($r = Select-Report $w.run (Read-Lines $w.run) $want)) { if ((Now) -gt $ends) { Stop-Rollout "the lasting log has no report of run $($w.run)" }; Wait-Step 20 'run' "the lasting log to show $($w.run)" }
         if ((Get-Sha (Canon $r)) -cne $w.sha) { Stop-Rollout "the lasting log says something else about run $($w.run) than the run itself" }
         [IO.File]::Move($f.FullName, (Join-Path (Get-Work) "same-$($w.run).json")); $n++
@@ -371,7 +377,7 @@ function Test-Report($Report, $Want, $Keep) {
     return ''
 }
 function Save-Evidence([string]$Name, $Doc) {
-    $f = Join-Path $script:S.dir "evidence-$Name.json"; if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText($f, (Canon $Doc)) }
+    $f = Join-Path $script:S.dir "evidence-$Name.json"; if (-not (Test-Path -LiteralPath $f)) { Write-Whole $f (Canon $Doc) }
 }
 # ``Need`` scheduled runs in a row that began after now, each with the part's present image and settings and a good report.
 function Watch-Runs([string]$Part, $Want, [string]$OldShape) {
@@ -458,7 +464,7 @@ function Add-Note($Doc) {
 }
 # ``What``: run, done, withdrawn (never sent), refused or evidence. All but the first two say that Azure never did it.
 function Close-Note([string]$Note, $What) {
-    $What.at = Stamp (Now); [IO.File]::WriteAllText(($Note -replace 'ask-(\d+\.json)$', 'run-$1'), (Canon $What)); $e = @($script:S.asked.PSBase.Values | Where-Object { $_.file -ceq $Note })[0]; Set-Closed $e $What
+    $What.at = Stamp (Now); Write-Whole ($Note -replace 'ask-(\d+\.json)$', 'run-$1') (Canon $What); $e = @($script:S.asked.PSBase.Values | Where-Object { $_.file -ceq $Note })[0]; Set-Closed $e $What
 }
 function Set-Closed($Entry, $What) {
     $Entry.closed = $What; if (Get-Field $What 'run') { $script:S.own[$What.run] = When $Entry.ask.asked } elseif (-not (Get-Field $What 'done')) { $script:S.never[$Entry.ask.number] = 1 }
@@ -576,10 +582,10 @@ function Test-Events($Events, $Until = $null) {
 # open question: a file about exactly this entry, two named readers, and ADMIN's approval of its SHA-256. One file is good for one entry.
 function Test-Excused($Entry) {
     $d = [ordered]@{ id = $Entry.id; operation = $Entry.does; resource = $Entry.path; who = $Entry.who; at = (Stamp $Entry.at); state = $Entry.state; kind = $Entry.kind; number = $Entry.number; once = $Entry.once }
-    $t = Canon $d; $name = "foreign-$((Get-Sha $t).Substring(0, 16)).json"; $f = Join-Path (Get-Work) $name; if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText($f, $t) }
+    $t = Canon $d; $name = "foreign-$((Get-Sha $t).Substring(0, 16)).json"; $f = Join-Path (Get-Work) $name; if (-not (Test-Path -LiteralPath $f)) { Write-Whole $f $t }
     $g = Join-Path $script:S.dir "evidence-$name"; if (-not $script:S.settle -or -not (Test-Path -LiteralPath $g)) { return $false }
     $u = [IO.File]::ReadAllText($g); $sha = Get-Sha $u; if ($script:S.approved -cnotcontains $sha) { Stop-Rollout "the evidence about $name needs ADMIN's approval of its SHA-256: -Evidence $sha" }
-    $e = Read-Json $u; foreach ($k in @('id', 'operation', 'resource', 'who', 'at')) { if (-not $d[$k] -or (Get-Field $e $k) -cne $d[$k]) { Stop-Rollout "the evidence about $name does not name exactly this entry ($k)" } }
+    try { $e = Read-Json $u } catch { Stop-Rollout "the evidence about $name cannot be read; something in it is mistyped" }; foreach ($k in @('id', 'operation', 'resource', 'who', 'at')) { if (-not $d[$k] -or (Get-Field $e $k) -cne $d[$k]) { Stop-Rollout "the evidence about $name does not name exactly this entry ($k)" } }
     if ((Get-Field $e 'note') -cne (Get-Sha $t) -or (Get-Field $e 'outcome') -cne 'harmless') { Stop-Rollout "the evidence is not about $name, or does not say `"harmless`"" }
     $null = Confirm-Seen $name $e @('seen_where', 'what_it_says', 'why_harmless') $Entry.at
     if (-not $script:S.excused.Contains($name)) { $script:S.excused[$name] = [ordered]@{ entry = $d; evidence = $e; sha = $sha }; Say "  ${name}: harmless by ADMIN's evidence; every part has to be as the last checkpoint says" }
@@ -601,7 +607,7 @@ function Wait-Activity($Until = $null) {
 # The receipt of the last run that became a part of this rollout, if nothing was written after it. $null: there is none.
 function Get-LastEnd([string]$Last) {
     foreach ($f in @(Get-ChildItem -LiteralPath $script:S.dir -Filter 'receipt-*.json' | Sort-Object Name -Descending)) {
-        $r = Read-Json ([IO.File]::ReadAllText($f.FullName)); if ((Get-Field $r 'check_only') -eq $true -or (Get-Field $r 'counts') -eq $false) { continue }
+        $r = Read-Kept $f.FullName; if ((Get-Field $r 'check_only') -eq $true -or (Get-Field $r 'counts') -eq $false) { continue }
         return $(if ($r.plan -ceq $script:S.planSha -and $r.script -ceq $script:S.scriptSha -and $r.last_checkpoint -ceq $Last -and $null -ne (When $r.began) -and $null -ne (When $r.ended)) { $r } else { $null })
     }
     return $null
@@ -651,8 +657,8 @@ function Confirm-Moved($v) {
             if ($null -ne $was -and $now -lt $was) { Stop-Rollout "$k of the check $q went back from $was to $now" }; $script:S.moved["$q $k"] = $now } }
 }
 function Read-Moved {
-    foreach ($f in @(Get-ChildItem -LiteralPath $script:S.dir -Filter 'evidence-*.json')) {
-        $e = Read-Json ([IO.File]::ReadAllText($f.FullName)); $q = [string](Get-Field $e 'check'); if (-not $q -or -not $script:S.plan.probes.Contains($q)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $script:S.dir -Filter 'evidence-*.json' | Where-Object { $_.Name -cnotlike 'evidence-foreign-*' })) {          # those are ADMIN's own
+        $e = Read-Kept $f.FullName; $q = [string](Get-Field $e 'check'); if (-not $q -or -not $script:S.plan.probes.Contains($q)) { continue }
         foreach ($k in @(Get-Field $script:S.plan.probes[$q] 'moves' | Where-Object { $_ })) { $n = Get-Field $e "report.$k"; if ($n -is [long] -and ($null -eq $script:S.moved["$q $k"] -or $n -gt $script:S.moved["$q $k"])) { $script:S.moved["$q $k"] = $n } }
     }
 }
@@ -828,7 +834,7 @@ function Invoke-Step($step, $cps) {
         elseif ($job) { $script:S.plan.probes['starts'] = [ordered]@{ part = $part; command = @('python', '-c', $Starts); seconds = 300; settings = $false; marker = 'R55CHECK'; equals = [ordered]@{ pass = $true }; keep = @() }; $null = Start-Probes @('starts') $step; Say '  the new program can be fetched and started' }
         if ($job) { Wait-Quiet $part; Resolve-Runs $part }
         $was = Canon (Get-Face $doc)
-        if (-not (Test-Path -LiteralPath $back)) { [IO.File]::WriteAllText($back, $was) } elseif ([IO.File]::ReadAllText($back) -cne $was) { Stop-Rollout "another way back of $($step.id) is there already" }
+        if (-not (Test-Path -LiteralPath $back)) { Write-Whole $back $was } elseif ([IO.File]::ReadAllText($back) -cne $was) { Stop-Rollout "another way back of $($step.id) is there already" }
         # the last look at everything; nothing slow comes after it. What is too old when the change would be sent is withdrawn and looked at again
         for ($n = 0; ; $n++) {
             if ($n -ge 6) { Stop-Rollout "no quiet moment for $($p.name) in $n tries. Nothing was changed by this step" }
@@ -931,7 +937,7 @@ function Invoke-Rollout {
         $script:S.plan = Read-Json $text; Test-Plan $script:S.plan
         if ((Get-Field $script:S.plan 'look_only') -and -not $CheckOnly) { Stop-Rollout 'this plan only looks: -CheckOnly' }
         if (-not $CheckOnly -and -not $NobodyElse) { Stop-Rollout "nothing is changed without ADMIN's word that nobody else changes anything meanwhile: -NobodyElse" }
-        $copy = Join-Path $Folder 'plan.json'; if (-not (Test-Path -LiteralPath $copy)) { [IO.File]::WriteAllText($copy, $text) } elseif ((Get-Sha ([IO.File]::ReadAllText($copy))) -cne $script:S.planSha) { Stop-Rollout 'this folder belongs to another plan' }
+        $copy = Join-Path $Folder 'plan.json'; if (-not (Test-Path -LiteralPath $copy)) { Write-Whole $copy $text } elseif ((Get-Sha ([IO.File]::ReadAllText($copy))) -cne $script:S.planSha) { Stop-Rollout 'this folder belongs to another plan' }
         $cps = Get-Checkpoints; $last = $(if ($cps.Count) { $cps[-1].sha } else { '' })
         if (-not $CheckOnly -and $last -cne $Continue) { Stop-Rollout $(if ($last) { 'this rollout was begun before; going on needs -Continue with its last checkpoint' } else { 'there is no checkpoint to continue from' }) }
         Start-Phase 'Looking at everything that is there'
@@ -942,8 +948,8 @@ function Invoke-Rollout {
         # once something was changed: what Azure's log did not confirm the last time is looked at again, from the same moment
         # also if the window was closed and the program died before its receipt: that a file is gone proves nothing, so it is opened again from where it began
         $shut = $(if ($cps.Count -and -not $finished) { Get-ChildItem -LiteralPath $Folder -Filter 'activity-2*.json' | Sort-Object Name | Select-Object -Last 1 })
-        if ($cps.Count -and (Test-Path -LiteralPath $o)) { $script:S.since = When (Read-Json ([IO.File]::ReadAllText($o))).since }
-        else { if ($shut) { $script:S.since = When (Read-Json ([IO.File]::ReadAllText($shut.FullName))).since }; [IO.File]::WriteAllText($o, (Canon ([ordered]@{ since = (Stamp $script:S.since) }))) }
+        if ($cps.Count -and (Test-Path -LiteralPath $o)) { $script:S.since = When (Read-Kept $o).since }
+        else { if ($shut) { $script:S.since = When (Read-Kept $shut.FullName).since }; Write-Whole $o (Canon ([ordered]@{ since = (Stamp $script:S.since) })) }
         Read-Moved
         $used = @($script:S.plan.parts.PSBase.Keys); $docs = Read-Parts $used; foreach ($n in $used) {
             $script:S.base[$n] = Get-FaceSha $docs[$n]; $p = $script:S.plan.parts[$n]; if (@($docs[$n].properties.template.containers).Count -ne 1) { Stop-Rollout "$n has not exactly one program" }; $p.container = $docs[$n].properties.template.containers[0].name
@@ -987,11 +993,11 @@ function Invoke-Rollout {
         if ($Settle) {
             if (-not $cps.Count) { Stop-Rollout 'there is nothing to settle; this rollout never began' }; $all = [ordered]@{}; foreach ($g in $script:S.plan.stages) { foreach ($t in $g.steps) { $all[$t.id] = $t } }
             foreach ($c in $open) { Say "  $($c.doc.step): $(Resolve-Change $all[$c.doc.step] $c)" }
-            Confirm-Reports; Wait-Late $began; Wait-Activity
+            $upto = @($began, (When (Get-Checkpoints)[-1].doc.at)) | Sort-Object | Select-Object -Last 1; Confirm-Reports; Wait-Late $upto; Wait-Activity
             if ($script:S.excused.Count) {
                 $still = @(Get-Begun (Get-Checkpoints) | ForEach-Object { $_.doc.part })          # which revisions should be active in a part that is in between, no checkpoint says
                 if (@($still | Where-Object { $script:S.plan.parts[$_].kind -ceq 'containerApps' }).Count) { Stop-Rollout "no entry of somebody else can be called harmless while a step of $($still[0]) is open" }; Confirm-Rest ([string]($still | Select-Object -First 1))
-            }; $script:S.until = @((Now), (When (Get-Checkpoints)[-1].doc.at)) | Sort-Object | Select-Object -Last 1; Close-Activity; $result = 'SETTLED'; $code = 0; return $code
+            }; $script:S.until = $upto; Close-Activity; $result = 'SETTLED'; $code = 0; return $code
         }
         if (-not $cps.Count) { $null = Add-Checkpoint 'start' 'base' ([ordered]@{ base = $script:S.base; revisions = $script:S.revs; nobody_else = $true; ledger = $script:S.ledgerSha }) }
         $n = 0
@@ -1023,7 +1029,7 @@ function Invoke-Rollout {
         # the newest receipt has the last name, also if the clock of this computer was set back
         $r = "receipt-$($began.ToString('yyyyMMddTHHmmssfffZ')).json"; $newest = Get-ChildItem -LiteralPath $Folder -Filter 'receipt-*.json' | ForEach-Object { $_.Name } | Sort-Object | Select-Object -Last 1
         if ($newest -and [string]::CompareOrdinal($r, $newest) -le 0) { $r = "receipt-$([datetime]::ParseExact($newest.Substring(8, 18), 'yyyyMMddTHHmmssfff', [cultureinfo]::InvariantCulture).AddMilliseconds(1).ToString('yyyyMMddTHHmmssfffZ')).json" }
-        $r = Join-Path $Folder $r; [IO.File]::WriteAllText($r, (Canon $receipt)); Say "Receipt $(Split-Path $r -Leaf), SHA-256 $(Get-Sha ([IO.File]::ReadAllText($r)))"; $only.Dispose()
+        $r = Join-Path $Folder $r; Write-Whole $r (Canon $receipt); Say "Receipt $(Split-Path $r -Leaf), SHA-256 $(Get-Sha ([IO.File]::ReadAllText($r)))"; $only.Dispose()
     }
     return $code
 }
