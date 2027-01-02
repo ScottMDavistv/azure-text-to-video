@@ -53,6 +53,10 @@ def values(plan):
         if k == "voice" and '"voice-every-minute"' in text:                          # this plan begins after the switch of R221
             doc["properties"]["template"]["containers"][0]["env"].append({"name": vs.SWITCH, "value": "1"})
         out["START"][k] = doc
+    for k, names in plan.get("on_at_start", {}).items():                             # what must be there already, with any value
+        out["START"][k]["properties"]["template"]["containers"][0].setdefault("env", []).extend({"name": n, "value": "1"} for n in names)
+    if "CARDS_DAY" in out:
+        out["CARDS_DAY"] = "20270212-1"
     if "SAFETY_SINCE" in out:
         out.update(SAFETY_SINCE="2027-01-12T20:00:00+00:00", SAFETY_ADDRESS="https://synthetic.cognitiveservices.azure.com", SAFETY_PRICES_READ="2027-01-12", SAFETY_TEXT_MICRO="380000", SAFETY_IMAGE_MICRO="750000", SAFETY_SOUND_MICRO="1000000")
     if "API_REVISION_IS" in out:

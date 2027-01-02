@@ -134,7 +134,8 @@
     "python",
     "-c",
     "@file:checks/prices.py",
-    "@@PRICE_CARDS@@"
+    "@@PRICE_CARDS@@",
+    "@@CARDS_DAY@@"
    ],
    "seconds": 300,
    "marker": "R55CHECK",
@@ -142,7 +143,10 @@
     "pass": true,
     "readable": true,
     "happywan": "covered",
-    "current": true
+    "current": true,
+    "prices": "as published",
+    "exact": true,
+    "day": true
    },
    "keep": [
     "ends",
@@ -151,6 +155,17 @@
   }
  },
  "off_at_start": {},
+ "on_at_start": {
+  "reader": [
+   "LEDGER_PRICE_EXACT"
+  ],
+  "writer": [
+   "LEDGER_PRICE_CARDS"
+  ]
+ },
+ "forms": {
+  "CARDS_DAY": "20[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])-[1-9]"
+ },
  "stages": [
   {
    "name": "new price cards take the place of the old ones, while no video is being made",
