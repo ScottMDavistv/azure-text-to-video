@@ -248,17 +248,16 @@ def test_cut_off_at_any_moment_it_goes_on_without_sending_anything_twice(w, at):
     last = w.receipt["last_checkpoint"]
     again = ["-Continue", last] if last else []
     code = first and w.run(*again)
-    if code and "nobody knows what became of the check" in w.receipt["why"]:
-        # cut off in the very moment in which a check was asked for: only ADMIN can say that Azure never took it
-        ask = sorted(notes(w).glob("ask-*.json"))[-1]
-        found = ask.with_name(ask.name.replace("ask-", "evidence-"))
-        found.write_text(json.dumps({**EVIDENCE, "note": sha(ask.read_text()), "number": json.loads(ask.read_text())["number"], "seen_at": iso(minutes=-1)}))
-        changes = w.changes
-        code = w.run(*again, "-Evidence", sha(found.read_text()))
+    if code and "nobody knows" in w.receipt["why"]:
+        # cut off in the very moment in which something was asked for: only ADMIN can say that Azure never took it
+        last, changes = w.receipt["last_checkpoint"], w.changes
+        again = ["-Continue", last] if last else []
+        code = w.run(*again, "-Evidence", evidence(w))
         assert w.changes[:len(changes)] == changes and "closed by ADMIN's evidence" in w.said, w.said
     if code:
-        # cut off in the very moment of a change: Azure never got it. This plan never sends it again; what is left is a new plan
-        assert "the change did not arrive" in w.receipt["why"], w.said
+        # it was a change. This plan never sends it again; what is left is a new plan, once everything is settled
+        assert "Azure never took it" in w.receipt["why"], w.said
+        assert w.go_on("-Settle") == 0 and w.receipt["result"] == "SETTLED", w.said
         w.new_plan()
         assert w.run() == 0, w.said
     assert w.receipt["result"] == "PASS" and w.changes == ALL and w.load()['parts']['ca-api']['revisions']['old']['active'] is False
@@ -302,7 +301,7 @@ def test_old_runs_are_proven_once_and_a_changed_or_new_one_always(w):
     assert first == 3 and w.run("-CheckOnly") == 0 and shows(w, "job-voice-0") == first
     w.edit(lambda x: x["parts"]["job-voice"]["runs"].append(a_run("job-voice", 4)))
     assert w.run("-CheckOnly") == 0 and shows(w, "job-voice-0") == first + 1
-    w.edit(lambda x: x["parts"]["job-voice"]["runs"].pop(0))                       # Azure drops the oldest: its proof goes too
+    w.edit(lambda x: x["parts"]["job-voice"].update(runs=[r for r in x["parts"]["job-voice"]["runs"] if r["name"] != "job-voice-00000004"]))                       # Azure drops the oldest: its proof goes too
     assert w.run("-CheckOnly") == 0
     w.edit(lambda x: x["parts"]["job-voice"]["runs"][0].update(end=iso(hours=1)))
     assert w.run("-CheckOnly") == 2 and "changed after it was proven" in w.receipt["why"]
@@ -378,9 +377,18 @@ def test_two_different_reports_of_one_run_prove_nothing(w):
         me.BIN = keep
 
 
-def test_a_run_whose_own_log_is_gone_is_read_from_the_lasting_one(w):
+def test_a_report_that_only_the_lasting_log_has_does_not_count(w):
+    """Review V14, round 3: two reports, obtained one independently of the other."""
     w.edit(lambda x: x.update(own_logs_gone=True))
-    assert w.run() == 0 and any("loganalytics" in c[1] for c in w.load()["calls"]), w.said
+    for look in (["-CheckOnly"], []):
+        assert w.run(*look) == 2 and "one alone does not count" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_scheduled_runs_whose_own_log_is_gone_are_no_good_runs(w):
+    w.plan["stages"][1]["steps"][0]["watch"]["minutes"] = 300
+    assert w.run("-Stage", "1") == 0
+    w.edit(lambda x: x["faults"].append({"match": "job logs show -g g -n job-reader --execution job-reader-0", "how": "refuse", "error": "ERROR: (ResourceNotFound)", "times": 10**6, "skip": 0}))
+    assert w.go_on() == 2 and "only one of the two logs has it" in w.said and "were not seen in" in w.receipt["why"], w.said[-1500:]
 
 
 def test_the_same_report_twice_is_one_report(w):
@@ -587,7 +595,7 @@ def test_number_2_a_slow_checkpoint_withdraws_the_change_and_looks_again(w):
     finally:
         me.ENGINE = keep
     states = [(d["step"], d["state"]) for d in (json.loads(f.read_text()) for f in sorted(w.folder.glob("cp-*.json")))]
-    assert states[1:5] == [("voice-job", "intent"), ("voice-job", "not-sent"), ("voice-job", "intent"), ("voice-job", "done")] and w.changes == ALL
+    assert states[1:5] == [("voice-job", "intent"), ("voice-job", "not-sent"), ("voice-job", "intent"), ("voice-job", "arrived")] and w.changes == ALL
 
 
 def test_number_3_nothing_follows_before_the_old_revision_is_proven_stopped_twice(w):
@@ -694,6 +702,14 @@ def test_how_everything_is_now_is_read_and_only_read(w):
 
 # ------------------------------------------------------------------ review V14, round 3: the six points of the agreed plan
 HOME = ".r55-rollout"
+def evidence(w, **over):
+    """What ADMIN writes about the newest open question, and its SHA-256."""
+    ask = [f for f in sorted(notes(w).glob("ask-*.json")) if not f.with_name(f.name.replace("ask-", "run-")).exists()][-1]
+    file = ask.with_name(ask.name.replace("ask-", "evidence-"))
+    file.write_text(json.dumps({**EVIDENCE, "note": sha(ask.read_text()), "number": json.loads(ask.read_text())["number"], "seen_at": iso(minutes=-1), **over}))
+    return sha(file.read_text())
+
+
 EVIDENCE = {"outcome": "not accepted", "seen_where": "Azure portal, job-reader, execution history", "what_it_says": "The request with this number ended with 409 before a run was made", "seen_by": "ADMIN", "reviewed_by": "WorkSpace"}
 
 
@@ -872,12 +888,25 @@ def test_point_4_an_open_question_stays_open_whatever_comes_later(w):
 
 
 def test_point_4_azures_own_refusal_closes_it_and_nothing_less(w):
-    assert "was refused by Azure (Conflict)" in lost_check(w, error="ERROR: (Conflict) busy")      # a clear answer at once
-    assert json.loads((notes(w) / "run-0001.json").read_text())["refused"] == "Conflict" and w.run("-CheckOnly") == 0, w.said
+    assert "What counts is its own log" in lost_check(w, error="ERROR: (Conflict) busy", logged="Conflict")          # a clear answer alone closes nothing
+    assert not list(notes(w).glob("run-0001.json")) and w.run("-CheckOnly") == 0 and "says that it was refused" in w.said, w.said
+    assert json.loads((notes(w) / "run-0001.json").read_text())["refused"] == "Conflict"
     assert "gave no name" in lost_check(w, logged="Conflict")                                     # the answer was lost; the log has it
     assert w.run("-CheckOnly") == 0 and "says that it was refused" in w.said, w.said
     assert "gave no name" in lost_check(w, logged="GatewayTimeout")                                # failed, but not refused
     assert w.run("-CheckOnly") == 2 and "nobody knows" in w.receipt["why"]
+
+
+@pytest.mark.parametrize("more", [{"operationId": "another"}, {"operationName": {"value": "Microsoft.App/jobs/write"}}, {"resourceId": "/subscriptions/s/resourceGroups/g/providers/Microsoft.App/jobs/job-voice"},
+                                  {"status": {"value": "Succeeded"}}, {"status": {"value": "Accepted"}}, {"subStatus": {"value": "InternalServerError"}}, {"category": {"value": "Policy"}}])
+def test_point_4_a_refusal_with_anything_beside_it_is_none(w, more):
+    """Same number, but another record, operation or resource, or a word against it: the note stays open and nothing is asked again."""
+    lost_check(w, logged="Conflict")
+    failed = next(e for e in w.load()["activity"] if e["status"]["value"] == "Failed")
+    w.edit(lambda x: x["activity"].append({**failed, **more}))
+    starts = sum("/start" in c[1] for c in w.load()["calls"])
+    assert w.run("-CheckOnly") == 2 and not list(notes(w).glob("run-*.json")) and sum("/start" in c[1] for c in w.load()["calls"]) == starts, w.receipt["why"]
+    assert "nobody knows" in w.receipt["why"], w.receipt["why"]
 
 
 def test_point_4_a_run_is_known_by_its_number_and_only_one_may_have_it(w):
@@ -894,15 +923,30 @@ def test_point_4_a_run_is_known_by_its_number_and_only_one_may_have_it(w):
 def test_point_4_admins_evidence_is_whole_reviewed_and_approved(w):
     lost_check(w)
     ask = (notes(w) / "ask-0001.json").read_text()
-    good = {**EVIDENCE, "note": sha(ask), "number": json.loads(ask)["number"], "seen_at": iso(minutes=-1)}
-    file = notes(w) / "evidence-0001.json"
-    for bad, why in (({"note": "0" * 64}, "not about"), ({"outcome": "probably not"}, "neither"), ({"what_it_says": "it never ran"}, "statement alone"), ({"seen_at": iso(hours=9)}, "not seen after"), ({"reviewed_by": "ADMIN"}, "second reader"), ({"outcome": "ended"}, "does not name the run")):
-        file.write_text(json.dumps({**good, **bad}))
-        assert w.run("-CheckOnly", "-Evidence", sha(file.read_text())) == 2 and why in w.receipt["why"], w.receipt["why"]
-    file.write_text(json.dumps(good))
+    run = json.loads(ask)["path"] + "/executions/job-reader-h0555"
+    ended = {"outcome": "ended", "run": run, "status": "Succeeded", "start": iso(minutes=-0.2), "end": iso(minutes=-0.5)}
+    bad = (({"note": "0" * 64}, "not about"), ({"number": "0"}, "not about"), ({"outcome": "probably not"}, "neither"), ({"what_it_says": "it never ran"}, "statement alone"), ({"seen_at": iso(hours=9)}, "not seen after"),
+           ({"reviewed_by": "ADMIN"}, "second reader"), ({"reviewed_by": " admin "}, "second reader"), ({"seen_by": ""}, "second reader"), ({"seen_by": None}, "second reader"), ({"reviewed_by": None}, "second reader"), ({"outcome": "ended"}, "does not name the run"),
+           ({**ended, "start": None}, "does not name the run"), ({**ended, "run": run.replace("job-reader/", "job-voice/")}, "does not name the run"), ({**ended, "status": "Running"}, "does not name the run"),
+           ({**ended, "start": iso(hours=3)}, "do not fit"), ({**ended, "end": iso(hours=3)}, "do not fit"), ({**ended, "end": iso(minutes=-3)}, "do not fit"))
+    for over, why in bad:
+        assert w.run("-CheckOnly", "-Evidence", evidence(w, **over)) == 2 and why in w.receipt["why"], (over, w.receipt["why"])
+    assert not list(notes(w).glob("run-*.json"))
+    good = evidence(w)
     assert w.run("-CheckOnly") == 2 and "needs ADMIN's approval" in w.receipt["why"]
-    assert w.run("-CheckOnly", "-Evidence", sha(file.read_text())) == 0 and "closed by ADMIN's evidence" in w.said, w.said
+    assert w.run("-CheckOnly", "-Evidence", good) == 0 and "closed by ADMIN's evidence" in w.said, w.said
     assert w.run("-CheckOnly") == 0
+
+
+def test_point_4_evidence_against_azures_own_word_closes_nothing(w):
+    """ADMIN's file says that Azure did not take it; Azure's log says that it did. Then: he names a run that Azure describes otherwise."""
+    lost_check(w, logged="Conflict")
+    w.edit(lambda x: [e.update(status={"value": "Accepted"}) for e in x["activity"] if e["status"]["value"] == "Failed"])
+    assert w.run("-CheckOnly", "-Evidence", evidence(w)) == 2 and "says that it did" in w.receipt["why"], w.receipt["why"]
+    path = json.loads(sorted(notes(w).glob("ask-*.json"))[-1].read_text())["path"]
+    over = {"outcome": "ended", "run": path + "/executions/job-reader-00000003", "status": "Succeeded", "start": iso(), "end": iso(minutes=-0.5)}
+    assert w.run("-CheckOnly", "-Evidence", evidence(w, **over)) == 2 and "something else about job-reader-00000003 than Azure" in w.receipt["why"], w.receipt["why"]
+    assert not list(notes(w).glob("run-*.json"))
 
 
 def hidden(x, **over):
@@ -912,28 +956,45 @@ def hidden(x, **over):
     x["hide"] = ["job-reader-00000050"]
 
 
-def test_point_5_a_run_that_only_the_log_names_counts_like_any_other(w):
+def test_point_5_a_list_that_lacks_a_run_is_refused_however_short_it_is(w):
+    """Three runs in the list, and the log names a fourth, ended long ago."""
     w.edit(hidden)
-    assert w.run("-CheckOnly") == 0 and "job-reader-00000050 is missing in Azure's list; it was read by its own name" in w.said, w.said
+    for look in (["-CheckOnly"], []):
+        assert w.run(*look) == 2 and "is not whole: job-reader-00000050 is missing" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+    w.edit(lambda x: x.update(hide=[]))
+    assert w.run("-CheckOnly") == 0, w.said
+
+
+def test_point_5_a_list_that_lost_what_it_had_or_what_we_started_is_refused(w):
+    assert w.run("-CheckOnly") == 0, w.said
+    w.edit(lambda x: x.update(hide=["job-reader-00000002"]))                       # proven the last time; an older one is still there
+    assert w.run("-CheckOnly") == 2 and "is not whole" in w.receipt["why"] and "older ones are still in it" in w.receipt["why"], w.receipt["why"]
+    ours = next(r["name"] for r in w.load()["parts"]["job-reader"]["runs"] if "-h" in r["name"])
+    w.edit(lambda x: (x.update(hide=[ours]), x["logs"].pop(ours)))                 # the log lost it too; our own note still knows it
+    assert w.run("-CheckOnly") == 2 and f"is not whole: {ours} is missing" in w.receipt["why"], w.receipt["why"]
 
 
 @pytest.mark.parametrize("over", [{"status": "Running", "end": None}, {"status": "Unknown", "end": None}])
 def test_point_5_a_hidden_run_without_a_proven_end_stops_it_although_everything_is_stopped(w, over):
     w.edit(lambda x: hidden(x, start=iso(hours=2), **over))
-    assert w.run() == 2 and "job-reader-00000050 is not over" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+    assert w.run() == 2 and "job-reader-00000050 is missing" in w.receipt["why"] and w.changes == [], w.receipt["why"]
 
 
 def test_point_5_an_inventory_that_is_not_whole_stops_it(w):
     w.edit(lambda x: x["logs"].update({"job-reader-00000077": ["I was here"]}))
-    assert w.run() == 2 and "cannot be read" in w.receipt["why"] and w.changes == []
+    assert w.run() == 2 and "job-reader-00000077 is missing" in w.receipt["why"] and w.changes == []
     w.edit(lambda x: (x["logs"].pop("job-reader-00000077"), x.update(lasting_cut=True)))
     assert w.run() == 2 and "no whole answer" in w.receipt["why"] and w.changes == []
     w.edit(lambda x: (x.pop("lasting_cut"), x["parts"]["job-reader"].update(runs=[a_run("job-reader", n, start=iso(minutes=5), end=iso(minutes=4)) for n in range(1, 101)])))
     assert w.run() == 2 and "is cut off" in w.receipt["why"] and w.changes == []
 
 
-def test_point_5_the_name_of_another_job_is_not_mistaken(w):
-    w.edit(lambda x: x["logs"].update({"job-reader-two-00000001": ["another job whose name begins the same"]}))
+def test_point_5_an_unknown_record_is_never_dropped_silently(w):
+    """It could be a run of this job. Only another job that the plan knows by its longer name is another job."""
+    w.edit(lambda x: x["logs"].update({"job-reader-two-00000001": ["something"]}))
+    assert w.run("-CheckOnly") == 2 and "nobody knows what it is: job-reader-two-00000001" in w.receipt["why"], w.receipt["why"]
+    w.plan["other_jobs"] = ["job-reader-two"]
+    w.folder = w.tmp / "knows-it"
     assert w.run("-CheckOnly") == 0, w.said
 
 
@@ -969,7 +1030,7 @@ def test_point_6_the_rollout_begins_only_where_the_last_one_ended(w):
     anchor.write_text('{"result": "PASS"}')
     mark = sha('{"result": "PASS"}')
     with pytest.raises(tp.sp.NotWhole, match="other receipts"):                     # the test's plans name another first receipt
-        tp.sp.chain([anchor, first], pace=w.pace, anchor=(mark[:8], mark[-4:]))
+        tp.sp.chain([anchor, first], pace=w.pace, anchor=mark)
     links = tp.sp.link(first, [ANCHOR], pace=w.pace)
     assert tp.sp.link(second, [ANCHOR, links], pace=w.pace)["result"] == "PASS"
 
@@ -993,3 +1054,160 @@ def test_point_6_each_link_of_the_chain_is_read(w, how, why):
      "one proof": lambda: last(lambda d: d.update(stopped=[])), "too close": lambda: last(lambda d: d["stopped"][0].update(second=d["stopped"][0]["first"])), "another before": lambda: before.append(ANCHOR)}[how]()
     with pytest.raises(tp.sp.NotWhole, match=why):
         tp.sp.link(w.folder, before, pace=w.pace)
+
+
+# ------------------------------------------------------------------ review V14, round 3
+def patched(w, old, new, times=1):
+    """The engine with one more line, as if the computer were slow or something happened at exactly this moment."""
+    text = ENGINE.read_text()
+    assert text.count(old) == times, text.count(old)
+    file = w.tmp / "patched.psm1"
+    file.write_text(text.replace(old, new))
+    return file
+
+
+def run_with(w, engine, *args):
+    import test_r55_rollout as me
+    keep, me.ENGINE = me.ENGINE, engine
+    try:
+        return w.run(*args)
+    finally:
+        me.ENGINE = keep
+
+
+def states(w):
+    return [(d["step"], d["state"]) for d in (json.loads(f.read_text()) for f in sorted(w.folder.glob("cp-*.json")))]
+
+
+@pytest.mark.parametrize("what", ["ledger", "rest"])
+def test_round_3_the_clock_moves_on_while_the_note_is_written(w, what):
+    """The note is there, then the proofs are too old: nothing is sent, and both papers say so. Then everything is looked at again."""
+    line = "    $script:S.asked[$Doc.number] = @{ file = $f; ask = $Doc; closed = $null }\n"
+    slow = patched(w, line, line + f"    if ($Doc.Contains('step') -and -not $script:S.Contains('slow')) {{ $script:S.slow = 1; $script:S.{what}.at = $script:S.{what}.at.AddSeconds(-900) }}\n")
+    assert run_with(w, slow) == 0, w.said
+    assert states(w)[1:5] == [("voice-job", "intent"), ("voice-job", "not-sent"), ("voice-job", "intent"), ("voice-job", "arrived")] and w.changes == ALL
+    kept = [json.loads(f.read_text()) for f in sorted(notes(w).glob("run-*.json"))]
+    assert sum("withdrawn" in k for k in kept) == 1 and sum("done" in k for k in kept) == len(ALL)
+
+
+def test_round_3_when_every_note_takes_too_long_nothing_is_ever_sent(w):
+    line = "    $script:S.asked[$Doc.number] = @{ file = $f; ask = $Doc; closed = $null }\n"
+    slow = patched(w, line, line + "    if ($Doc.Contains('step')) { $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900) }\n")
+    assert run_with(w, slow) == 2 and "no quiet moment" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_round_3_the_clock_moves_on_during_the_last_wait_for_the_log(w):
+    """The proof from before the wait is too old at the end: a new one is made, and it is named in the receipt."""
+    line = "; $script:S.watched = $true; Say"
+    slow = patched(w, line, "; $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900)" + line)
+    assert run_with(w, slow, "-Stage", "1") == 0, w.said
+    assert w.receipt["last_look"] and {f.name[6:-5] for f in w.folder.glob("twice-*.json")} == set(w.receipt["last_look"])
+    assert w.run("-Stage", "1") == 2                                             # (without its last checkpoint)
+
+
+def test_round_3_what_was_resumed_during_the_last_wait_is_no_pass(w):
+    """ADMIN pressed Resume while the script waited for Azure's log. The proof from before the wait would still have been good."""
+    line = "; $script:S.watched = $true; Say"
+    change = f"; $x = Get-Content -Raw '{w.file}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String; $x.reports.'read-ledger'.admissionStopped = $false; [IO.File]::WriteAllText('{w.file}', ($x | ConvertTo-Json -Depth 60)); $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900)"
+    assert run_with(w, patched(w, line, change + line)) == 2 and "admissionStopped" in w.receipt["why"] and w.receipt["result"] == "STOPPED", w.receipt["why"]
+
+
+@pytest.mark.parametrize("over", [{"end": iso(hours=7)}, {"start": iso(hours=-3), "end": iso(hours=-4)}, {"end": iso(hours=-2)}, {"end": "yesterday"}, {"start": None}, {"start": "x"}, {"status": "Succeeded", "end": None}, {"status": "Stopped", "end": None}])
+def test_round_3_impossible_or_missing_times_of_an_ended_run_hold_everything(w, over):
+    w.edit(lambda x: x["parts"]["job-voice"]["runs"][1].update(over))
+    assert w.run() == 2 and "times are missing or impossible" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_round_3_a_run_that_came_and_went_right_before_the_change_needs_its_end_too(w):
+    """It is first seen in the very last look: ended, but without an end."""
+    line = "            # written down first, then the age is asked once more;"
+    late = json.dumps(a_run("job-voice", 9, start=iso(minutes=2), end=None))
+    (w.tmp / "late.json").write_text(late)
+    hook = "            Confirm-Now; if ($job -and (Confirm-OldRuns"
+    add = f"            if ($job -and -not $script:S.Contains('hooked')) {{ $script:S.hooked = 1; $x = Get-Content -Raw '{w.file}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String; $x.parts.'job-voice'.runs += (Get-Content -Raw '{w.tmp / 'late.json'}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String); [IO.File]::WriteAllText('{w.file}', ($x | ConvertTo-Json -Depth 60)) }}\n"
+    assert ENGINE.read_text().count(line) == 1
+    assert run_with(w, patched(w, hook, add + hook)) == 2 and "run job-voice-00000009 says Succeeded, but its times" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def lost_change(w):
+    """The first change was asked for, and nobody knows whether Azure took it."""
+    w.fault("--method patch", "refuse", error="ERROR: connection was reset")
+    w.pace = 0.00001
+    assert w.run() == 2 and "nobody knows whether Azure took it" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+    w.pace = 0.001
+
+
+def test_round_3_while_a_change_is_open_no_other_plan_can_be_sealed_or_run(w):
+    import test_r55_rollout_plans as tp
+    lost_change(w)
+    with pytest.raises(tp.sp.NotWhole, match="has not finished its evidence"):
+        tp.sp.link(w.folder, [ANCHOR], pace=0.00001)
+    for f in (*w.folder.glob("twice-*.json"), *w.folder.glob("activity-open.json")):      # and with all other evidence there, the open change itself
+        f.rename(f.with_name("aside-" + f.name))
+    with pytest.raises(tp.sp.NotWhole, match="nobody knows yet what became of voice-job"):
+        tp.sp.link(w.folder, [ANCHOR], pace=0.00001)
+    for f in w.folder.glob("aside-*"):
+        f.rename(f.with_name(f.name[6:]))
+    first, w.folder, w.plan["release"] = w.folder, w.tmp / "another", "5.5.0, another"
+    for look in (["-CheckOnly"], []):
+        assert w.run(*look) == 2 and "which another rollout or script sent" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+    w.folder, w.plan["release"] = first, "5.5.0"
+    w.run("-CheckOnly")                                                           # only so that the next line has its last checkpoint
+    w.pace = 0.00001
+    assert w.go_on("-Settle") == 2 and "nobody knows whether Azure took it" in w.receipt["why"]
+    w.pace = 0.001
+    found = evidence(w)
+    assert w.go_on("-Settle", "-Evidence", found) == 0 and w.receipt["result"] == "SETTLED" and states(w)[-1] == ("voice-job", "never"), w.said
+    got = tp.sp.link(w.folder, [ANCHOR], pace=w.pace)
+    assert got["done"] == {} and w.changes == []
+    assert w.go_on() == 2 and "Azure never took this change" in w.receipt["why"] and w.changes == []          # this plan never sends it again
+
+
+def test_round_3_a_change_that_azure_refused_by_its_own_word_is_settled_by_it(w):
+    w.fault("--method patch", "refuse", error="ERROR: connection was reset", logged="Conflict")
+    w.pace = 0.00001
+    assert w.run() == 2 and "Azure never took it; that is proven" in w.receipt["why"] and states(w)[-1] == ("voice-job", "never"), w.receipt["why"]
+    w.pace = 0.001
+    assert w.go_on("-Settle") == 0 and w.changes == [], w.said
+
+
+def test_round_3_evidence_against_what_azure_shows_settles_nothing(w):
+    """ADMIN wrote that Azure never took it, but the part is already as the change would have made it."""
+    lost_change(w)
+    found = evidence(w)
+    w.edit(lambda x: x["parts"]["job-voice"]["properties"]["template"]["containers"][0].update(image=NEW))
+    assert w.go_on("-Settle", "-Evidence", found) == 2 and "voice is neither as before nor as after" in w.receipt["why"] and ("voice-job", "never") not in states(w), w.receipt["why"]
+
+
+def test_round_3_a_step_that_arrived_but_is_not_good_can_be_left_by_a_new_plan_and_is_not_called_done(w):
+    import test_r55_rollout_plans as tp
+    w.edit(lambda x: x.update(health="Unhealthy"))
+    assert w.run() == 2 and "Unhealthy" in w.receipt["why"] and w.changes == ["job-voice", "ca-api"]
+    assert w.go_on("-Settle") == 0, w.said
+    got = tp.sp.link(w.folder, [ANCHOR], pace=w.pace)
+    assert list(got["done"]) == ["voice-job"] and got["not_good"] == ["api"] and got["end"]["api"]["revisions"] is None
+
+
+def test_round_3_the_chain_remembers_a_part_that_a_plan_in_between_does_not_name(w):
+    """First plan: voice job and API. Second: only the reader. The API is changed by hand before the second or before the third."""
+    import test_r55_rollout_plans as tp
+    assert w.run("-Stage", "1") == 0, w.said
+    w.new_plan()
+    del w.plan["parts"]["api"]
+    del w.plan["probes"]["api-new"]
+    by_hand = lambda x: x["parts"]["ca-api"]["properties"]["template"]["containers"][0]["env"].append({"name": "X", "value": "by hand"})  # noqa: E731
+    before = w.load()["parts"]["ca-api"]
+    w.edit(by_hand)
+    assert w.run() == 2 and "api is not as the last rollout left it" in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+    w.edit(lambda x: x["parts"].update({"ca-api": before}))
+    w.folder = w.tmp / "second"
+    assert w.run() == 0 and w.changes == ALL, w.said
+    links = [*w.plan["built_on"], tp.sp.link(w.folder, w.plan["built_on"], pace=w.pace)]
+    assert links[-1]["end"]["api"] == links[-2]["end"]["api"] and links[-1]["end"]["api"]["who"]["name"] == "ca-api"          # the last proven state goes on
+    w.edit(by_hand)
+    w.plan = {**plan(), "built_on": links}
+    for p in w.plan["parts"].values():
+        p["start"] = as_it_is(w.load()["parts"][p["name"]], p)
+        p["image_now"] = p["start"]["properties"]["template"]["containers"][0]["image"]
+    w.folder = w.tmp / "third"
+    assert w.run() == 2 and "api is not as the last rollout left it" in w.receipt["why"] and w.changes == ALL, w.receipt["why"]

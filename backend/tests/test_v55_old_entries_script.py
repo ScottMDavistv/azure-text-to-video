@@ -599,6 +599,8 @@ LANE = {"id": "/x/else", "type": "Microsoft.App/jobs"}
     (lambda s: s["others"].append({**VM, "type": "Microsoft.KeyVault/vaults"}), "failed"),                                                                  # it cannot be asked itself
     (lambda s: s["others"].append({**VM, "identity": {"type": "SystemAssigned, UserAssigned"}}), "does not show its identity whole"),
     (lambda s: s["others"].append({**VM, "identity": {"userAssignedIdentities": None}}), "does not show its identity whole"),
+    (lambda s: s["others"].append({**VM, "identity": {"type": "Whatever"}}), "does not show its identity whole"),                                            # none of Azure's four words
+    (lambda s: s["others"].append({**VM, "identity": {"type": "SystemAssigned", "userAssignedIdentities": ["/an/old/one"]}}), "does not show its identity whole"),
     (lambda s: s.update(miscount=1), "is not whole"), (lambda s: s["more_holders"].append(["id-v501-prod-render", LANE]), "was not looked at"),
     (lambda s: s["unlisted"].append("job-r184-lane-long"), "two lists do not agree"),
     (lambda s: (s["runs_as"].pop("job-v501-prod-render")), "another identity than")])
@@ -614,11 +616,13 @@ def test_a_resource_whose_identity_is_not_known_stops_every_change(run, break_it
 
 def test_resources_without_an_identity_stand_in_the_plan_and_a_new_one_stops_it(run):
     st = {**state(), "others": [VM, {"id": VID + "/secrets/x", "type": "Microsoft.KeyVault/vaults/secrets"}, {"id": "/x/own", "name": "own", "type": "T/t", "identity": {"type": "SystemAssigned"}},
-                              {"id": VID, "type": "Microsoft.KeyVault/vaults"}]}
+                              {"id": VID, "type": "Microsoft.KeyVault/vaults"}, {"id": "/x/other-vault/secrets/y", "type": "Microsoft.KeyVault/vaults/secrets"},
+                              {"id": "/x/none", "type": "T/t", "identity": {"type": "None"}}]}
     code, _, said = run(st, "rights")
     assert code == 0 and "shows no identity: vm, a Microsoft.Storage/storageAccounts" in flat(said) and f"shows no identity: {VAULT}, a Microsoft.KeyVault/vaults" in flat(said).lower().replace("microsoft.keyvault", "Microsoft.KeyVault"), said
     plan = run.file("rights", "plan")
-    assert json.loads(Path(plan[1]).read_text())["facts"]["withoutIdentity"] == sorted([{"id": "/x/vm", "kind": VM["type"]}, {"id": VID.lower(), "kind": "Microsoft.KeyVault/vaults"}], key=lambda x: x["id"])
+    assert json.loads(Path(plan[1]).read_text())["facts"]["withoutIdentity"] == sorted([{"id": "/x/vm", "kind": VM["type"]}, {"id": VID.lower(), "kind": "Microsoft.KeyVault/vaults"},
+                                                                                                      {"id": "/x/other-vault/secrets/y", "kind": "Microsoft.KeyVault/vaults/secrets"}], key=lambda x: x["id"])
     code, same, said = run.apply({**st, "others": [*st["others"], {**VM, "id": "/x/new"}]}, "rights", plan)
     assert code != 0 and same["writes"] == [] and "from the reviewed plan" in flat(said)
     assert run.apply(st, "rights", plan)[0] == 0
@@ -716,7 +720,7 @@ def test_the_lists_of_kinds_do_not_overlap_and_the_two_previews_are_asked_in_the
     kinds = {n: re.findall(r"'(Microsoft\.[A-Za-z/]+)'", re.search(rf"^\${n} = @\((.*?)\)$", text, re.M | re.S)[1]) for n in ("Settled", "Never")}
     itself = dict(re.findall(r"'(Microsoft\.[A-Za-z/]+)' = '(\d{4}-\d\d-\d\d-preview)'", re.search(r"^\$AskItself = .*$", text, re.M)[0]))
     every = [*kinds["Settled"], *kinds["Never"], *itself]
-    assert len(every) == len(set(every)) == 9 + 17 + 2 and set(itself) == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
+    assert len(every) == len(set(every)) == 9 + 18 + 2 and set(itself) == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
     assert not [k for k in every if k.lower().startswith(("microsoft.servicefabric/", "microsoft.blueprint/", "microsoft.machinelearningservices/"))]
 
 

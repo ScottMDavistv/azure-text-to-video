@@ -298,3 +298,32 @@ def test_the_way_back_from_the_lasting_record_proves_first_and_never_changes_a_p
     want = plan["probes"]["coverage"]["equals"]
     assert all(want[k] is True for k in ("ok", "fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle")) and want["open"] == 0
     sealed(plan, values(plan))
+
+
+# ------------------------------------------------------------------ review V14, round 3: the chain
+def test_the_first_link_is_exactly_the_receipt_of_5_4_4_and_its_own_field_says_pass(tmp_path):
+    assert sp.ANCHOR == "d41f7d2f25b789f1dfe67adfb7149730f53c70904491abb9fea87e410433a74e"
+    file = tmp_path / "r.json"
+    for text, good in (('{"result": "PASS", "step": "p26b-rollout"}', True), ('{"result": "STOPPED", "note": "no PASS"}', False), ('{"finalCheck": "PASS"}', False)):
+        file.write_text(text)
+        mark = sha256(text.encode()).hexdigest()
+        with pytest.raises(sp.NotWhole, match="not the receipt"):
+            sp.chain([file])                                                            # another file
+        if good:
+            assert sp.chain([file], anchor=mark)[0]["receipt"] == mark
+        else:
+            with pytest.raises(sp.NotWhole, match="not the receipt"):
+                sp.chain([file], anchor=mark)
+
+
+def test_a_part_that_moved_since_the_last_proven_state_is_not_sealed():
+    plan = json.loads(MP4.read_text())
+    v = values(plan)
+    v["START"]["api"].update(face="f" * 64, revisions={"r": 1})
+    end = {"who": {}, "face": "f" * 64, "revisions": {"r": 1}}
+    v["BUILT_ON"][-1]["end"] = {"api": end}
+    sealed(plan, v)
+    for odd in ({**end, "face": "0" * 64}, {**end, "revisions": {"r": 2}}):
+        v["BUILT_ON"][-1]["end"] = {"api": odd}
+        with pytest.raises(sp.NotWhole, match="api is not as"):
+            sealed(plan, v)

@@ -31,7 +31,7 @@ SECRET = re.compile(r"(^|_)(KEY|SECRET|TOKEN|PASSWORD|CONNECTION_STRING|SAS)(_|$
 IMAGE = re.compile(r"[a-z0-9.]+/[a-z0-9./_-]+@sha256:[0-9a-f]{64}")
 
 
-ANCHOR = ("d41f7d2f", "a74e")                                       # the 5.4.4 install, 5.4.4-I1, PASS: how its receipt's SHA-256 begins and ends
+ANCHOR = "d41f7d2f25b789f1dfe67adfb7149730f53c70904491abb9fea87e410433a74e"                    # the receipt of the 5.4.4 install, 5.4.4-I1
 TWICE = 300                                                     # seconds between the two proofs that an old program is stopped
 
 
@@ -93,22 +93,39 @@ def link(folder, before, *, pace=1):
     _need(receipts, f"{said} has no receipt")
     file, receipt = receipts[-1]
     _need(receipt["plan"] == plan_sha and receipt["script"] == cps[0]["script"] and receipt["last_checkpoint"] == last and receipt["pace"] == pace, f"{said}: the receipt does not belong to its checkpoints")
-    _need(receipt["result"] in ("PASS", "STAGE DONE", "STOPPED") and receipt["nobody_else"] is True, f"{said} has no result")
+    _need(receipt["result"] in ("PASS", "STAGE DONE", "STOPPED", "SETTLED") and receipt["nobody_else"] is True, f"{said} has no result")
     _need([(b["name"], b["receipt"]) for b in plan["built_on"]] == [(b["name"], b["receipt"]) for b in before], f"{said} was built on other receipts than these")
-    end = {n: {"face": face, "revisions": cps[0]["revisions"].get(n)} for n, face in cps[0]["base"].items()}
-    steps, done, begun = {s["id"]: s for g in plan["stages"] for s in g["steps"]}, {}, {}
+    open_ = sorted(f.name[6:-5] for f in folder.glob("twice-*.json"))
+    _need(open_ == sorted(receipt["last_look"]) and not list(folder.glob("activity-open.json")), f"{said} has not finished its evidence; run it once more with -Settle")
+    who = {n: {k: p[k] for k in ("kind", "group", "name")} for n, p in plan["parts"].items()}
+    end = {n: {"who": who[n], "face": face, "revisions": cps[0]["revisions"].get(n)} for n, face in cps[0]["base"].items()}
+    _need(set(end) == set(who), f"{said}: its first checkpoint does not name every part")
+    for n, was in ((before[-1]["end"] or {}) if before else {}).items():                       # it began where the one before it ended; what it does not name stays as it was proven
+        _need(n not in end or end[n] == {**was, **({"revisions": end[n]["revisions"]} if was["revisions"] is None else {})}, f"{said} did not begin where {before[-1]['name']} ended: {n}")
+        end.setdefault(n, was)
+    steps, done, begun, arrived = {s["id"]: s for g in plan["stages"] for s in g["steps"]}, {}, {}, set()
     for cp in cps[1:]:
         if cp["state"] == "intent":
             begun[cp["step"]] = cp
         elif cp["state"] == "not-sent":
             begun.pop(cp["step"])
+        elif cp["state"] == "never":                                   # proven: Azure never took it
+            _need(begun.pop(cp["step"])["number"] == cp["number"], f"{said}: {cp['step']} is settled by something else")
+        elif cp["state"] == "arrived":
+            _need(begun[cp["step"]]["number"] == cp["number"] and begun[cp["step"]]["after"] == cp["after"], f"{said}: {cp['step']} is settled by something else")
+            arrived.add(cp["step"])
         elif cp["state"] == "done":
             was = begun.pop(cp["step"])
+            _need(cp["step"] in arrived, f"{said}: nothing says that step {cp['step']} arrived")
             _need(cp["step"] in steps and was["after"] == cp["after"] and was["from"] == end[cp["part"]]["face"], f"{said}: step {cp['step']} does not follow from the one before it")
-            end[cp["part"]] = {"face": cp["after"], "revisions": cp["revisions"]}
+            end[cp["part"]] = {**end[cp["part"]], "face": cp["after"], "revisions": cp["revisions"]}
             done[cp["step"]] = sorted(_stopped(cp["stopped"], pace))
         else:
             _need(False, f"{said}: an unknown checkpoint")
+    lost = sorted(set(begun) - arrived)
+    _need(not lost, f"{said}: nobody knows yet what became of {', '.join(lost)}. No other plan can be sealed before it is settled (-Settle)")
+    for name, cp in begun.items():                                     # it arrived, but it was not found good: the state is known, the step is not done
+        end[cp["part"]] = {**end[cp["part"]], "face": cp["after"], "revisions": None}
     for name, drained in done.items():                                 # a revision that one step switched off, and a later one of the same plan proved
         s = steps[name]
         if "stop_revision" in s:
@@ -118,7 +135,7 @@ def link(folder, before, *, pace=1):
             _need(drained, f"{said}: step {name} did not prove twice that the old program is stopped")
     if receipt["result"] == "PASS":
         _need(set(done) == set(steps) and not begun and receipt["activity_confirmed"] is True, f"{said} says PASS, but not every step is done")
-    return {"name": plan["name"], "plan": plan_sha, "receipt": sha256(file.read_bytes()).hexdigest(), "result": receipt["result"], "last": last, "left_open": sorted(begun), "done": done, "end": end}
+    return {"name": plan["name"], "plan": plan_sha, "receipt": sha256(file.read_bytes()).hexdigest(), "result": receipt["result"], "last": last, "not_good": sorted(begun), "done": done, "end": end}
 
 
 def chain(paths, *, pace=1, anchor=ANCHOR):
@@ -126,15 +143,10 @@ def chain(paths, *, pace=1, anchor=ANCHOR):
     _need(paths and Path(paths[0]).is_file(), "the chain begins with the receipt of the 5.4.4 install (--receipts)")
     raw = Path(paths[0]).read_bytes()
     sha = sha256(raw).hexdigest()
-    _need(sha.startswith(anchor[0]) and sha.endswith(anchor[1]) and b"PASS" in raw, f"{Path(paths[0]).name} is not the receipt of the 5.4.4 install")
+    _need(sha == anchor and json.loads(raw.decode("utf-8-sig")).get("result") == "PASS", f"{Path(paths[0]).name} is not the receipt of the 5.4.4 install")
     out = [{"name": "5.4.4-I1", "receipt": sha, "result": "PASS", "done": {}, "end": None}]
     for p in paths[1:]:
-        new = link(Path(p), out, pace=pace)
-        if out[-1]["end"]:                                             # each rollout began where the one before it ended
-            first = json.loads((Path(p) / "cp-0001.json").read_text(encoding="utf-8"))
-            for part, was in out[-1]["end"].items():
-                _need(part not in first["base"] or (first["base"][part], first["revisions"].get(part)) == (was["face"], was["revisions"]), f"{new['name']} did not begin where {out[-1]['name']} ended: {part}")
-        out.append(new)
+        out.append(link(Path(p), out, pace=pace))
     return out
 
 
@@ -214,6 +226,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         only = plan.get("only_active", {}).get(name)
         _need(only is None or now["activeRevisions"] == [only], f"{name} has other active revisions than {only}")
         p["start"] = now
+        was = (built_on[-1]["end"] or {}).get(name)
+        _need(was is None or (now.get("face") == was["face"] and (was["revisions"] is None or now.get("revisions") == was["revisions"])), f"{name} is not as {built_on[-1]['name']} left it")
     for s in out:
         _need(s["id"] in before.get(plan["name"], {}), f"{s['id']} is left out, other steps need it, and no receipt shows that it is done")
         _need(installed(s, start), f"{s['id']} is left out, other steps need it, and the start does not show that it is installed")

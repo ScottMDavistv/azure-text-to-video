@@ -42,7 +42,8 @@ Limits, said plainly:
     Who belongs to a group it cannot see, so any group that can read a value stops it. Who may GIVE rights is listed.
     What runs as an old reader comes from Azure's own list for that identity (a preview of Microsoft's), compared with the list of all
     resources and with each program's own definition; if they differ or one is not whole, it stops. A resource that shows no identity stops
-    it too, unless its kind is on a short list in this file, with its source; each one that is passed over is printed and stands in the plan.
+    it too, unless its kind is on a short list in this file, with its source; each one that is passed over is printed and stands in the plan
+    (the entries of our own vault are not; they run as nobody).
     It cannot see the assignments of Azure Blueprints: they lie at the subscription, not in the list of resources.
     So "no reader is left" means: no right of any of these kinds. It is not a promise about what somebody may be given tomorrow.
   - From outside the vault's network only the present version of an entry can be switched off. Step 3 needs the vault's own address,
@@ -202,7 +203,7 @@ $Unlisted = @('microsoft.servicefabric/', 'microsoft.blueprint/', 'microsoft.mac
 $Settled = @('Microsoft.App/containerApps', 'Microsoft.App/jobs', 'Microsoft.App/managedEnvironments', 'Microsoft.CognitiveServices/accounts', 'Microsoft.ContainerRegistry/registries', 'Microsoft.Insights/metricAlerts',
              'Microsoft.Insights/scheduledQueryRules', 'Microsoft.OperationalInsights/workspaces', 'Microsoft.Storage/storageAccounts')
 # 2. No version of (b), previews included, knows an identity for it
-$Never = @('Microsoft.AlertsManagement/smartDetectorAlertRules', 'Microsoft.Insights/activityLogAlerts', 'Microsoft.Insights/components', 'Microsoft.ManagedIdentity/userAssignedIdentities', 'Microsoft.Network/loadBalancers',
+$Never = @('Microsoft.AlertsManagement/smartDetectorAlertRules', 'Microsoft.Insights/activityLogAlerts', 'Microsoft.Insights/components', 'Microsoft.KeyVault/vaults/secrets', 'Microsoft.ManagedIdentity/userAssignedIdentities', 'Microsoft.Network/loadBalancers',
            'Microsoft.Network/natGateways', 'Microsoft.Network/networkInterfaces', 'Microsoft.Network/networkSecurityGroups', 'Microsoft.Network/networkWatchers', 'Microsoft.Network/privateDnsZones',
            'Microsoft.Network/privateDnsZones/virtualNetworkLinks', 'Microsoft.Network/privateEndpoints', 'Microsoft.Network/publicIPAddresses', 'Microsoft.Network/routeTables', 'Microsoft.Network/virtualNetworks',
            'Microsoft.OperationsManagement/solutions', 'Microsoft.Portal/dashboards')
@@ -211,8 +212,10 @@ $AskItself = @{ 'Microsoft.KeyVault/vaults' = '2026-10-01-preview'; 'Microsoft.I
 # the user-assigned identities that a resource shows. An identity that is shown only in part is not passed over
 function Users-Of($Doc, [string]$Name) {
     if (-not (Has $Doc 'identity')) { return , @() }
-    $i = $Doc['identity']; $u = @($(if ((Has $i 'userAssignedIdentities') -and $i['userAssignedIdentities'] -is [System.Collections.IDictionary]) { $i['userAssignedIdentities'].Keys | ForEach-Object { Norm $_ } | Sort-Object }))
-    if (-not (Has $i 'type') -or ([string]$i['type'] -like '*UserAssigned*') -ne [bool]$u.Count) { throw "$Name does not show its identity whole; stop and report" }
+    $i = $Doc['identity']; $map = $(if ($i -is [System.Collections.IDictionary]) { $i['userAssignedIdentities'] }); $type = $(if ((Has $i 'type')) { ([string]$i['type']) -replace ' ', '' })
+    $u = @($(if ($map -is [System.Collections.IDictionary]) { $map.Keys | ForEach-Object { Norm $_ } | Sort-Object }))
+    # one of Azure's four words, and with it exactly the map that belongs to it
+    if ($type -inotin @('None', 'SystemAssigned', 'UserAssigned', 'SystemAssigned,UserAssigned') -or ($null -ne $map -and $map -isnot [System.Collections.IDictionary]) -or ($type -like '*UserAssigned') -ne [bool]$u.Count) { throw "$Name does not show its identity whole; stop and report" }
     return , $u
 }
 # every attribute of a right as Azure shows it. One that is missing, or one that this program does not know, is not passed over
