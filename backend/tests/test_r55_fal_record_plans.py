@@ -125,11 +125,12 @@ def test_a_lost_answer_is_looked_up_and_nothing_is_sent_twice(tmp_path, page, pa
 def test_a_record_that_is_not_whole_yet_does_not_count_and_going_on_finishes_it(tmp_path, page):  # noqa: F811
     """Runs that end well while the first two rounds are not done: the step waits, stops in the end, and -Continue sends nothing again."""
     w = stood(tmp_path, page, SIX)
-    w.plan["stages"][0]["steps"][1]["watch"]["minutes"] = 150
+    w.pace = 0.0002                                                       # the first run has to run out of time, the second one needs all of it
     w.edit(lambda x: [r.update(receipt_valid=False) for r in x["lines"] if r["stage"] == "coverage"])
     assert w.run() == 2 and "3 good runs" in w.receipt["why"] and "does not count: record.receipt_valid" in w.said, w.said[-3000:]
     assert coverage(w) == {"writer": ["record"], "reader": ["both"]} and len(w.changes) == 2
     w.edit(lambda x: [r.update(receipt_valid=True) for r in x["lines"] if r["stage"] == "coverage"])
+    w.pace = 0.001
     assert w.go_on() == 0 and w.receipt["result"] == "PASS" and len(w.changes) == 2, w.said[-3000:]
 
 
