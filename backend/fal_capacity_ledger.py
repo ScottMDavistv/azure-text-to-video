@@ -2764,7 +2764,7 @@ class Ledger:
         fact known from that time is in it unchanged, every bill and tag is in the ledger, and it joins what was covered before.
         ``kind``: "recent" goes on from what is covered; "sweep" reads an old piece again, for what came late; "check" reads
         the place of a contradiction again; "dense" says that a piece holds too much for one run, so the next one is smaller;
-        "failed" that Fal gave no answer; "unusable" that it did, and that the answer could not be read or sent whole. All three leave
+        "failed" that it is proven that nothing came; "unusable" that something came or may have, and could not be read or sent whole. All three leave
         their exact list and time as an open row at once.
         A contradiction is a row of its own (``covissue:``) from the moment it is seen. It keeps each disputed fact: what had to
         be there and what was shown. Each one is settled only when two complete reads of two finished runs, each with its own claim
@@ -2981,11 +2981,11 @@ class Ledger:
         """WorkSpace's rule of January 1, 2027: a failed piece that Fal cannot be asked about any more blocks for good if it was not read
         whole twice before. If it was, by two rounds with lasting receipts and no claim in both, it stays on record as a part of the
         residual (``covaged:``, ``residual``) together with those receipts, and blocks until ADMIN accepts exactly that:
-        ``_residual_terms`` names it. Only reads that Fal did not answer or that did not finish. An answer that could not be used, or a
-        doubt about a fact, has a row of its own and never becomes a residual."""
+        ``_residual_terms`` names it. Only reads that are proven to have brought nothing. An answer that could not be used, a part of one
+        (``unfinished`` too), what nobody knows, or a doubt about a fact has a row of its own and never becomes a residual."""
         cut, last = _fact_time(now - COVERAGE_AGAIN_UNTIL), _fact_time(now - COVERAGE_LAST_ASKED)
         for r in self._holes(acct, feed, me):
-            if r["problem"] in ("read_failed", "unfinished") and r["since"] < last and r["closedBy"] != me:
+            if r["problem"] == "read_failed" and r["since"] < last and r["closedBy"] != me:
                 end = min(cut, r["to"])
                 names = self._read_twice(acct, feed, r["since"], end)
                 if names and len(json.dumps(names)) <= 30_000:
@@ -3078,14 +3078,21 @@ class Ledger:
     def _issue_facts(self, acct, row, left=True):
         """The disputed facts of one row, each with its number ``n`` and its ``id``: this row, number, and everything that was expected and
         shown. ``left``: only those that two lasting receipts have not settled."""
-        name = row["RowKey"][len("covissue:"):]
-        kept = self._get("covfact:" + name)
-        fields = {k: v for k, v in (kept or {}).items() if k not in ("PartitionKey", "RowKey")}
-        if row["unrecorded"] or self._hash(fields) != row["factsDigest"]:
-            return []                                                # nobody can say any more which facts these were: the row just stays open
-        every = [d for n in range(COVERAGE_ISSUE_TEXTS) for d in json.loads(fields.get(f"d{n}") or "[]")]
-        sights = self._sights(acct, row, every) if left else {}
+        every = self._kept_facts(row) or []                          # unknown: nobody can settle it, and ``_settled`` keeps the row open
+        name, sights = row["RowKey"][len("covissue:"):], self._sights(acct, row, every) if left and every else {}
         return [{**d, "n": n, "id": self._hash(name, n, d)[:32]} for n, d in enumerate(every) if len(sights.get(str(n), ())) < 2]
+
+    def _kept_facts(self, row):
+        """Every disputed fact of this row exactly as it was written down, or None: then nobody can say any more which facts these were.
+        Never to be mixed up with an empty list of what is left."""
+        kept = self._get("covfact:" + row["RowKey"][len("covissue:"):])
+        if row["unrecorded"] or kept is None:
+            return None
+        fields = {k: v for k, v in kept.items() if k not in ("PartitionKey", "RowKey")}
+        if self._hash(fields) != row["factsDigest"]:
+            return None
+        every = [d for n in range(COVERAGE_ISSUE_TEXTS) for d in json.loads(fields.get(f"d{n}") or "[]")]
+        return every if every and len(every) == int(row["count"]) else None
 
     def _sights(self, acct, row, every=None):
         """{fact number: the receipts that settle it}: each an unchanged lasting receipt of a whole read of its own time, by a finished
@@ -3118,7 +3125,7 @@ class Ledger:
         if row["final"]:                                             # looked at once in full; from then on: nothing of the proof is gone or changed
             pieces = [self._get(x) for x in json.loads(row["runs"])]
             return bool(row.get("proof")) and all(r is not None and self._piece_intact(acct, r) for r in pieces) and row["proof"] == self._proof(row, pieces)
-        return self._ended(row["closedBy"]) and not row["unrecorded"] and self._issue_facts(acct, row) == [] and self._get("covfact:" + row["RowKey"][len("covissue:"):]) is not None
+        return self._ended(row["closedBy"]) and self._kept_facts(row) is not None and self._issue_facts(acct, row) == []
 
     def _proof(self, row, pieces=None):
         """One digest over everything a settled dispute rests on: its facts, every row that says what was shown, and the receipts

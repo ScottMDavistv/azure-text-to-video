@@ -93,7 +93,7 @@ def test_1_at_the_real_speed_a_slow_piece_is_on_record(monkeypatch):
             n = len(slow)
             w.minutes(ok=False)
             seen.append((len(slow) > n, w.problem()))
-        assert slow and rows(w, "covhole:") and all(p == "answer_not_usable" for late, p in seen if late) and any("read_failed" in k[1] for k in rows(w, "covhole:"))      # until an ordinary read that holds its time too, or its own
+        assert slow and rows(w, "covhole:") and all(p == "answer_not_usable" for late, p in seen if late) and not any("read_failed" in k[1] for k in rows(w, "covhole:"))      # Fal did answer, only too late      # until an ordinary read that holds its time too, or its own
     w.caught_up()
     w.minutes()
     assert usable(w) == (True, True)
@@ -122,7 +122,7 @@ def test_1_a_run_that_cannot_say_it_leaves_it_to_the_next_one(w, monkeypatch, ho
     assert json.loads(w.run.state.store["row"]["unread"])
     w.run.state.store["row"].update(owner="", claimUntil=0.0)           # a killed run's claim ends by itself after four minutes
     w.minutes(ok=False)
-    assert [r for r in w.ledger._rows(f"covhole:{feed}:" + ("answer_not_usable:" if how == "breaks" else "read_failed:")) if r["since"] <= lo and hi <= r["to"] or r["before"] and r["before"] <= lo and hi <= r["beforeTo"]]
+    assert [r for r in w.ledger._rows(f"covhole:{feed}:" + "answer_not_usable:") if r["since"] <= lo and hi <= r["to"] or r["before"] and r["before"] <= lo and hi <= r["beforeTo"]]
     assert "unread" not in w.run.state.store["row"]
     w.caught_up(20)
     w.minutes()
@@ -610,8 +610,9 @@ def test_what_fal_answered_is_never_noted_as_not_answered(w):
     times = [(at + n * HOUR, at + (n + 1) * HOUR) for n in range(5)]
     source.coverage_tried = [("bill", *t) for t in times]
     source.coverage_reads = [("bill", kind, *t, []) for kind, t in zip(("recent", "dense", "unusable", "failed"), times)]
-    assert [k for _, k, _, _ in source.coverage_open()] == ["unusable", "dense", "unusable", "failed", "failed"]      # the last one: still going on
-    assert [k for _, k, _, _ in source.coverage_open(broke=True)][-1] == "unusable"
+    assert [k for _, k, _, _ in source.coverage_open()] == ["unusable", "dense", "unusable", "failed", "unusable"]      # the last one was still going on: nobody knows
+    source.coverage_reads = []
+    assert {k for _, k, _, _ in source.coverage_open()} == {"unusable"}
 
 
 def test_a_residual_without_its_digest_blocks_and_an_older_note_is_read(w, monkeypatch, often):
@@ -619,4 +620,245 @@ def test_a_residual_without_its_digest_blocks_and_an_older_note_is_read(w, monke
     del w.table.rows[(PK, row["RowKey"])]["proof"]
     assert w.problem() == "aged_out" and usable(w) == (False, False) and w.ledger.read_coverage(w.collector)["problem"] == "aged_out"
     at = w.clock()
-    assert jobs._unread_items(json.dumps([["req", at.isoformat(), (at + HOUR).isoformat()]])) == [("req", "failed", at, at + HOUR)]
+    assert jobs._unread_items(json.dumps([["req", at.isoformat(), (at + HOUR).isoformat()]])) == [("req", "unusable", at, at + HOUR)]
+
+
+# ================================================================== WorkSpace, round 4 (January 1, 2027): one case each of H1 and H2
+def resolved_not_sealed(w):
+    """A dispute that two good reads settled, before the one full look seals it."""
+    one, two = two_disputes(w)
+    for f in (one, two):
+        read(w, [f], **moment(f)), read(w, [f], **moment(f))
+    (row,) = w.ledger._rows("covissue:req:")
+    assert row["state"] == "resolved" and row["final"] is False and not issues(w)
+    return one, two
+
+
+@pytest.mark.parametrize("how", ["gone", "changed", "empty", "one fact less", "another number"])
+def test_h1_a_resolved_dispute_without_its_exact_facts_is_never_settled(w, how):
+    one, two = resolved_not_sealed(w)
+    (key,), (head,) = rows(w, "covfact:req:"), rows(w, "covissue:req:")
+    kept = w.table.rows[key]
+    if how == "gone":
+        del w.table.rows[key]
+    elif how == "changed":
+        kept["d0"] = kept["d0"].replace("missing", "other")
+    elif how == "empty":
+        for k in [k for k in kept if k.startswith("d")]:
+            del kept[k]
+    elif how == "one fact less":
+        kept["d0"] = json.dumps(json.loads(kept["d0"])[:1])
+    else:                                                                  # the small row no longer says how many they were
+        w.table.rows[head]["count"] = 1
+    for again in range(4):                                                 # at once, and after more good reads
+        assert len(issues(w)) == 1 and w.problem() == "contradicted" and usable(w) == (False, False)
+        assert read(w, [one, two])["state"] == "complete"
+    (row,) = w.ledger._rows("covissue:req:")
+    assert row["final"] is False and not row.get("proof") and len(issues(w)) == 1 and w.ledger.read_coverage(w.collector)["problem"] == "contradicted"
+
+
+def test_h1_with_its_facts_intact_it_is_settled_and_sealed(w):
+    one, two = resolved_not_sealed(w)
+    for _ in range(3):
+        read(w, [one, two])
+    (row,) = issues(w, "resolved")
+    assert row["final"] is True and row["proof"] and not issues(w) and w.problem() != "contradicted"
+
+
+def test_h1_unknown_facts_are_not_an_empty_list_of_what_is_left(w):
+    resolved_not_sealed(w)
+    (row,) = w.ledger._rows("covissue:req:")
+    assert w.ledger._issue_facts(w.acct(), row) == [] and len(w.ledger._kept_facts(row)) == 2      # every one is settled
+    (key,) = rows(w, "covfact:req:")
+    w.table.rows[key]["added"] = "x"
+    assert w.ledger._issue_facts(w.acct(), row) == [] and w.ledger._kept_facts(row) is None        # nobody knows
+
+
+class Scripted:
+    """Fal, one answer after another: (status, body), an error, or a number of seconds that pass before the next one comes."""
+
+    def __init__(self, *answers):
+        self.answers, self.now = list(answers), [0.0]
+
+    def __call__(self, method, url, headers, body, timeout):
+        a = self.answers.pop(0)
+        if isinstance(a, (int, float)):
+            self.now[0] += a
+            a = self.answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a[0], json.dumps(a[1]).encode() if not isinstance(a[1], bytes) else a[1]
+
+    def reader(self):
+        r = les.FalReader(self, lambda: ("kid:billing-secret", "kid:requests-secret"), clock=lambda: self.now[0], sleep=lambda s: None, budget_seconds=60)
+        r.begin()
+        return r
+
+
+def page(more):
+    return 200, {"items": [{"n": 1}], "next_cursor": "c1" if more else None, "has_more": more}
+
+
+def unconnected():
+    e = OSError("no route")
+    e.never_connected = True
+    return e
+
+
+@pytest.mark.parametrize("name,answers,nothing", [
+    ("Fal's own error", [(500, b"{}")], True), ("Fal says too often, twice", [(429, b"{}"), (429, b"{}")], True), ("no connection", [unconnected()], True),
+    ("Fal's own error, late", [61, (503, b"{}")], True),
+    ("one page, then an error", [page(True), (500, b"{}")], False), ("one page, then no connection", [page(True), unconnected()], False), ("one page, then nothing in time", [page(True), OSError("timeout")], False),
+    ("one page, then the time is over", [page(True), 61, page(False)], False), ("a whole answer, too late", [61, page(False)], False),
+    ("something broke, and nobody knows when", [OSError("reset")], False), ("a part of a page", [(206, b"{}")], False), ("moved", [(302, b"")], False),
+    ("half a page", [(200, b'{"items": [')], False), ("no status at all", [(None, b"")], False)], ids=lambda x: x if isinstance(x, str) else "")
+def test_h2_only_what_is_proven_to_have_brought_nothing_is_no_answer(name, answers, nothing):
+    reader = Scripted(*answers).reader()
+    with pytest.raises(les.ReadFailed) as got:
+        reader.pages("models/requests/by-endpoint", [], "items")
+    assert isinstance(got.value, les.NoAnswer) is nothing
+    first = type(got.value)
+    with pytest.raises(les.ReadFailed) as got:                             # the same question again in this run: the same word from memory
+        reader.pages("models/requests/by-endpoint", [], "items")
+    assert type(got.value) is first
+
+
+def test_h2_after_the_time_is_over_nothing_is_asked_and_that_is_known():
+    fal = Scripted(page(False))
+    reader = fal.reader()
+    fal.now[0] = 59.5
+    with pytest.raises(les.NoAnswer):
+        reader.pages("models/requests/by-endpoint", [], "items")
+    assert reader.calls == 0
+
+
+@pytest.mark.parametrize("error,known", [("ConnectTimeout", True), ("ReadTimeout", False), ("ConnectionError", False), ("ChunkedEncodingError", False)])
+def test_h2_the_real_transport_says_so_only_when_no_connection_was_made(error, known):
+    import requests
+
+    class Session:
+        trust_env = True
+
+        def request(self, *a, **k):
+            raise getattr(requests.exceptions, error)("synthetic")
+    reader = les.FalReader(les.requests_send(Session()), lambda: ("kid:billing-secret", "kid:requests-secret"))
+    reader.begin()
+    with pytest.raises(les.ReadFailed) as got:
+        reader.get("account/billing", [])
+    assert isinstance(got.value, les.NoAnswer) is known
+
+
+def test_h2_the_real_transport_that_hangs_or_breaks_in_the_middle_is_not_no_answer():
+    import time
+
+    class Body:
+        status_code = 200
+
+        def __init__(self, hangs):
+            self.hangs = hangs
+
+        def iter_content(self, chunk_size):
+            yield b"{"
+            if self.hangs:
+                time.sleep(3)
+            raise OSError("reset")
+
+        def close(self):
+            pass
+    for hangs in (False, True):
+        session = type("S", (), {"request": lambda self, *a, **k: Body(hangs)})()
+        reader = les.FalReader(les.requests_send(session), lambda: ("kid:billing-secret", "kid:requests-secret"), budget_seconds=1.5 if hangs else 60)
+        reader.begin()
+        with pytest.raises(les.ReadFailed) as got:
+            reader.get("account/billing", [])
+        assert not isinstance(got.value, les.NoAnswer)
+
+
+def spoiled(w, monkeypatch, how, since):
+    """From now on the piece of requests that begins at ``since`` is answered like this. The other lists are fine."""
+    from urllib.parse import parse_qsl, urlsplit
+    real, hit = type(w.fal).__call__, []
+
+    def call(self, method, url, headers, body, timeout):
+        q = dict(parse_qsl(urlsplit(url).query))
+        if "by-endpoint" not in url or L._fact_time(L._utc(q["start"].replace("Z", "+00:00"))) != since:
+            return real(self, method, url, headers, body, timeout)
+        hit.append(q.get("cursor"))
+        if how == "a partial read":
+            return (500, b"{}") if "cursor" in q else (200, b'{"items": [], "next_cursor": "c", "has_more": true}')
+        if how == "a late response":
+            w.run.source.reader.deadline = float("-inf")
+            return real(self, method, url, headers, body, timeout)
+        if how == "the process dies first":
+            raise SystemExit
+        return 500, b"{}"                                                 # Fal's own word that there is nothing
+    monkeypatch.setattr(type(w.fal), "__call__", call)
+    return hit
+
+
+def next_round(w, feed="req"):
+    """The next round of this list begins now, at the edge of what Fal shows. Returns where."""
+    begin = w.ledger._askable_from(w.acct(), w.clock() + timedelta(minutes=1))
+    w.table.rows[(PK, "cov:" + feed)].update(sweepTo=begin, roundFrom=begin, roundAt="", sweptAt=(w.clock() - 2 * DAY).isoformat())
+    return begin
+
+
+def one_run(w):
+    try:
+        w.minutes(ok=False)
+    except SystemExit:
+        w.run.state.store["row"].update(owner="", claimUntil=0.0)          # a killed run's claim ends by itself after four minutes
+
+
+@pytest.mark.parametrize("then", ["it ages out", "it is read whole"])
+@pytest.mark.parametrize("how", ["a partial read", "a late response", "the process dies first", "proven no answer"])
+def test_h2_a_part_a_late_one_and_an_interrupted_one_never_age_into_a_residual(w, monkeypatch, often, how, then):
+    w.accept()
+    w.minutes(2)
+    w.days(91, every=24)
+    w.minutes(2)
+    w.caught_up()
+    for _ in range(600):
+        if len(rows(w, "covround:req:")) >= 4:                              # the two of the start, and two whole ones since
+            break
+        w.minutes()
+    with monkeypatch.context() as m:
+        for _ in range(12):                                                # a round begins at the minute of the run that reads it
+            since = next_round(w)
+            hit = spoiled(w, m, how, since)
+            one_run(w)
+            if hit:
+                break
+        assert hit
+    if how == "the process dies first":
+        one_run(w)                                                         # the next one finds the note and tells the writer
+    mine = [(p, a) for p, a, _ in gaps(w) if a <= since]
+    word = "read_failed" if how == "proven no answer" else "answer_not_usable"
+    assert word in [p for p, _ in mine] and (how == "proven no answer" or "read_failed" not in [p for p, _ in mine]) and usable(w)[0] is False
+    if then == "it is read whole":
+        w.minutes(15)
+        assert not gaps(w) and w.problem() is None and usable(w) == (True, True)
+        return
+    w.clock.step(hours=23)
+    w.minutes(40)
+    w.accept()
+    w.minutes()
+    residual_rows = [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    if how == "proven no answer":
+        assert residual_rows and w.problem() is None and usable(w) == (True, True)
+    else:
+        assert not residual_rows and w.problem() == "answer_not_usable" and usable(w) == (False, False)
+
+
+def test_h2_a_read_in_parts_that_did_not_finish_is_no_residual_either(w, monkeypatch, often):
+    """Its first part came, so Fal did answer."""
+    since = edge(w, monkeypatch, rounds=2)
+    (key,) = [k for k in rows(w, "covhole:bill:read_failed:") if w.table.rows[k]["state"] == "open"]
+    row = w.table.rows.pop(key)
+    name = key[1].replace("read_failed", "unfinished")
+    w.table.rows[(PK, name)] = {**row, "RowKey": name, "problem": "unfinished"}
+    w.table.versions[(PK, name)] = 1
+    w.clock.step(hours=23)
+    w.minutes(30)
+    w.accept()
+    assert since in [a for p, a, _ in gaps(w) if p == "unfinished"] and usable(w) == (False, False) and not [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]

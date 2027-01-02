@@ -84,7 +84,8 @@ class ReadFailed(Exception):
 
 
 class NoAnswer(ReadFailed):
-    """Fal gave no answer at all, or not in time. Every other ``ReadFailed`` is an answer that this reader cannot use."""
+    """Proven: nothing of the list came. It was never asked for, no connection was made, or Fal itself answered with an error. Every
+    other ``ReadFailed`` is an answer that this reader cannot use, a part of one, one that came too late, or not known."""
 
 
 class TooMuch(ReadFailed):
@@ -277,12 +278,13 @@ class FalReader:
                                         deadline=self.deadline, clock=self.clock)
             else:
                 status, raw = self.send(method, url, headers, body, min(REQUEST_TIMEOUT_SECONDS, left))
-        except Exception:
-            raise NoAnswer("transport") from None
+        except Exception as exc:                 # only what was never connected is known to have brought nothing
+            raise (NoAnswer if getattr(exc, "never_connected", False) else ReadFailed)("transport") from None
+        refused = type(status) is int and 400 <= status <= 599       # Fal's own word that there is no list in it
         if self.clock() > self.deadline:
-            raise NoAnswer("finished after the tick deadline")
+            raise (NoAnswer if refused else ReadFailed)("finished after the tick deadline")
         if status != 200:
-            raise NoAnswer("http %d" % (status if type(status) is int else 0))
+            raise (NoAnswer if refused else ReadFailed)("http %d" % (status if type(status) is int else 0))
         if type(raw) is not bytes or len(raw) > MAX_PAGE_BYTES:
             raise ReadFailed("page shape")
         try:
@@ -292,7 +294,7 @@ class FalReader:
         if type(doc) is not dict:
             raise ReadFailed("page shape")
         if self.clock() > self.deadline:                      # step 3i3: parsing counts too
-            raise NoAnswer("finished after the tick deadline")
+            raise ReadFailed("finished after the tick deadline")
         return doc
 
     def past_deadline(self):
@@ -310,12 +312,16 @@ class FalReader:
                              json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
 
     def pages(self, path, params, items_key, key="billing", limit=MAX_PAGES):
-        """Every page until has_more=false, by the exact cursor chain. Returns the items. More than ``limit`` pages: TooMuch."""
+        """Every page until has_more=false, by the exact cursor chain. Returns the items. More than ``limit`` pages: TooMuch. Once
+        one page came, a later one that does not come is a part of an answer, never no answer."""
         base = API + path + "?" + urlencode(params)
         items, cursor, seen = [], None, set()
         for _ in range(limit):
             url = base if cursor is None else base + "&" + urlencode([("cursor", cursor)])
-            page = self._request("GET", url, key=key)
+            try:
+                page = self._request("GET", url, key=key)
+            except NoAnswer as exc:
+                raise (ReadFailed if cursor is not None else NoAnswer)(str(exc)) from None
             if set(page) != {items_key, "next_cursor", "has_more"} or type(page[items_key]) is not list:
                 raise ReadFailed("page shape")
             items.extend(page[items_key])
@@ -511,23 +517,24 @@ class FalEvidenceSource:
                 rows += self._bills(start, end) if feed == "bill" else self._tags(start, end)      # the same answer, read once
         return rows
 
-    def coverage_open(self, broke=False):
-        """What this tick began to read and nobody will take from it: [(feed, kind, start, end)]. What Fal did answer,
-        usable or not, is never noted as if there had been no answer; ``broke``: the tick stopped with an error of its own, which the last answer may have caused."""
-        known = {(feed, start, end): kind if kind == "dense" else "unusable" for feed, kind, start, end, _ in list(self.coverage_reads) if kind != "failed"}
-        tried = list(self.coverage_tried)
-        return [(x[0], known.get(x, "unusable" if broke and x == tried[-1] else "failed"), x[1], x[2]) for x in tried]
+    def coverage_open(self):
+        """What this tick began to read and nobody will take from it: [(feed, kind, start, end)]. Only what is
+        proven to have brought nothing is noted as ``failed``. What Fal did answer, usable or not, and what was still going on and nobody
+        knows, is ``unusable``."""
+        known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads) if kind in ("dense", "failed")}
+        return [(x[0], known.get(x, "unusable"), x[1], x[2]) for x in list(self.coverage_tried)]
 
     def coverage_plan(self, generation):
         """Every list and time that a run of this generation may read for the writer, from the writer's answer alone. The runner
-        notes it before the first call: whatever then happens to the run, the next one can say what was not read."""
+        notes it before the first call: whatever then happens to the run, the next one can say what was not read. What became of it is
+        not known then, so it is noted as ``unusable``: a run that dies can never turn an answer into no answer."""
         if not self.coverage:
             return []
         now, out = self.clock(), []
         for feed in COVERAGE_PART:
-            out += [(feed, "failed", start, now) for start in self._coverage_from(feed, now)]
+            out += [(feed, "unusable", start, now) for start in self._coverage_from(feed, now)]
         if self.coverage_only or self._history_run(generation):
-            out += [(w["feed"], "failed", _utc(w["from"]), _utc(w["to"])) for w in self.coverage.get("next") or [] if w["kind"] != "sweep" or self._again(generation)]
+            out += [(w["feed"], "unusable", _utc(w["from"]), _utc(w["to"])) for w in self.coverage.get("next") or [] if w["kind"] != "sweep" or self._again(generation)]
         return out
 
     def _again(self, generation):
@@ -543,14 +550,16 @@ class FalEvidenceSource:
         return generation % COVERAGE_SWEEP_EVERY == 2 or self._history_waits() and generation % HISTORY_EVERY == 0 or self.coverage.get("oldList") is not True
 
     def _read_facts(self, feed, kind, start, end, limit):
-        """One read for the writer, or None. ``dense``: more than one run can carry."""
+        """One read for the writer, or None. ``dense``: more than one run can carry. ``failed``: proven that nothing came."""
         self.coverage_tried.append((feed, start, end))
+        part = False
         try:
             try:
                 facts = self._facts(feed, start, end, limit=limit, alone=kind != "recent" or end != self._tick_now)
             except TooMuch:
                 if kind != "recent" or end != self._tick_now:
                     raise
+                part = True
                 facts = self._facts(feed, start, end, limit=limit, alone=True)      # the shared list reaches back further than this needs
             if (kind != "recent" or end != self._tick_now) and len(facts) > COVERAGE_WINDOW:
                 raise TooMuch("facts")
@@ -563,7 +572,7 @@ class FalEvidenceSource:
                 self.coverage_reads.append((feed, "unusable", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:dense")
         except (ReadFailed, KeyError, TypeError, ValueError) as exc:          # the writer keeps it: this list and this time are open
-            self.coverage_reads.append((feed, "failed" if isinstance(exc, NoAnswer) else "unusable", start, end, []))
+            self.coverage_reads.append((feed, "failed" if isinstance(exc, NoAnswer) and not part else "unusable", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:{kind}")
         return None
 
@@ -1059,12 +1068,18 @@ def requests_send(session=None):
             if deadline is not None:
                 left = deadline - clock()
                 if left <= 0:
-                    raise TimeoutError("fal read deadline")
+                    late = TimeoutError("fal read deadline")
+                    late.never_connected = True
+                    raise late
                 req_timeout = min(timeout, left)
             else:
                 req_timeout = timeout
-            r = s.request(method, url, headers=headers, data=body, timeout=req_timeout, allow_redirects=False,
-                          stream=True)
+            try:
+                r = s.request(method, url, headers=headers, data=body, timeout=req_timeout, allow_redirects=False,
+                              stream=True)
+            except requests.exceptions.ConnectTimeout as exc:
+                exc.never_connected = True                               # R246: nothing was sent, so nothing can have come
+                raise
             try:
                 buf = bytearray()
                 for chunk in r.iter_content(chunk_size=16384):

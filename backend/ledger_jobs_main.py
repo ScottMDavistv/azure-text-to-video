@@ -225,8 +225,8 @@ def _unread_text(items):
 
 
 def _unread_items(text):
-    """The note of an earlier run. One without a kind is of an earlier build of R246: nothing says that Fal had answered."""
-    each = [x if len(x) == 4 else [x[0], "failed", *x[1:]] for x in json.loads(text or "[]")]
+    """The note of an earlier run. One without a kind is of an earlier build of R246: nothing says what Fal had answered."""
+    each = [x if len(x) == 4 else [x[0], "unusable", *x[1:]] for x in json.loads(text or "[]")]
     return [(feed, kind, datetime.fromisoformat(start), datetime.fromisoformat(end)) for feed, kind, start, end in each]
 
 
@@ -424,10 +424,10 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
 
 
-        def unread(broke=False):
+        def unread():
             """This run ends without its word: what it began to read is open. If even this cannot be noted, all it might have read is."""
             if getattr(source, "coverage", None):
-                claim.write(unread=_unread_text(owed + source.coverage_open(broke)))
+                claim.write(unread=_unread_text(owed + source.coverage_open()))
         try:
             rows = _bounded(lambda: list(_source_rows(source, epoch, next_gen, deadline)), budget, cap=None)
             if time.monotonic() > deadline:              # step 3i3: a result after the cutoff is discarded
@@ -436,7 +436,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             unread()
             return 2, {"halted": "evidence source timed out", "epoch_rolled": rolled}
         except Exception:
-            unread(broke=True)
+            unread()
             return 2, {"halted": "evidence source failed", "epoch_rolled": rolled}
         unread()                                                 # what Fal did answer, before the first publish: should this run stop there, the next one knows it
         if _check_generations(rows, epoch, next_gen) is None:
