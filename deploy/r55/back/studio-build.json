@@ -1,0 +1,14 @@
+{
+ "what": "Studio's way back: 5.4.4 that also reads what 5.5 writes (R243, R256, R219)",
+ "branch": "claude/v5.4.4-gateway-way-back",
+ "commit": "0fc579ee1d9365211e327fb8fea533c310938906",
+ "build_type": "r54",
+ "context_sha256": "b29ba369cc304f5276495379229ca02763f0a5993caddd2b8403ea155512441b",
+ "page_sha256": "194badb21b3ba2c3da2c940d3c6a9a9f12a3969d94ddbf4cce05c3c0b6d571b9",
+ "gateway_sha256": "9534b2c2a1553a5e72bd5cc3aaee530d26a648462b5d482eff0df025eaf69e9e",
+ "versions_sha256": "8885130e35139b5c51187280b558a3829be4d274ef11cbe44ea42eda6a95850c",
+ "lists_sha256": "f04453c109aba88ffa3782678c1d778f8f39837aa0cbd00a2ee49483b0b4781d",
+ "reads_sha256": "a0686204f2d92b1a7c71eb5153d85e1358fc57f41c6b0fa2480baf2d3e9bbe18",
+ "repository": "v43/bc54864a6f2a/studio",
+ "registry": "acrv437adb5497afca.azurecr.io"
+}

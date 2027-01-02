@@ -166,6 +166,14 @@
   }
  },
  "off_at_start": {},
+ "way_back": {
+  "build": "back/studio-build.json",
+  "needed_by": [
+   "back-studio"
+  ],
+  "image": "@@STUDIO_BACK_IMAGE@@",
+  "page": "@@PAGE_SHA256@@"
+ },
  "stages": [
   {
    "name": "no new video with all languages in one file: the API first, then the voice job",
