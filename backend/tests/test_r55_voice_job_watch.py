@@ -242,7 +242,9 @@ def test_7_a_last_look_without_an_answer_sends_nothing_and_leaves_nothing_open(v
     assert len(list((v.tmp / ".r55-rollout/notes").glob("ask-*"))) == 1
 
 
-@pytest.mark.parametrize("over,code", [({}, 0), ({"alive": True}, 2), ({"start": iso(minutes=10)}, 2)])
+@pytest.mark.parametrize("over,code", [({}, 0), ({"alive": True}, 2), ({"start": 10}, 2)])
 def test_3_a_failed_run_without_an_end_is_over_by_the_rollouts_own_rule_or_hold_and_never_back(v, over, code):
+    if "start" in over:                                              # minutes ago, counted now: on GitHub half an hour can lie between reading this file and this test
+        over = {"start": iso(minutes=over["start"])}
     v.edit(lambda x: x["parts"][NAME]["runs"].append(a_run(NAME, 3, status="Failed", **{"start": iso(hours=1), **over})))
     assert v.look() == code and ('"verdict": "OK"' if code == 0 else '"verdict": "HOLD"') in v.said, v.said

@@ -32,7 +32,10 @@ elif a[0] == "rest":
         if st["other"] and st["other"][0] == st["reads"]:        # somebody else changes the Studio API just before this read
             list(st["apps"].values())[st["other"][1]]["optionalClaims"]["idToken"].append({"name": "theirs", "source": None, "essential": False, "additionalProperties": []})
         save()
-        print(json.dumps(app))
+        show = json.loads(json.dumps(app))
+        if isinstance(show.get("optionalClaims"), dict):             # as the real Graph answered on Jan 1, 2027: a fourth, empty list beside every claim
+            show["optionalClaims"].setdefault("kerberosTicket", st["fourth"])
+        print(json.dumps(show))
     else:
         claims = json.load(open(a[a.index("--body") + 1][1:], encoding="utf-8"))["optionalClaims"]
         st["writes"] += 1
@@ -62,7 +65,7 @@ def claim(name, *more):
 def state(**over):
     have = {"idToken": [claim("email"), claim("groups", "sam_account_name", "emit_as_roles")],
             "accessToken": [claim("ipaddr"), claim("groups", "dns_domain_and_sam_account_name")], "saml2Token": [claim("a"), claim("b")]}
-    return {"tenant": "773e9051-c546-4b75-9432-90f4f8242660", "writes": 0, "reads": 0, "other": None, "lose": None, "apps": {
+    return {"tenant": "773e9051-c546-4b75-9432-90f4f8242660", "writes": 0, "reads": 0, "other": None, "lose": None, "fourth": [], "apps": {
         STUDIO: {"id": ID[0], "appId": STUDIO, "api": {"requestedAccessTokenVersion": 2}, "optionalClaims": have},
         LEDGER: {"id": ID[1], "appId": LEDGER, "api": {"requestedAccessTokenVersion": 2}, "optionalClaims": None}}, **over}
 
@@ -199,3 +202,23 @@ def test_only_the_approved_file_is_used(run):
 def test_another_tenant_stops_before_any_write(run, before):
     code, st, _ = run(before)
     assert code != 0 and st["writes"] == 0
+
+
+def test_after_a_stop_in_between_a_new_look_finishes_only_what_is_missing(run):
+    """January 1, 2027, live: the first app had its two claims, the script stopped at the unknown fourth list, the second app was untouched."""
+    half = state()
+    half["apps"][STUDIO]["optionalClaims"] = {"accessToken": [claim("auth_time"), claim("amr")], "idToken": [], "saml2Token": []}
+    code, st, said = run.apply(half)
+    assert code == 0 and st["writes"] == 1 and "Studio API : already so" in said and "Ledger writer : changed and read back" in said and "Both apps read once more: as decided" in said
+    assert claims(st)[STUDIO] == claims(half)[STUDIO] and names(st, LEDGER) == ["auth_time", "amr"]
+    code, back, _ = run.undo(st)
+    assert code == 0 and names(back, STUDIO) == ["auth_time", "amr"] and names(back, LEDGER) == []       # only what this receipt added
+
+
+@pytest.mark.parametrize("fourth", [[claim("groups", "cloud_only_group_sids")], None, {}, "", 0])
+def test_a_fourth_list_that_is_not_empty_writes_nothing(run, fourth):
+    assert run(state())[0] == 0
+    baseline = run.file("baseline")
+    code, st, said = run.apply(state(fourth=fourth), baseline)
+    assert code != 0 and st["writes"] == 0 and "kerberosTicket is not empty" in said
+    assert run(state(fourth=fourth))[0] != 0

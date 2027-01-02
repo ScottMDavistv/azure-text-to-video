@@ -17,7 +17,8 @@ Every other optional claim stays as it is. No permission, role, secret, redirect
 Azure resource is touched. Today's programs ignore the two claims.
 
 Microsoft's write replaces all three lists at once. So:
-  - every read must show all three lists, each claim complete; otherwise nothing is written;
+  - every read must show all three lists, each claim complete; otherwise nothing is written. A fourth list, for Kerberos tickets, may be
+    there only if it is empty;
   - -Apply writes only while both apps are exactly as in the reviewed baseline. Right before EACH write BOTH are read again: the one
     that is next must be as decided, the other as this run has left it. After the last write both are read once more, as a pair;
   - before each write a new file of its own says what is about to be sent; it is never written over. The receipt says what was
@@ -60,7 +61,10 @@ function Checked-Lists($Claimed, [string]$Who) {
     $o = [ordered]@{ accessToken = @(); idToken = @(); saml2Token = @() }
     if ($null -eq $Claimed) { return $o }                         # said by Microsoft itself: this app has no optional claims
     if ($Claimed -isnot [System.Collections.IDictionary]) { throw "$Who : the optional claims are not complete; nothing is written" }
-    foreach ($k in $Claimed.Keys) { if ($k -cnotin $Kinds) { throw "$Who : an unknown list of claims; nothing is written" } }
+    # Seen live on Jan 1, 2027: as soon as an app has optional claims, Microsoft also shows a fourth list, for Kerberos tickets (a
+    # documented preview). This script never sends it, so it must be there and empty, or not there at all; anything in it is a stop.
+    if ($Claimed.Contains('kerberosTicket') -and ($Claimed['kerberosTicket'] -isnot [array] -or $Claimed['kerberosTicket'].Count -ne 0)) { throw "$Who : the list kerberosTicket is not empty; nothing is written" }
+    foreach ($k in $Claimed.Keys) { if ($k -cne 'kerberosTicket' -and $k -cnotin $Kinds) { throw "$Who : an unknown list of claims; nothing is written" } }
     foreach ($k in $Kinds) {
         if (-not $Claimed.Contains($k) -or $Claimed[$k] -isnot [array]) { throw "$Who : the list $k is missing; nothing is written" }
         foreach ($c in $Claimed[$k]) {
