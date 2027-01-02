@@ -18,6 +18,7 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | `r246/` | The lasting Fal record (R246): plans 6, 7 and 9, their order and ways back. See `r246/README.md`. Not approved; sealing refuses them while `held_for` stands in them |
 | `back/r246-record.json` | The way back when only plan 6 is in effect |
 | `back/r246.json` | The way back from the lasting Fal record (R246), when it was switched on. Never automatic |
+| `back/studio.json` | Takes Studio back to the prepared 5.4.4 after the first one-file video or HD voice. Never automatic. Plan 1 has to be finished first. Meanwhile Studio has no page for saved clips, their bin and the Fal keys |
 | `voice_job.ps1` | Watches what the voice job really costs; the way back to every five minutes |
 | `checks/*.py` | Eight programs that only read. They run inside existing jobs and print one line |
 | `keys/` | Lane 3: the Fal keys |

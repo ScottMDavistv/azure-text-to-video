@@ -87,4 +87,4 @@ Players differ. What each one can do is filled in after the test: VLC, Windows M
 Open: full test run, GitHub's checks, reviews by WorkSpace, rehearsal, install and live tests.
 
 ## 9. Way back
-Close the switch first, as the table in section 6 says; then the earlier program. After the first one-file video or HD voice, Studio's gateway goes back only to a prepared 5.4.4 build that can read them. *Open: this build is being made and has to be proven before plan 1.*
+Close the switch first, as the table in section 6 says; then the earlier program. After the first one-file video or HD voice, Studio's gateway goes back only to a prepared 5.4.4 build that can read them. It is coded and tested offline (branch `claude/v5.4.4-gateway-way-back`). *Open: its image has to be built and written down before the second half of plan 1.*
