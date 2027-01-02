@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PARTS = 16
 BY_TEST = re.compile(r"/test_[^/]*rollout[^/]*\.py$|/test_[^/]*old_entries_script\.py$|/test_r55_coverage[^/]*\.py$")
+REHEARSES = re.compile(r"^(from|import) test_r55_rollout\b", re.M)
 UNKNOWN = 2
 SECONDS = {      # measured on GitHub, January 1, 2027; only to divide the work evenly. What is not here counts as UNKNOWN
     "test_r55_segments.py": 206, "test_r53_redo.py": 181, "test_r53_acceptance.py": 150, "test_r55_voice_job_watch.py": 128,
@@ -47,7 +48,10 @@ def files(root=ROOT):
 
 
 def by_test(every):
-    return [f for f in every if BY_TEST.search("/" + f)]
+    """By name, and every file that uses the rehearsals of the rollout: also one that is written later under another name."""
+    def rehearses(f):
+        return (ROOT / f).is_file() and bool(REHEARSES.search((ROOT / f).read_text(encoding="utf-8")))
+    return [f for f in every if BY_TEST.search("/" + f) or rehearses(f)]
 
 
 def whole(every, parts=PARTS):
