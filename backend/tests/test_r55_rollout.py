@@ -1391,12 +1391,25 @@ def test_round_5_settle_gives_azures_log_its_20_minutes(w):
     assert (datetime.now(timezone.utc) - ended).total_seconds() >= 12 and datetime.fromisoformat(w.receipt["ended"].replace("Z", "+00:00")) >= ended + timedelta(seconds=12)
 
 
-def test_round_5_after_a_stop_settle_still_looks_at_everything(w):
-    """The short way is only for a good end."""
+@pytest.mark.parametrize("then,why", [
+    (lambda x: x["reports"].update({"read-ledger": {**FACTS, "postedNano": "2"}, "read-services": {"stopped": True, "waiting": 0, "stops": 6}}), None),
+    (lambda x: x["reports"].update({"read-ledger": {**FACTS, "dispatchStopped": False}}), "dispatchStopped is not what the plan says"),
+    (lambda x: x["reports"].update({"read-services": {"stopped": False, "waiting": 0, "stops": 4}}), "stopped is not what the plan says"),
+    (lambda x: x["reports"].update({"read-ledger": {**FACTS, "plan": "a1"}}), "plan is not what the plan says"),
+    (lambda x: x["parts"]["job-voice"]["properties"]["template"]["containers"][0]["env"].append({"name": "X", "value": "by hand"}), "voice is not as the last run left it")])
+def test_round_6_settle_after_a_stop_asks_for_both_stops_and_every_part_but_not_for_the_old_amounts(w, then, why):
+    """ADMIN pressed Resume after the stop, and then both Stops again."""
     w.edit(lambda x: x.update(health="Unhealthy"))
     assert w.run() == 2 and w.receipt["counts"] is True, w.said
-    w.edit(lambda x: x["reports"].update({"read-services": {"stopped": True, "waiting": 0, "stops": 6}}))
-    assert w.go_on("-Settle") == 2 and "are not as they were" in w.receipt["why"], w.receipt["why"]
+    assert f"Do not press Resume yet. First:  -Settle -Continue {w.receipt['last_checkpoint']}" in w.said
+    w.edit(then)
+    changes = w.changes
+    if why:
+        assert w.go_on("-Settle") == 2 and why in w.receipt["why"] and "not finished its evidence" in sealable(w), w.receipt["why"]
+    else:
+        assert w.go_on("-Settle") == 0 and list(sealable(w)["done"]) == ["voice-job"], w.said
+        assert w.go_on() == 2 and "are not as they were" in w.receipt["why"]             # this plan itself does not go on after a Resume
+    assert w.changes == changes
 
 
 def test_round_5_a_later_run_cannot_spoil_a_finished_rollout(w):
@@ -1581,3 +1594,97 @@ def test_round_5_only_an_empty_list_says_that_no_copy_of_a_failed_run_is_left(w,
 def test_round_5_no_answer_is_no_empty_list_of_runs(w, monkeypatch, reply):
     answers(w, monkeypatch, "job execution list", reply)
     assert w.run() == 2 and "Azure gave no list of the runs of" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+# ------------------------------------------------------------------ review V14, round 6
+CLOSED = "Complete-Evidence $end $cps; Close-Activity; "
+
+
+def test_round_6_the_power_fails_at_the_end_of_settle(w):
+    """The window is closed, and no receipt says so yet."""
+    assert w.run("-Stage", "1") == 0, w.said
+    last = w.receipt["last_checkpoint"]
+    dead = patched(w, CLOSED, CLOSED + "[Environment]::Exit(9); ")
+    assert run_with(w, dead, "-Settle", "-Continue", last, "-ScriptSha", sha(ENGINE.read_text())) == 9 and not list(w.folder.glob("activity-open.json"))
+    assert w.receipt["result"] == "STAGE DONE"
+    assert w.run("-Settle", "-Continue", last) == 0 and w.receipt["counts"] is True and "nothing to settle" not in w.said, w.said
+    assert len(sealable(w)["done"]) == 4
+
+
+def test_round_6_the_clock_was_set_back_before_settle(w):
+    """The receipt of -Settle began earlier than the one before it, by this computer's clock."""
+    assert w.run("-Stage", "1") == 0, w.said
+    old = sorted(w.folder.glob("receipt-*.json"))[-1]
+    later = old.with_name(f"receipt-{(datetime.now(timezone.utc) + timedelta(hours=1)).strftime('%Y%m%dT%H%M%S')}000Z.json")
+    old.rename(later)
+    assert w.go_on("-Settle") == 0 and w.receipt["result"] == "SETTLED", w.said
+    assert sorted(w.folder.glob("receipt-*.json"))[-1].name == later.name.replace("000Z", "001Z") and len(sealable(w)["done"]) == 4
+
+
+def test_round_6_a_later_run_cannot_spoil_a_settled_rollout_with_a_step_that_was_not_good(w):
+    w.edit(lambda x: x.update(health="Unhealthy"))
+    assert w.run() == 2, w.said
+    last = w.receipt["last_checkpoint"]
+    assert w.go_on("-Settle") == 0, w.said
+    last, was = w.receipt["last_checkpoint"], sealable(w)
+    assert was["not_good"] == ["api"]
+    w.edit(lambda x: x.update(health="Healthy"))
+    for args in (["-CheckOnly"], ["-Settle", "-Continue", last]):
+        assert w.run(*args) == 0 and sealable(w) == was, w.said
+    w.edit(lambda x: x["reports"].update({"read-services": {"stopped": True, "waiting": 0, "stops": 6}}))
+    for args in (["-CheckOnly"], ["-Settle", "-Continue", last], ["-Continue", last]):
+        w.run(*args)
+        assert sealable(w) == was, w.said
+
+
+def test_round_6_nothing_is_harmless_while_a_step_of_an_app_is_open(w):
+    """Somebody switched on a third revision of the app that our step left in between."""
+    w.edit(lambda x: x.update(health="Unhealthy"))
+    assert w.run() == 2, w.said
+    w.edit(lambda x: x["parts"]["ca-api"]["revisions"].update(older={"active": True, "template": {"containers": [container()]}}))
+    w.edit(lambda x: x["activity"].append(event(w, **{**WHO, "operationName": {"value": "Microsoft.App/containerApps/revisions/activate/action"}, "eventTimestamp": iso(seconds=1)})))
+    assert w.go_on("-Settle") == 2 and len(entries(w)) == 1, w.receipt["why"]
+    assert w.go_on("-Settle", "-Evidence", harmless(w, entries(w)[0])) == 2 and "while a step of api is open" in w.receipt["why"] and "not finished its evidence" in sealable(w), w.receipt["why"]
+
+
+def test_round_6_after_a_crash_settle_gives_the_log_its_20_minutes_from_its_own_start(w):
+    """The program died in the last look, long after its last checkpoint; no receipt."""
+    dead = patched(w, LOOKED, "    [Environment]::Exit(9)\n" + LOOKED)
+    w.pace = 0.03
+    cps = lambda: sorted(w.folder.glob("cp-*.json"))  # noqa: E731
+    try:
+        run_with(w, dead, "-Stage", "1", "-ScriptSha", sha(ENGINE.read_text()))
+    except IndexError:                                                             # there is no receipt to read
+        pass
+    last = sha(cps()[-1].read_text())
+    import time
+    time.sleep(3)
+    began = datetime.now(timezone.utc)
+    assert w.run("-Settle", "-Continue", last) == 0 and (datetime.now(timezone.utc) - began).total_seconds() >= 36, w.said
+    assert len(sealable(w)["done"]) == 4
+
+
+def epoch(w, n):
+    w.edit(lambda x: x["reports"].update({"read-ledger": {**FACTS, "collectorEpoch": n}}))
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_round_6_the_ledgers_own_epoch_may_rise_if_the_plan_says_so(w, named):
+    """A run of the balance reader was cut off between two steps: the ledger begins a new epoch by itself."""
+    w.plan["probes"]["ledger"]["keep"].append("collectorEpoch")
+    if named:
+        w.plan["probes"]["ledger"]["moves"] = ["collectorEpoch"]
+    epoch(w, 2)
+    assert w.run("-Stage", "1") == 0, w.said
+    epoch(w, 3)
+    if not named:
+        assert w.go_on() == 2 and "are not as they were" in w.receipt["why"] and w.changes == FIRST
+        return
+    assert w.go_on() == 0 and w.changes == ALL, w.said
+    kept = [json.loads(f.read_text()) for f in w.folder.glob("evidence-*.json")]
+    assert {k["report"]["collectorEpoch"] for k in kept if k.get("check") == "ledger"} == {2, 3}                          # both stay in the evidence
+
+
+def test_round_6_a_check_may_let_nothing_move_that_it_does_not_keep(w):
+    w.plan["probes"]["ledger"]["moves"] = ["stopVersion"]
+    assert w.run() == 2 and "does not keep" in w.receipt["why"] and w.load()["calls"] == []

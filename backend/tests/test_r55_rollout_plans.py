@@ -334,3 +334,14 @@ def test_a_part_that_moved_since_the_last_proven_state_is_not_sealed():
         v["BUILT_ON"][-1]["end"] = {"api": odd}
         with pytest.raises(sp.NotWhole, match="api is not as"):
             sealed(plan, v)
+
+
+def test_only_the_ledgers_own_epoch_may_move_and_every_plan_says_so():
+    """It rises by itself when a run of the balance reader is cut off. A Resume still shows in the stop number, which may not move."""
+    seen = 0
+    for f in sorted((ROOT / "deploy/r55").rglob("*.json")):
+        for name, q in json.loads(f.read_text()).get("probes", {}).items():
+            assert q.get("moves", []) == (["collectorEpoch"] if name == "ledger" else []), f"{f.name}: {name}"
+            seen += name == "ledger"
+            assert name != "ledger" or {"collectorEpoch", "stopVersion", "postedNano"} <= set(q["keep"]), f.name
+    assert seen >= 16

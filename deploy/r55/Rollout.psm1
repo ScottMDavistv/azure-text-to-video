@@ -633,10 +633,14 @@ function Test-Refusal($mine, $Ask) {
 # The ledger is stopped and as it was, and so is everything else in ``gates`` (the voice services are stopped and empty). The age counts
 # from before the checks were started. One read may end a step and begin the next, only while it is fresh and nothing was changed since.
 function Test-Fresh { $l = $script:S.ledger; return ($null -ne $l -and $l.changes -eq $script:S.changes -and ((Now) - $l.at).TotalSeconds -le [int]$script:S.plan.ledger_fresh_seconds) }
+# What has to stay as it was at the start: everything that is kept, except what the plan names in ``moves``. That moves by itself and says nothing about money or a Stop.
+function Get-Lasting($v) {
+    $o = [ordered]@{}; foreach ($q in $v.PSBase.Keys) { $o[$q] = [ordered]@{}; foreach ($k in $v[$q].PSBase.Keys) { if (@(Get-Field $script:S.plan.probes[$q] 'moves') -cnotcontains $k) { $o[$q][$k] = $v[$q][$k] } } }; return $o
+}
 function Confirm-Ledger {
     if (-not (Test-Fresh)) {
         $at = Now; $v = Start-Probes (@($script:S.plan.ledger_probe) + @(Get-Field $script:S.plan 'gates' | Where-Object { $_ }))
-        $script:S.ledger = @{ at = $at; changes = $script:S.changes; sha = (Get-Sha (Canon $v)) }; Say '  the ledger was read; it is stopped, and nothing waits'
+        $script:S.ledger = @{ at = $at; changes = $script:S.changes; sha = (Get-Sha (Canon (Get-Lasting $v))) }; Say '  the ledger was read; it is stopped, and nothing waits'
     }
     if (-not $script:S.ledgerSha) { $script:S.ledgerSha = $script:S.ledger.sha } elseif ($script:S.ledgerSha -cne $script:S.ledger.sha) { Stop-Rollout 'the ledger or the services are not as they were at the start' }
 }
@@ -880,7 +884,7 @@ function Test-Plan($p) {
             if ($t.Contains('env')) { foreach ($k in $t.env.PSBase.Keys) { if ($k -cmatch 'FAL_KEY$|SECRET$|TOKEN$|PASSWORD$' -or ($null -ne $t.env[$k] -and "$($t.env[$k])" -eq '') -or "$($t.env[$k])" -cmatch '@@') { Stop-Rollout "step $($t.id): setting $k does not belong into a plan" } } }
             if ($p.parts[$t.part].kind -ceq 'containerApps' -and ($t.Contains('image') -or $t.Contains('env')) -and -not $t.Contains('revision')) { Stop-Rollout "step $($t.id) needs a name for the new revision" }
             foreach ($q in @(Get-Field $t 'probes') + @(Get-Field $t 'before')) { if ($q -and -not $p.probes.Contains($q)) { Stop-Rollout "step $($t.id) names an unknown check" } } } }
-    foreach ($q in $p.probes.PSBase.Values) { if (-not $p.parts.Contains($q.part) -or $p.parts[$q.part].kind -cne 'jobs') { Stop-Rollout 'a check needs a job to run in' } }
+    foreach ($q in $p.probes.PSBase.Values) { if (@(Get-Field $q 'moves' | Where-Object { $_ -and @($q.keep) -cnotcontains $_ }).Count) { Stop-Rollout 'a check lets something move that it does not keep' }; if (-not $p.parts.Contains($q.part) -or $p.parts[$q.part].kind -cne 'jobs') { Stop-Rollout 'a check needs a job to run in' } }
     foreach ($t in @(Get-Field $p 'twins' | Where-Object { $_ })) { if (@($t.parts).Count -ne 2 -or @($t.parts | Where-Object { -not $p.parts.Contains($_) }).Count) { Stop-Rollout 'twins are two known parts' } }
     foreach ($q in @($p.ledger_probe) + @(Get-Field $p 'gates' | Where-Object { $_ })) { if (-not $p.probes.Contains($q)) { Stop-Rollout "the plan has no check $q" } }
 }
@@ -912,8 +916,8 @@ function Invoke-Rollout {
         $cps = Get-Checkpoints; $last = $(if ($cps.Count) { $cps[-1].sha } else { '' })
         if (-not $CheckOnly -and $last -cne $Continue) { Stop-Rollout $(if ($last) { 'this rollout was begun before; going on needs -Continue with its last checkpoint' } else { 'there is no checkpoint to continue from' }) }
         Start-Phase 'Looking at everything that is there'
-        $open = @(Get-Begun $cps); $ended = $(if ($cps.Count) { Get-LastEnd $last }); $end = $(if (-not $open.Count -and $null -ne $ended -and @('PASS', 'STAGE DONE', 'SETTLED') -ccontains $ended.result) { $ended }); $o = Join-Path $Folder 'activity-open.json'
-        $finished = $null -ne $end -and -not @($end.last_look).Count -and -not (Test-Path -LiteralPath $o) -and -not @(Get-ChildItem -LiteralPath $Folder -Filter 'twice-*.json').Count
+        $open = @(Get-Begun $cps); $ended = $(if ($cps.Count) { Get-LastEnd $last }); $end = $(if ($null -ne $ended -and ($ended.result -ceq 'SETTLED' -or (-not $open.Count -and @('PASS', 'STAGE DONE') -ccontains $ended.result))) { $ended }); $o = Join-Path $Folder 'activity-open.json'
+        $finished = $null -ne $end -and (Get-Field $end 'activity_confirmed') -eq $true -and -not @($end.last_look).Count -and -not (Test-Path -LiteralPath $o) -and -not @(Get-ChildItem -LiteralPath $Folder -Filter 'twice-*.json').Count
         if ($finished -and $Settle) { Say '  there is nothing to settle; the evidence is finished'; $script:S.work = ''; $script:S.watched = $true; $result = 'SETTLED'; $code = 0; return $code }
         if ($finished) { $script:S.work = Join-Path $Folder "look-$($began.ToString('yyyyMMddTHHmmssfffZ'))"; $null = New-Item -ItemType Directory -Path $script:S.work; $o = Join-Path $script:S.work 'activity-open.json'; Say '  this rollout is finished; what this run finds stays in a folder of its own until it changes something' }
         # once something was changed: what Azure's log did not confirm the last time is looked at again, from the same moment
@@ -930,7 +934,7 @@ function Invoke-Rollout {
         $calls = [ordered]@{}; foreach ($n in $used) { if ($script:S.plan.parts[$n].kind -ceq 'containerApps') { $calls[$n] = Get-RevisionCall $script:S.plan.parts[$n] } }; $now = Read-Azure $calls; foreach ($n in $calls.PSBase.Keys) { $script:S.revs[$n] = Get-Revisions $n $now[$n] }
         if ($cps.Count) {
             # what was there at the very start, moved on by every finished step; the one step in between is looked at by itself
-            $left = Get-Left $cps; $first = $left.base; $active = $left.revisions; $script:S.ledgerSha = $cps[0].doc.ledger
+            $left = Get-Left $cps; $first = $left.base; $active = $left.revisions; $script:S.ledgerSha = $(if ($Settle) { '' } else { $cps[0].doc.ledger })          # -Settle only wants both Stops set, and nothing held or open, now; the amounts and numbers may have moved on since the stop
             foreach ($l in @($cps[0].doc.revisions.PSBase.Values) + @($cps | Where-Object { $_.doc.state -ceq 'done' -and $_.doc.revisions } | ForEach-Object { $_.doc.revisions })) { foreach ($k in $l.PSBase.Keys) { $script:S.known[$k] = $l[$k] } }
             foreach ($c in @($cps | Where-Object { $_.doc.state -ceq 'intent' })) { $f = Join-Path $script:S.dir "back-$($c.doc.step).json"; if (-not (Test-Path -LiteralPath $f) -or (Get-Sha ([IO.File]::ReadAllText($f))) -cne $c.doc.back) { Stop-Rollout "the way back of $($c.doc.step) is not the one of its checkpoint" } }
             foreach ($n in $used) { if (($first[$n] -cne $script:S.base[$n] -or ($active.Contains($n) -and (Test-Revisions $active[$n] $script:S.revs[$n]))) -and @($open | ForEach-Object { $_.doc.part }) -cnotcontains $n) { Stop-Rollout "$n is not as the last run left it" } }
@@ -961,8 +965,11 @@ function Invoke-Rollout {
         if ($Settle) {
             if (-not $cps.Count) { Stop-Rollout 'there is nothing to settle; this rollout never began' }; $all = [ordered]@{}; foreach ($g in $script:S.plan.stages) { foreach ($t in $g.steps) { $all[$t.id] = $t } }
             foreach ($c in $open) { Say "  $($c.doc.step): $(Resolve-Change $all[$c.doc.step] $c)" }
-            Confirm-Reports; Wait-Late (When $(if ($null -ne $ended) { $ended.ended } else { $cps[-1].doc.at })); Wait-Activity
-            if ($script:S.excused.Count) { Confirm-Rest ([string]($open | ForEach-Object { $_.doc.part } | Select-Object -First 1)) }; Close-Activity; $result = 'SETTLED'; $code = 0; return $code
+            Confirm-Reports; Wait-Late $began; Wait-Activity
+            if ($script:S.excused.Count) {
+                $still = @(Get-Begun (Get-Checkpoints) | ForEach-Object { $_.doc.part })          # which revisions should be active in a part that is in between, no checkpoint says
+                if (@($still | Where-Object { $script:S.plan.parts[$_].kind -ceq 'containerApps' }).Count) { Stop-Rollout "no entry of somebody else can be called harmless while a step of $($still[0]) is open" }; Confirm-Rest ([string]($still | Select-Object -First 1))
+            }; Close-Activity; $result = 'SETTLED'; $code = 0; return $code
         }
         if (-not $cps.Count) { $null = Add-Checkpoint 'start' 'base' ([ordered]@{ base = $script:S.base; revisions = $script:S.revs; nobody_else = $true; ledger = $script:S.ledgerSha }) }
         $n = 0
@@ -985,12 +992,16 @@ function Invoke-Rollout {
         # only a run that became a part of the rollout counts for it: it wrote a checkpoint, or it ended well on its open evidence. Any other, a refused,
         # a mistyped or a stopped one, changed nothing, and sealing goes by the receipt before it (review V14, round 5)
         $counts = -not $CheckOnly -and $script:S.work -ceq $Folder -and ($script:S.added -or -not $code); if ($last -and $script:S.work -cne $Folder) { Say 'This run changed nothing; the finished evidence and the receipt before it stay as they are' }
+        if ($code -and $last -and $script:S.work -ceq $Folder -and (Test-Path -LiteralPath (Join-Path $Folder 'activity-open.json'))) { Say "Do not press Resume yet. First:  -Settle -Continue $last. After a Resume this plan cannot go on; what is left then needs a new plan" }
         if ($code -and $last) { Say "To go on, once the cause is known and approved:  -Continue $last" }
         if (-not $code -and $last -and -not $script:S.watched -and $counts) { Say "The evidence is still open$(if ($script:S.last_look.Count) { " ($($script:S.last_look -join ', '))" }); Azure's logs are late. Next, best before ADMIN's Resume, and needed before the next plan can be sealed:  -Settle -Continue $last" }
         Say ("{0}. {1:n1} min, of it {2:n1} min waiting and {4:n1} min in calls to Azure; {3} calls" -f $result, ($total / 60), ($waited / 60), (($script:S.phases | ForEach-Object { $_.az_calls } | Measure-Object -Sum).Sum), ($azure / 60))
         $receipt = [ordered]@{ result = $result; name = $(if ($script:S.plan) { Get-Field $script:S.plan 'name' } else { $null }); pace = $Pace; nobody_else = [bool]$NobodyElse; activity_confirmed = $script:S.watched; evidence = $(if ($script:S.watched) { 'finished' } else { 'open' }); last_look = $script:S.last_look; excused = $script:S.excused; why = $why; release = $(if ($script:S.plan) { $script:S.plan.release } else { $null }); plan = $script:S.planSha; script = $script:S.scriptSha; began = (Stamp $began); ended = (Stamp (Now)); seconds = [math]::Round($total, 1)
             waited_seconds = [math]::Round($waited, 1); az_seconds = [math]::Round($azure, 1); own_seconds = [math]::Round([math]::Max(0, $total - $waited - $azure), 1); phases = $script:S.phases.ToArray(); last_checkpoint = $last; ledger = $script:S.ledgerSha; continued = [bool]$Continue; check_only = [bool]$CheckOnly; counts = [bool]$counts }
-        $r = Join-Path $Folder "receipt-$($began.ToString('yyyyMMddTHHmmssfffZ')).json"; [IO.File]::WriteAllText($r, (Canon $receipt)); Say "Receipt $(Split-Path $r -Leaf), SHA-256 $(Get-Sha ([IO.File]::ReadAllText($r)))"; $only.Dispose()
+        # the newest receipt has the last name, also if the clock of this computer was set back
+        $r = "receipt-$($began.ToString('yyyyMMddTHHmmssfffZ')).json"; $newest = Get-ChildItem -LiteralPath $Folder -Filter 'receipt-*.json' | ForEach-Object { $_.Name } | Sort-Object | Select-Object -Last 1
+        if ($newest -and [string]::CompareOrdinal($r, $newest) -le 0) { $r = "receipt-$([datetime]::ParseExact($newest.Substring(8, 18), 'yyyyMMddTHHmmssfff', [cultureinfo]::InvariantCulture).AddMilliseconds(1).ToString('yyyyMMddTHHmmssfffZ')).json" }
+        $r = Join-Path $Folder $r; [IO.File]::WriteAllText($r, (Canon $receipt)); Say "Receipt $(Split-Path $r -Leaf), SHA-256 $(Get-Sha ([IO.File]::ReadAllText($r)))"; $only.Dispose()
     }
     return $code
 }
