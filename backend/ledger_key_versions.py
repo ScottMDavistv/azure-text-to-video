@@ -137,9 +137,9 @@ class KeyVersions:
         return [self.l._new("uti:" + token.uti, oid=token.oid, command=command, at=_iso(self._now()))]
 
     def _fresh_once(self, token, sign_in, *, started_at, used):
-        """ADMIN's new sign-in with a second factor, good for one thing only."""
+        """ADMIN's new sign-in with a passkey or a security key, good for one thing only."""
         try:
-            fresh = check_fresh_sign_in(sign_in, owner_object_id=token.oid, started_at=started_at, now=self._now())
+            fresh = check_fresh_sign_in(sign_in, owner_object_id=token.oid, started_at=started_at, now=self._now(), passkey=True)
         except NotFresh as exc:
             _refuse(exc.code)
         _need(self.l._get("signin:" + fresh.sign_in_id) is None, "sign_in_used")

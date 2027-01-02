@@ -42,7 +42,8 @@ Limits, said plainly:
     Who belongs to a group it cannot see, so any group that can read a value stops it. Who may GIVE rights is listed.
     What runs as an old reader comes from Azure's own list for that identity (a preview of Microsoft's), compared with the list of all
     resources and with each program's own definition; if they differ or one is not whole, it stops. A resource that shows no identity stops
-    it too, unless its kind is on a short list in this file, with its source; each one that is passed over is printed and stands in the plan
+    it too, unless its kind is on a list in this file, with its source, of kinds that cannot have one, or the resource itself, asked directly,
+    shows none in a whole answer; each one that is passed over is printed and stands in the plan
     (the entries of our own vault are not; they run as nobody).
     It cannot see the assignments of Azure Blueprints: they lie at the subscription, not in the list of resources.
     So "no reader is left" means: no right of any of these kinds. It is not a promise about what somebody may be given tomorrow.
@@ -195,20 +196,40 @@ function Read-Holders([string]$IdentityId) {
 }
 # Microsoft names these kinds as ones that the list above may leave out. What lies inside them can run as somebody without showing it: always a stop
 $Unlisted = @('microsoft.servicefabric/', 'microsoft.blueprint/', 'microsoft.machinelearningservices/')
-# A resource that shows no identity is passed over only if its kind stands in one of these three lists. Any other kind stops the script.
+# A resource that shows no identity is passed over only if its kind stands in one of these two lists. Any other kind stops the script.
 # Sources, both read on January 1, 2027: (a) Microsoft, "Managed identities support", the table of resource types,
 # learn.microsoft.com/entra/identity/managed-identities-azure-resources/managed-identities-status; (b) Microsoft's own definitions of every
 # version of every kind, github.com/Azure/bicep-types-az, generated/index.json.
-# 1. An identity stands in a version of (b) that is not a preview. All but the two alert rules stand in (a) too
-$Settled = @('Microsoft.App/containerApps', 'Microsoft.App/jobs', 'Microsoft.App/managedEnvironments', 'Microsoft.CognitiveServices/accounts', 'Microsoft.ContainerRegistry/registries', 'Microsoft.Insights/metricAlerts',
-             'Microsoft.Insights/scheduledQueryRules', 'Microsoft.OperationalInsights/workspaces', 'Microsoft.Storage/storageAccounts')
-# 2. No version of (b), previews included, knows an identity for it
+# 1. No version of (b), previews included, knows an identity for it
 $Never = @('Microsoft.AlertsManagement/smartDetectorAlertRules', 'Microsoft.Insights/activityLogAlerts', 'Microsoft.Insights/components', 'Microsoft.KeyVault/vaults/secrets', 'Microsoft.ManagedIdentity/userAssignedIdentities', 'Microsoft.Network/loadBalancers',
            'Microsoft.Network/natGateways', 'Microsoft.Network/networkInterfaces', 'Microsoft.Network/networkSecurityGroups', 'Microsoft.Network/networkWatchers', 'Microsoft.Network/privateDnsZones',
            'Microsoft.Network/privateDnsZones/virtualNetworkLinks', 'Microsoft.Network/privateEndpoints', 'Microsoft.Network/publicIPAddresses', 'Microsoft.Network/routeTables', 'Microsoft.Network/virtualNetworks',
            'Microsoft.OperationsManagement/solutions', 'Microsoft.Portal/dashboards')
-# 3. Only a preview of (b) knows one, so Azure's list may leave it out: each such resource is asked itself, in exactly that version
-$AskItself = @{ 'Microsoft.KeyVault/vaults' = '2026-10-01-preview'; 'Microsoft.Insights/actionGroups' = '2024-10-01-preview' }
+# 2. It can have an identity. That the list shows none proves nothing, and Azure's list for an identity is a preview. So each such resource is
+# asked itself, in exactly this version, which knows an identity; what it answers counts. For the last two only a preview knows one. All but the
+# two alert rules and these two stand in (a) too
+$AskItself = [ordered]@{
+    'Microsoft.App/containerApps' = '2026-01-01'; 'Microsoft.App/jobs' = '2026-01-01'; 'Microsoft.App/managedEnvironments' = '2026-01-01'; 'Microsoft.CognitiveServices/accounts' = '2026-05-01'
+    'Microsoft.ContainerRegistry/registries' = '2025-11-01'; 'Microsoft.Insights/metricAlerts' = '2026-01-01'; 'Microsoft.Insights/scheduledQueryRules' = '2026-03-01'
+    'Microsoft.OperationalInsights/workspaces' = '2026-03-01'; 'Microsoft.Storage/storageAccounts' = '2026-06-01'; 'Microsoft.KeyVault/vaults' = '2026-10-01-preview'; 'Microsoft.Insights/actionGroups' = '2024-10-01-preview' }
+# What a whole answer of each kind holds, beside id, type, name, location and properties. A word with a dot before it stands in properties. These are fields that (b) marks
+# as always there or as written by Azure itself. ``identity`` is optional in (b) for all eleven, and Microsoft's own sample of a whole answer
+# of a storage account has none (learn.microsoft.com/rest/api/storagerp/storage-accounts/get-properties, "StorageAccountGetProperties"). So in
+# a whole answer, and only there, a missing identity means that there is none
+$Whole = [ordered]@{
+    'Microsoft.App/containerApps' = '.provisioningState .configuration .template'; 'Microsoft.App/jobs' = '.provisioningState .environmentId .configuration .template'
+    'Microsoft.App/managedEnvironments' = '.provisioningState .defaultDomain'; 'Microsoft.CognitiveServices/accounts' = 'kind sku .provisioningState .endpoint'
+    'Microsoft.ContainerRegistry/registries' = 'sku .provisioningState .loginServer'; 'Microsoft.Insights/metricAlerts' = '.severity .enabled .scopes .evaluationFrequency .criteria'
+    'Microsoft.Insights/scheduledQueryRules' = '.enabled .scopes .criteria'; 'Microsoft.OperationalInsights/workspaces' = '.provisioningState .customerId'
+    'Microsoft.Storage/storageAccounts' = 'kind sku .provisioningState .creationTime .primaryEndpoints'; 'Microsoft.KeyVault/vaults' = '.tenantId .sku .vaultUri'; 'Microsoft.Insights/actionGroups' = '.groupShortName .enabled' }
+# the resource's own, whole answer: it must be about exactly this resource and this kind, and hold everything that such an answer holds
+function Ask-Itself($Row, [string]$Kind, [string]$Name) {
+    $d = Get-Arm $Row['id'] $AskItself[$Kind]
+    if (-not (Has $d 'id') -or (Norm $d['id']) -cne (Norm $Row['id']) -or [string]$d['type'] -ine $Kind) { throw "the answer of $Name is not about exactly this resource; stop and report" }
+    $miss = @($(foreach ($w in @('name', 'location', 'properties') + $Whole[$Kind].Split(' ')) { if (-not $(if ($w[0] -ceq [char]'.') { Has $d['properties'] $w.Substring(1) } else { Has $d $w })) { $w } }))
+    if ($d['properties'] -isnot [System.Collections.IDictionary] -or [string]$d['name'] -ine ([string]$Row['id'] -split '/')[-1] -or $miss.Count) { throw "the answer of $Name, a $Kind, is not whole$(if ($miss.Count) { ": $($miss[0]) is missing" }); stop and report" }
+    return $d
+}
 # the user-assigned identities that a resource shows. An identity that is shown only in part is not passed over
 function Users-Of($Doc, [string]$Name) {
     if (-not (Has $Doc 'identity')) { return , @() }
@@ -308,10 +329,10 @@ function Read-Facts {
         if (@($Unlisted | Where-Object { $kind.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $unknown += "$called, a ${kind}: Microsoft says that Azure's list may leave this kind out"; continue }
         $users = Users-Of $r $called
         if (-not (Has $r 'identity')) {
-            # no word about an identity is not "none". Its kind decides whether the lists above are enough, and each such resource stands in the plan
+            # no word about an identity is not "none". Either its kind cannot have one, or the resource says it itself. Each such resource stands in the plan
             if ((Norm $r['id']).StartsWith((Norm "$VaultId/secrets") + '/')) { continue }               # an entry of the vault runs as nobody
-            if ($AskItself.ContainsKey($kind)) { $users = Users-Of (Get-Arm $r['id'] $AskItself[$kind]) $called }
-            elseif ($kind -inotin ($Settled + $Never)) { $unknown += "$called, a ${kind}: this kind is not on the script's list"; continue }
+            if ($AskItself.Contains($kind)) { $users = Users-Of (Ask-Itself $r $kind $called) $called }
+            elseif ($kind -inotin $Never) { $unknown += "$called, a ${kind}: this kind is not on the script's list"; continue }
             $silent += [ordered]@{ id = (Norm $r['id']); kind = $kind }
         }
         foreach ($k in $users) {

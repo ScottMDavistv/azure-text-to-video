@@ -74,7 +74,7 @@ KEY_REFUSALS = (
     "keys_started", "keys_not_started", "keys_not_adopted", "keys_not_handed_over", "keys_handed_over", "key_job_unknown", "key_run_record", "key_run_other", "key_run_not_over", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished",
     "key_version_changed", "key_version_missing", "key_save_held", "key_save_open", "key_in_use", "sign_in_used", "sign_in_wrong_account",
     "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable", "sign_in_not_new",
-    "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing")
+    "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing", "passkey_missing")
 
 
 def notice_line(notice):

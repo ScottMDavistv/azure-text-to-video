@@ -98,7 +98,7 @@ def plan(**over):
 class World:
     def __init__(self, tmp):
         self.tmp, self.file, self.folder = tmp, tmp / "world.json", tmp / "run"
-        self.plan, self.pace = plan(), 0.001
+        self.plan, self.pace = plan(), 0.003
         reader = job("job-reader", every=25, report={"pass": True, "epoch": 9, "generation": 0})
         self.again = 0
         self.save({"parts": {"job-voice": job("job-voice"), "job-reader": reader, "ca-api": app("ca-api")}, "logs": {}, "reports": {"read-ledger": FACTS, "read-services": {"stopped": True, "waiting": 0, "stops": 4}, "ask-api": {"pass": True}, "'check': 'starts'": {"pass": True}},
@@ -392,6 +392,7 @@ def test_scheduled_runs_whose_own_log_is_gone_are_no_good_runs(w):
 
 
 def test_the_same_report_twice_is_one_report(w):
+    w.pace = 0.005                                                            # a slow machine needs longer than 18 s for three runs in a row
     w.edit(lambda x: x.update(double_logs=True))
     assert w.run() == 0, w.said
 
@@ -1096,20 +1097,26 @@ def test_round_3_when_every_note_takes_too_long_nothing_is_ever_sent(w):
     assert run_with(w, slow) == 2 and "no quiet moment" in w.receipt["why"] and w.changes == [], w.receipt["why"]
 
 
+LOOKED = "    Say \"  Azure's activity log shows every change and start of ours"
+
+
+def last_look_open(w):
+    """The first stage ends well, and its very last proof is newer than both logs."""
+    slow = patched(w, LOOKED, "    $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900)\n" + LOOKED)
+    assert run_with(w, slow, "-Stage", "1", "-ScriptSha", sha(ENGINE.read_text())) == 0, w.said                 # the same rollout goes on with the real engine
+
+
 def test_round_3_the_clock_moves_on_during_the_last_wait_for_the_log(w):
     """The proof from before the wait is too old at the end: a new one is made, and it is named in the receipt."""
-    line = "; $script:S.watched = $true; Say"
-    slow = patched(w, line, "; $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900)" + line)
-    assert run_with(w, slow, "-Stage", "1") == 0, w.said
+    last_look_open(w)
     assert w.receipt["last_look"] and {f.name[6:-5] for f in w.folder.glob("twice-*.json")} == set(w.receipt["last_look"])
     assert w.run("-Stage", "1") == 2                                             # (without its last checkpoint)
 
 
 def test_round_3_what_was_resumed_during_the_last_wait_is_no_pass(w):
     """ADMIN pressed Resume while the script waited for Azure's log. The proof from before the wait would still have been good."""
-    line = "; $script:S.watched = $true; Say"
-    change = f"; $x = Get-Content -Raw '{w.file}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String; $x.reports.'read-ledger'.admissionStopped = $false; [IO.File]::WriteAllText('{w.file}', ($x | ConvertTo-Json -Depth 60)); $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900)"
-    assert run_with(w, patched(w, line, change + line)) == 2 and "admissionStopped" in w.receipt["why"] and w.receipt["result"] == "STOPPED", w.receipt["why"]
+    change = f"    $x = Get-Content -Raw '{w.file}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String; $x.reports.'read-ledger'.admissionStopped = $false; [IO.File]::WriteAllText('{w.file}', ($x | ConvertTo-Json -Depth 60)); $script:S.ledger.at = $script:S.ledger.at.AddSeconds(-900)\n"
+    assert run_with(w, patched(w, LOOKED, change + LOOKED)) == 2 and "admissionStopped" in w.receipt["why"] and w.receipt["result"] == "STOPPED", w.receipt["why"]
 
 
 @pytest.mark.parametrize("over", [{"end": iso(hours=7)}, {"start": iso(hours=-3), "end": iso(hours=-4)}, {"end": iso(hours=-2)}, {"end": "yesterday"}, {"start": None}, {"start": "x"}, {"status": "Succeeded", "end": None}, {"status": "Stopped", "end": None}])
@@ -1211,3 +1218,102 @@ def test_round_3_the_chain_remembers_a_part_that_a_plan_in_between_does_not_name
         p["image_now"] = p["start"]["properties"]["template"]["containers"][0]["image"]
     w.folder = w.tmp / "third"
     assert w.run() == 2 and "api is not as the last rollout left it" in w.receipt["why"] and w.changes == ALL, w.receipt["why"]
+
+
+# ------------------------------------------------------------------ review V14, round 4
+def world_edit(w, change, once="hooked"):
+    """One line of PowerShell for ``patched``: the world changes at exactly this moment, once. ``change`` works on ``$x``."""
+    return f"    if (-not $script:S.Contains('{once}')) {{ $script:S.{once} = 1; $x = Get-Content -Raw '{w.file}' | ConvertFrom-Json -AsHashtable -Depth 60 -DateKind String; {change}; [IO.File]::WriteAllText('{w.file}', ($x | ConvertTo-Json -Depth 60)) }}\n"
+
+
+def sealable(w, pace=None):
+    import test_r55_rollout_plans as tp
+    try:
+        return tp.sp.link(w.folder, [ANCHOR], pace=pace or w.pace)
+    except tp.sp.NotWhole as no:
+        return str(no)
+
+
+def test_round_4_a_foreign_action_near_the_end_is_never_forgotten(w):
+    """It appears after the first long look at Azure's log, and before the end."""
+    (w.tmp / "foreign.json").write_text(json.dumps(event(w, operationName={"value": "Microsoft.App/jobs/start/action"}, eventTimestamp=iso(minutes=-1))))
+    hook = world_edit(w, f"$x.activity += (Get-Content -Raw '{w.tmp / 'foreign.json'}' | ConvertFrom-Json -AsHashtable -Depth 20 -DateKind String)")
+    assert run_with(w, patched(w, LOOKED, hook + LOOKED), "-ScriptSha", sha(ENGINE.read_text())) == 2 and "no script of ours sent" in w.receipt["why"] and w.changes == ALL, w.receipt["why"]
+    assert w.receipt["activity_confirmed"] is False and list(w.folder.glob("activity-open.json")) and "not finished its evidence" in sealable(w)
+    assert w.go_on("-Settle") == 2 and "no script of ours sent" in w.receipt["why"], w.receipt["why"]                 # looked at from the same moment
+    assert "not finished its evidence" in sealable(w)
+
+
+@pytest.mark.parametrize("left", [0, 1])
+def test_round_4_a_list_that_loses_its_runs_in_the_last_look_sends_nothing(w, left):
+    """Empty, or only the newest is left. The lasting log does not name the lost ones yet."""
+    hook = "            Confirm-Now; if ($job -and (Confirm-OldRuns"
+    lose = world_edit(w, f"$r = @($x.parts.'job-voice'.runs | ForEach-Object {{ $_.name }}); $x.hide = @($r | Select-Object -SkipLast {left}); foreach ($k in $x.hide) {{ $x.logs.Remove($k) }}")
+    assert run_with(w, patched(w, hook, "            if ($job) {" + lose.strip() + "}\n" + hook)) == 2 and "is not whole: job-voice-h" in w.receipt["why"] and w.changes == [], w.receipt["why"]
+
+
+def test_round_4_a_young_run_that_was_proven_may_not_be_gone(w):
+    """It is not ours, and nothing older is left in the list."""
+    w.edit(lambda x: x["parts"]["job-voice"].update(runs=[a_run("job-voice", 1, start=iso(minutes=30), end=iso(minutes=29))]))
+    assert w.run("-CheckOnly") == 0, w.said
+    w.edit(lambda x: x.update(hide=["job-voice-00000001"]))
+    assert w.run("-CheckOnly") == 2 and "job-voice-00000001 is gone, and it is too young for that" in w.receipt["why"], w.receipt["why"]
+
+
+def test_round_4_an_empty_list_is_not_whole_when_runs_were_proven_before(w):
+    """A job in which we start nothing; its runs are hours old."""
+    w.edit(lambda x: x["parts"].update({"job-extra": job("job-extra")}))
+    w.plan["parts"]["extra"] = {"kind": "jobs", "group": "g", "name": "job-extra", "image_now": OLD}
+    w.plan["parts"]["extra"]["start"] = as_it_is(w.load()["parts"]["job-extra"], w.plan["parts"]["extra"])
+    assert w.run("-CheckOnly") == 0, w.said
+    w.edit(lambda x: x.update(hide=[r["name"] for r in x["parts"]["job-extra"]["runs"]]))
+    assert w.run("-CheckOnly") == 2 and "runs of extra is empty, and 3 runs of it were proven before" in w.receipt["why"], w.receipt["why"]
+
+
+def test_round_4_the_next_plan_waits_until_the_last_look_stands_in_both_logs(w):
+    last_look_open(w)
+    assert w.receipt["result"] == "STAGE DONE" and w.receipt["evidence"] == "open" and w.receipt["activity_confirmed"] is False
+    assert f"-Settle -Continue {w.receipt['last_checkpoint']}" in w.said and list(w.folder.glob("activity-open.json"))
+    assert "not finished its evidence" in sealable(w)
+    one = w.receipt["last_look"][0]
+    w.edit(lambda x: x.update(lasting={one: [f'R55CHECK {{"pass": false, "run": "{one}"}}']}))                       # later the lasting log says something else
+    assert w.go_on("-Settle") == 2 and f"says something else about run {one}" in w.receipt["why"], w.receipt["why"]
+    assert "not finished its evidence" in sealable(w)
+    w.edit(lambda x: x.pop("lasting"))
+    assert w.go_on("-Settle") == 0 and w.receipt["evidence"] == "finished" and w.receipt["last_look"] == [], w.said
+    assert list(sealable(w)["done"]) == ["voice-job", "api", "api-visitors", "api-old-off"] and w.changes == FIRST
+
+
+def test_round_4_going_on_with_the_next_stage_finishes_the_last_look_too(w):
+    last_look_open(w)
+    assert w.go_on() == 0 and w.changes == ALL and w.receipt["evidence"] == "finished", w.said
+    assert sealable(w)["result"] == "PASS"
+
+
+def test_round_4_after_a_pass_and_a_look_only_settle_comes_before_sealing(w):
+    last_look_open(w)
+    last = w.receipt["last_checkpoint"]
+    assert w.run("-CheckOnly") == 0, w.said
+    assert "not finished its evidence" in sealable(w)
+    assert w.run("-Settle", "-Continue", last) == 0 and sealable(w)["result"] == "SETTLED", w.said
+
+
+def test_round_4_what_was_closed_as_never_taken_is_still_looked_at(w):
+    """ADMIN's evidence closed it. Azure's log was late, and says afterwards that it was taken."""
+    lost_check(w)
+    f = notes(w) / "ask-0001.json"
+    ask = {**json.loads(f.read_text()), "asked": iso(hours=3)}
+    f.write_text(canon(ask))
+    late = event(w, operationName={"value": "Microsoft.App/jobs/start/action"}, correlationId=ask["number"], resourceId=ask["path"], eventTimestamp=iso(hours=3))
+    w.edit(lambda x: x.setdefault("activity", []).append({**late, "from": len(x["calls"]) + 25}))
+    assert w.run("-CheckOnly", "-Evidence", evidence(w)) == 2 and "closed by ADMIN's evidence" in w.said and "was said that Azure never took our check" in w.receipt["why"], w.receipt["why"]
+    asked = [c[1].split("--start-time ")[1].split(" ")[0] for c in w.load()["calls"] if "--start-time" in c[1]][-1]
+    assert asked < iso(hours=3)                                               # the log is read from before that question, although this rollout began later
+    assert w.run() == 2 and "never took our check" in w.receipt["why"] and w.changes == []
+
+
+def test_round_4_two_reports_that_differ_only_in_capitals_are_two(w):
+    w.edit(lambda x: x["logs"].update({"job-reader-h0101": []}))
+    line = 'R55CHECK {{"pass": true, "admissionStopped": true, "dispatchStopped": true, "plan": "none", "postedNano": "1", "run": "job-reader-h0101", "note": "{}"}}'
+    w.edit(lambda x: x.update(lasting={"job-reader-h0101": [line.format("Yes"), line.format("yes")]}))
+    assert w.run("-CheckOnly") == 2 and "2 different reports" in w.receipt["why"], w.receipt["why"]

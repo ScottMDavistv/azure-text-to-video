@@ -247,3 +247,17 @@ def test_no_argument_of_the_claims_script_can_break_az_on_windows():
     for call in calls:
         for word in re.findall(r"'([^']*)'|\"([^\"]*)\"", call):
             assert not re.search(r"[()'\"&|<>^%\s]", "".join(word)), word
+
+
+@pytest.mark.parametrize("amr,code", [(["fido", "mfa"], None), (["mfa", "fido", "rsa"], None), (["pwd", "mfa"], "passkey_missing"), (["mfa"], "passkey_missing"), (["FIDO", "mfa"], "passkey_missing"),
+                                      (["fido"], "second_factor_missing"), ([], "second_factor_missing"), (None, "second_factor_not_reported"), ("fido mfa", "second_factor_unreadable"), (["fido", "mfa", 1], "second_factor_unreadable")])
+def test_a_change_of_a_fal_key_needs_a_passkey_and_the_second_factor_both_reported(amr, code):
+    """WorkSpace, Jan 1, 2027, after the live test: fido alone is no proof, and mfa after a password can come from an earlier sign-in."""
+    ask = lambda **k: check_fresh_sign_in(claims(amr=amr, **k), owner_object_id=OWNER, started_at=START, now=NOW, passkey=True)  # noqa: E731
+    if code is None:
+        assert ask().object_id == OWNER
+        with pytest.raises(NotFresh, match="sign_in_not_new|sign_in_too_old"):
+            ask(auth_time=int(NOW.timestamp()) - 900)
+    else:
+        with pytest.raises(NotFresh, match=f"^{code}$"):
+            ask()

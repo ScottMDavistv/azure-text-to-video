@@ -9,7 +9,8 @@ Release 5.5: the rollout. What it does is only in the sealed plan; how it does i
       pwsh -File .\rollout.ps1 -Plan 1-mp4.sealed.json -PlanSha256 <hash> -EngineSha256 <hash> -Stage 1 -NobodyElse
   Going on after a stage or a stop, after ADMIN approved exactly the last checkpoint that was shown:
       ... -Stage 2 -Continue <hash of the last checkpoint> -NobodyElse
-After a stop, before a new plan for what is left (finds out what became of everything; changes nothing):
+Before the next plan is sealed: after a stop, and after a PASS or a stage that says that its evidence is still open, also if -CheckOnly
+was run since (finds out what became of everything and finishes the evidence; changes nothing):
       ... -Settle -Continue <hash of the last checkpoint> -NobodyElse
 -NobodyElse is ADMIN's word: while this runs he is the only operator. Nobody, he included, presses Resume, Start or Stop, starts another
 script or deployment, or changes anything in Azure. Two scripts of this release never run at once on this computer.

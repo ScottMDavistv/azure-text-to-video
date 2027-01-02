@@ -1,0 +1,245 @@
+{
+ "name": "r246-record",
+ "release": "5.5.0, way back from the first part of R246: the record that only records is switched off",
+ "after": {
+  "6-fal-record": [
+   "record-writer"
+  ]
+ },
+ "subscription": "@@SUBSCRIPTION@@",
+ "api_version": "2024-03-01",
+ "log_workspace": "@@LOG_WORKSPACE@@",
+ "ledger_probe": "ledger",
+ "ledger_fresh_seconds": 300,
+ "gates": [
+  "services"
+ ],
+ "guards": {
+  "the registry": {
+   "path": "/subscriptions/@@SUBSCRIPTION@@/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca?api-version=2023-07-01",
+   "equals": {
+    "properties.publicNetworkAccess": "Disabled",
+    "properties.networkRuleBypassOptions": "None",
+    "properties.adminUserEnabled": false,
+    "properties.anonymousPullEnabled": false
+   }
+  }
+ },
+ "parts": {
+  "voice": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-vr-prod-finishing",
+   "image_now": "@@VOICE_IS@@"
+  },
+  "api": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-api-v44-pilot",
+   "image_now": "@@API_IS@@"
+  },
+  "studio": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-studio-v44-pilot",
+   "image_now": "@@STUDIO_IS@@"
+  },
+  "writer": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-vr-prod-ledger-writer",
+   "image_now": "@@WRITER_IS@@"
+  },
+  "reader": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-collector",
+   "image_now": "@@READER_IS@@"
+  },
+  "settlement": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-settlement",
+   "image_now": "@@SETTLEMENT_IS@@"
+  },
+  "clip": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-adopter",
+   "image_now": "@@CLIP_IS@@"
+  },
+  "render": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-lane-long",
+   "image_now": "@@RENDER_IS@@"
+  }
+ },
+ "probes": {
+  "ledger": {
+   "part": "settlement",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/ledger.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "client": "@@SETTLEMENT_CLIENT@@",
+    "account": "@@ACCOUNT@@",
+    "plan": "none",
+    "admissionStopped": true,
+    "dispatchStopped": true,
+    "baselineSet": true,
+    "exposureNano": "0",
+    "unmatchedNano": "0",
+    "openBillAnomalies": 0,
+    "openConflicts": 0
+   },
+   "keep": [
+    "activation",
+    "activationSha256",
+    "collectorEpoch",
+    "stopVersion",
+    "postedNano"
+   ]
+  },
+  "services": {
+   "part": "voice",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/services.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "stopped": true,
+    "reserved": 0,
+    "running": 0,
+    "waiting": 0,
+    "uncertain": 0,
+    "messages": 0
+   },
+   "keep": [
+    "stops"
+   ]
+  },
+  "coverage": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/coverage.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "ok": true,
+    "fits": true,
+    "sameRequests": true,
+    "sameBills": true,
+    "booked": true,
+    "tagsKnown": true,
+    "nothingOpen": true,
+    "explained": true,
+    "idle": true,
+    "problem": "none",
+    "open": 0
+   },
+   "keep": []
+  }
+ },
+ "off_at_start": {},
+ "stages": [
+  {
+   "name": "the record proves that the old list holds everything; then it is switched off, reader first",
+   "steps": [
+    {
+     "id": "reader-old-list",
+     "part": "reader",
+     "before": [
+      "coverage"
+     ],
+     "env": {
+      "LEDGER_COVERAGE": null
+     },
+     "watch": {
+      "marker": "r184.collector_tick",
+      "lines": {
+       "seen": {
+        "stage": "observation"
+       },
+       "matched": {
+        "stage": "reconciliation"
+       },
+       "over": {
+        "stage": "completed_tick"
+       }
+      },
+      "equals": {
+       "seen.observation_ok": true,
+       "over.tick_committed": true,
+       "over.tags_read": true,
+       "matched.read_status": "read",
+       "seen.account_fp": "@@ACCOUNT@@",
+       "seen.environment": "prod",
+       "matched.account_fp": "@@ACCOUNT@@",
+       "matched.environment": "prod",
+       "over.account_fp": "@@ACCOUNT@@",
+       "over.environment": "prod"
+      },
+      "same": [
+       [
+        "seen.epoch",
+        "matched.epoch",
+        "over.epoch"
+       ],
+       [
+        "seen.generation",
+        "matched.generation",
+        "over.generation"
+       ],
+       [
+        "seen.claim",
+        "matched.claim",
+        "over.claim"
+       ]
+      ],
+      "least": {
+       "matched.requests": 0,
+       "matched.bills": 0,
+       "over.recorded": 4
+      },
+      "keep": [
+       "over.epoch",
+       "over.generation",
+       "matched.requests",
+       "matched.bills"
+      ],
+      "in_order": "over.generation",
+      "runs": 3,
+      "minutes": 40
+     }
+    },
+    {
+     "id": "writer-old-rule",
+     "part": "writer",
+     "needs": [
+      "reader-old-list"
+     ],
+     "env": {
+      "LEDGER_COVERAGE": null,
+      "LEDGER_COVERAGE_RESIDUAL": null
+     },
+     "revision": "r55-550-back",
+     "quiet_seconds": 300
+    }
+   ]
+  }
+ ]
+}

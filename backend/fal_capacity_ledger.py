@@ -512,13 +512,14 @@ def price_cards(text):
     """LEDGER_PRICE_CARDS -> {(endpoint, resolution, aspect ratio, unit): card with its digest}, or ValueError. An expired
     card is kept: it simply prices nothing. A card may be renewed beside the one before it, so that a video being made keeps
     its own: the newest is found by those four, the older one by its digest as well. Two of the same time, more than two of
-    one kind, or a malformed one stop the program at its start."""
+    one kind, or a malformed one stop the program at its start; so does a text that Studio's gateway would not show (a line break,
+    a non-breaking space): no price with such a card could ever be confirmed."""
     cards = json.loads(text)
     if type(cards) is not list or not 1 <= len(cards) <= 50:
         raise ValueError("price cards")
     out = {}
     for c in cards:
-        if type(c) is not dict or set(c) != CARD_FIELDS or not all(type(v) is str and 0 < len(v) <= 200 for v in c.values()) \
+        if type(c) is not dict or set(c) != CARD_FIELDS or not all(type(v) is str and 0 < len(v) <= 200 and v.isprintable() for v in c.values()) \
                 or c["unit"] not in BILLING_UNITS or not CARD_USD.fullmatch(c["usdPerUnit"]) or not Decimal(c["usdPerUnit"]) > 0:
             raise ValueError("price card")
         checked, expires = _utc(c["checkedAt"]), _utc(c["expiresAt"])

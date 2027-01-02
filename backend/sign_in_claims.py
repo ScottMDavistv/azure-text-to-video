@@ -25,6 +25,7 @@ MAX_AGE = timedelta(minutes=5)          # from the sign-in to the server's check
 START_LIFETIME = timedelta(minutes=10)  # from opening the action to the server's check
 CLOCK_SKEW = timedelta(seconds=5)       # between Microsoft's clock and ours; auth_time has whole seconds
 SECOND_FACTOR = "mfa"
+PASSKEY = "fido"                        # a passkey or a security key: Microsoft asks for it anew at every sign-in
 
 
 class NotFresh(PermissionError):
@@ -55,10 +56,12 @@ def _aware(value):
     return value.astimezone(timezone.utc)
 
 
-def check_fresh_sign_in(claims, *, owner_object_id, started_at, now=None):
+def check_fresh_sign_in(claims, *, owner_object_id, started_at, now=None, passkey=False):
     """``claims`` must come from a token whose signature, issuer, audience and client were already verified.
     ``started_at`` is when the SERVER opened this action; None, always written out, means that it keeps no such record
-    and only the age counts. Returns a FreshSignIn or raises NotFresh."""
+    and only the age counts. ``passkey``: only a sign-in with a passkey or a security key counts, and it must be reported
+    beside the second factor. After a password, ``mfa`` can stand there from an earlier sign-in (live test of R208, Jan 1, 2027;
+    WorkSpace: required for every change of a Fal key). Returns a FreshSignIn or raises NotFresh."""
     now = _aware(now or datetime.now(timezone.utc))
     started_at = None if started_at is None else _aware(started_at)
     if not isinstance(claims, dict):
@@ -87,4 +90,6 @@ def check_fresh_sign_in(claims, *, owner_object_id, started_at, now=None):
         raise NotFresh("second_factor_unreadable")
     if SECOND_FACTOR not in amr:
         raise NotFresh("second_factor_missing")
+    if passkey and PASSKEY not in amr:
+        raise NotFresh("passkey_missing")
     return FreshSignIn(oid, signed_in, sha256(f"fresh-sign-in|{tid}|{oid}|{raw}".encode()).hexdigest())

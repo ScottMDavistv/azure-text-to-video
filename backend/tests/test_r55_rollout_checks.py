@@ -290,7 +290,7 @@ def test_the_content_checks_settings_are_tried_with_one_harmless_sentence(st, mo
 FACTS = ("fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle")
 
 
-@pytest.mark.parametrize("change,good", [({}, True), *(({"back": {k: False}}, False) for k in FACTS), *(({"back": {k: None}}, False) for k in FACTS), ({"problem": "gap"}, False), ({"held": [{"row": "x"}]}, False), ({"moves": 1}, False), ({"kind": "refused"}, False)])
+@pytest.mark.parametrize("change,good", [({}, True), *(({"back": {k: False}}, False) for k in FACTS), *(({"back": {k: None}}, False) for k in FACTS), ({"problem": "gap"}, False), ({"open": 1}, False), ({"open": 21}, False), ({"open": None}, False), ({"open": "0"}, False), ({"open": True}, False), ({"moves": 1}, False), ({"kind": "refused"}, False)])
 def test_the_lasting_record_is_switched_off_only_when_every_fact_is_proven(monkeypatch, change, good):
     """The writer's answer as Lane 2 names it in its plan, section 4. Anything missing, open, unclear or moving is a no."""
     n = []
@@ -298,9 +298,47 @@ def test_the_lasting_record_is_switched_off_only_when_every_fact_is_proven(monke
     def read(kind):
         n.append(kind)
         facts = {**dict.fromkeys(FACTS, True), **change.get("back", {})}
-        back = {k: v for k, v in {"ok": all(facts.values()), **facts}.items() if v is not None}
-        held = change.get("held", []) + [{"row": str(i)} for i in range(change.get("moves", 0) * len(n))]
-        return SimpleNamespace(kind=change.get("kind", "committed"), result={"problem": change.get("problem"), "held": held, "back": back})
+        facts["open"] = change.get("open", 0)
+        if "moves" in change:
+            facts["open"] = len(n)
+        back = {k: v for k, v in {"ok": all(v for k, v in facts.items() if k != "open"), **facts}.items() if v is not None}
+        return SimpleNamespace(kind=change.get("kind", "committed"), result={"problem": change.get("problem"), "residual": "e" * 64, "held": [], "back": back})     # ``held`` may be short; it is not asked
     monkeypatch.setattr(ledger_identity, "connect", lambda env: SimpleNamespace(read=read))
+    waits = []
+    monkeypatch.setattr("time.sleep", waits.append)
     got, code = ask("coverage")
     assert (got["pass"], code) == (good, 0 if good else 1) and set(n) == {"coverage"}
+    asked_again = not good and "kind" not in change and type(change.get("open", 0)) is int      # no answer, or one without its number, is no answer
+    assert waits == ([20, 20, 20] if asked_again else [])
+    assert not good or got["residual"] == "e" * 64                                        # ADMIN can read the exact value that he may accept
+
+
+@pytest.mark.parametrize("words", [(), ("deciding",)])
+def test_an_open_row_that_is_gone_after_some_seconds_is_no_reason_to_stop(monkeypatch, words):
+    """The reader sends a long list in parts: for that time the ledger shows one open row. Twenty seconds later it is over."""
+    at, waits = [0], []
+    monkeypatch.setattr("time.sleep", lambda s: (waits.append(s), at.__setitem__(0, at[0] + 1)))
+
+    def connect(until):
+        def read(kind):
+            busy = at[0] < until
+            return SimpleNamespace(kind="committed", result={"problem": "unfinished" if busy else None, "residual": "e" * 64,
+                                                             "back": {**dict.fromkeys((*FACTS, "ok"), not busy), "open": int(busy)}})
+        return lambda env: SimpleNamespace(read=read)
+    monkeypatch.setattr(ledger_identity, "connect", connect(2))
+    assert ask("coverage", *words)[1] == 0 and waits == [20, 20]
+    at[0] = 0
+    monkeypatch.setattr(ledger_identity, "connect", connect(99))
+    got, code = ask("coverage", *words)
+    assert code == 1 and got["open"] == 1 and got["problem"] == "unfinished" and waits[2:] == [20, 20, 20]
+
+
+@pytest.mark.parametrize("problem,open_,good", [(None, 0, True), ("residual_undecided", 0, True), ("aged_out", 0, False), ("read_failed", 1, False), (None, 1, False), ("residual_undecided", 1, False)])
+def test_the_word_deciding_lets_only_the_late_bills_wait(monkeypatch, problem, open_, good):
+    """After plan 7, and also with more than 200 requests, where the ledger names no fact of the comparison at all."""
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    answer = SimpleNamespace(kind="committed", result={"problem": problem, "residual": "e" * 64, "back": {"ok": False, "fits": False, "open": open_}})
+    monkeypatch.setattr(ledger_identity, "connect", lambda env: SimpleNamespace(read=lambda kind: answer))
+    got, code = ask("coverage", "deciding")
+    assert (code == 0) is got["pass"] is good and got["residual"] == "e" * 64 and "sameRequests" not in got
+    assert ask("coverage")[1] == 1

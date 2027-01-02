@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import * as f from '../src/filmVersions.mjs'
 import { placedLogo, shownPart, treatPixels } from '../src/logoLook.mjs'
@@ -77,4 +78,22 @@ test('a key check that is still open is waited for and only read', async () => {
   assert.equal(await checkDone(api, 'c', { signal: new AbortController().signal, onProgress: t => says.push(t), sleep: async () => {} }), 'c')
   assert.equal(says.length, 3)
   await assert.rejects(checkDone({ status: async () => ({ check: null }) }, 'c', { signal: new AbortController().signal }))
+})
+
+test('a part is shown only when the server says plainly that it is on', async () => {
+  const { readVersionList } = await import('../src/filmVersions.mjs')
+  const plain = { versions: [], as_of: '2027-01-02T03:00:00+00:00', money: { spent_micro: 0, reserved_micro: 0, daily_micro: 1, preview_spent_micro: 0, preview_reserved_micro: 0, preview_daily_micro: 1, stored_bytes: 0, storage_bytes: 1 } }
+  const on = d => { const { segments, work, amounts, keys } = readVersionList({ ...plain, ...d }); return [segments, work, amounts, keys] }
+  assert.deepEqual(on({}), [false, false, false, false])
+  assert.deepEqual(on({ work: 'true', amounts: 1, keys: null }), [false, false, false, false])
+  for (const [i, k] of ['segments', 'work', 'amounts', 'keys'].entries()) assert.deepEqual(on({ [k]: true }), [0, 1, 2, 3].map(n => n === i))
+})
+
+test('Studio, the release notes and the scripts name the same two folders that must stay on ADMIN\'s PC', () => {
+  const read = p => readFileSync(new URL(p, import.meta.url), 'utf8')
+  const page = read('../src/FilesOnPc.tsx'), notes = read('../../docs/release-5.5.0.md'), pages = read('../src/StudioPages.tsx')
+  for (const [folder, script] of [['.r55-rollout', '../../deploy/r55/Rollout.psm1'], ['.r55-voice-back', '../../deploy/r55/voice_job.ps1']]) {
+    assert.ok(page.includes(`'${folder}'`) && notes.includes(`\`${folder}\``) && read(script).includes(`'${folder}'`), folder)
+  }
+  assert.ok(page.includes('Never delete') && notes.includes('Never delete') && /page === 'money'[\s\S]{0,900}<FilesOnPc \/>/.test(pages))
 })

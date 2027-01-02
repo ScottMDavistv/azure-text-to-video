@@ -58,7 +58,7 @@ class Real(World):
             p["start"] = base.as_it_is(doc, p, self.plan["subscription"])
         reports = {"'check': 'starts'": {"pass": True}}
         for name, q in self.plan["probes"].items():
-            said = {**nested(q["equals"]), **{k: 5 for k in q["keep"]}}
+            said = {**{k: 5 for k in q["keep"]}, **nested(q["equals"])}                # a field that is asked for and kept has the asked value
             reports[q["command"][3] if name.startswith("api") else f"rehearsal-{name}"] = said
             if not name.startswith("api"):
                 q["command"].append(f"rehearsal-{name}")                       # so that the stand-in knows which check it is asked for
@@ -69,7 +69,7 @@ class Real(World):
                 if w:
                     w["minutes"] = 900                                            # minutes are milliseconds here, but each call still takes its time
                 for alias, where in w.get("lines", {}).items():
-                    lines.append({**where, **{k.split(".", 1)[1]: x for k, x in w["equals"].items() if k.startswith(alias + ".")}, "event": "r184.collector_tick", "epoch": 9, "claim": 4, "requests": 2, "bills": 2, "recorded": 4})
+                    lines.append({**where, **{k.split(".", 1)[1]: x for k, x in w["equals"].items() if k.startswith(alias + ".")}, "event": "r184.collector_tick", "epoch": 9, "claim": 4, "requests": 3, "bills": 2, "recorded": 4})      # one request failed and was never billed
         others = {"acrv437adb5497afca": nested(self.plan["guards"]["the registry"]["equals"])}
         self.save({"parts": parts, "logs": {}, "reports": reports, "others": others, "faults": [], "calls": [], "changes": [], "n": 100, "generation": 500, "took": 3, "run_calls": 3, "prefix": "R55CHECK", **({"lines": lines} if lines else {})})
 

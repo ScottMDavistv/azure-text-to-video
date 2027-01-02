@@ -1,4 +1,5 @@
 /* Release 5.5 (R188): held, booked and billed in one row. */
+.shot-money { overflow-x: auto; }      /* a narrow window scrolls inside the card */
 .shot-money table { border-collapse: collapse; width: 100%; max-width: 820px; }
 .shot-money :is(th, td) { padding: 8px 12px 8px 0; text-align: left; vertical-align: top; }
 .shot-money tbody tr, .shot-money tfoot tr { border-top: 1px solid rgb(167 185 209 / 25%); }
