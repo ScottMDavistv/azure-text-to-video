@@ -425,7 +425,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
 
 
         def unread():
-            """This run ends without its word: what it began to read is open. If even this cannot be noted, all it might have read is."""
+            """This run ends without its word. A time of the first note leaves it only if its own outcome is known. If even this cannot be noted, the first note stays."""
             if getattr(source, "coverage", None):
                 claim.write(unread=_unread_text(owed + source.coverage_open()))
         try:

@@ -755,7 +755,8 @@ list is settled, or earlier. A list is settled two hours after its time. Otherwi
 again. Without facts: `failed`, it is proven that nothing came: the list was never asked for, the transport itself
 says that it ran out of time while connecting, or Fal itself answered with an error; `unusable`, everything else: an answer that could
 not be read or taken, a part of one, one that came too late, any other fault of the connection (also a refused one or an unknown name),
-or a run that stopped before anybody knew; `dense`, a piece
+or a run that stopped before anybody knew. The reader notes every wanted time before its first call; when a run is cut off, each of them
+stays `unusable` unless its own outcome is known, also while a list is read that several questions share; `dense`, a piece
 holds more than a run can carry, so the next one is half as long.
 
 ### A contradiction

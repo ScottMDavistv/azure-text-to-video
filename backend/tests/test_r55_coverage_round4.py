@@ -862,3 +862,117 @@ def test_h2_a_read_in_parts_that_did_not_finish_is_no_residual_either(w, monkeyp
     w.minutes(30)
     w.accept()
     assert since in [a for p, a, _ in gaps(w) if p == "unfinished"] and usable(w) == (False, False) and not [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+
+
+# ================================================================== WorkSpace, round 5 (January 1, 2027): a run that is cut off inside a list that several questions share
+def cut_in_a_shared_list(w, m, feed, how, wanted=lambda planned: True):
+    """One page of the run's own first list of this feed came; then the run is over, before any read has named a time of the record."""
+    from ledger_worker_main import PreflightTimeout
+    source, hit = w.run.source, []
+    real = source.reader.pages
+    mark = {"bill": "billed", "tag": "tagged-billed", "req": "by-endpoint"}[feed]
+
+    def pages(path, params, *a, **kw):
+        if hit or not source.coverage or not (path.endswith(mark) or ("source", mark) in params):
+            return real(path, params, *a, **kw)
+        planned = jobs._unread_items(w.run.state.store["row"]["unread"])
+        if not wanted(planned):
+            return real(path, params, *a, **kw)
+        assert not source.coverage_reads                                    # nobody has named it yet
+        source.reader.get(path, params, **({"key": kw["key"]} if "key" in kw else {}))
+        hit.append(planned)
+        raise {"hangs": PreflightTimeout, "breaks": RuntimeError, "is killed": SystemExit}[how]()
+    m.setattr(source.reader, "pages", pages)
+    return hit
+
+
+@pytest.mark.parametrize("how", ["hangs", "breaks", "is killed"])
+@pytest.mark.parametrize("feed", ["bill", "tag", "req"])
+def test_h2_a_run_that_is_cut_off_in_a_shared_list_keeps_every_time_it_wanted(w, monkeypatch, feed, how):
+    started(w)
+    assert usable(w) == (True, True)
+    with monkeypatch.context() as m:
+        hit = cut_in_a_shared_list(w, m, feed, how)
+        one_run(w)
+    (planned,) = hit
+    kept = jobs._unread_items(w.run.state.store["row"]["unread"])
+    assert {x[0] for x in planned} == {"bill", "tag", "req"} and {(f, s) for f, _, s, _ in planned} <= {(f, s) for f, _, s, _ in kept} and {k for _, k, _, _ in kept} == {"unusable"}
+    w.fal.broken.update({"bill", "tag", "req"})                              # the next run is told, and reads nothing itself
+    one_run(w)
+    w.fal.broken.clear()
+    open_ = gaps(w)
+    for f, _, start, end in planned:
+        assert [r for r in w.ledger._rows(f"covhole:{f}:answer_not_usable:") if r["state"] == "open" and r["since"] <= L._fact_time(start) and L._fact_time(end) <= r["to"]], (f, open_)
+    assert usable(w)[0] is False
+    w.caught_up(20)
+    w.minutes()
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+@pytest.mark.parametrize("then", ["it ages out", "it is read whole"])
+@pytest.mark.parametrize("how", ["hangs", "breaks"])
+def test_h2_what_a_run_wanted_when_it_was_cut_off_in_a_shared_list_never_ages_into_a_residual(w, monkeypatch, often, how, then):
+    w.accept()
+    w.minutes(2)
+    w.days(91, every=24)
+    w.minutes(2)
+    w.caught_up()
+    for _ in range(600):
+        if len(rows(w, "covround:req:")) >= 4:
+            break
+        w.minutes()
+    with monkeypatch.context() as m:
+        since = [None]
+        hit = cut_in_a_shared_list(w, m, "req", how, wanted=lambda planned: any(f == "req" and L._fact_time(s) == since[0] for f, _, s, _ in planned))
+        for _ in range(12):
+            since[0] = next_round(w)
+            one_run(w)
+            if hit:
+                break
+        assert hit
+    one_run(w)                                                             # this one tells the writer; it was not asked to read that time itself
+    assert ("answer_not_usable", since[0]) in [(p, a) for p, a, _ in gaps(w)] and usable(w)[0] is False
+    if then == "it is read whole":
+        w.minutes(15)
+        assert not gaps(w) and w.problem() is None and usable(w) == (True, True)
+        return
+    w.clock.step(hours=23)
+    w.minutes(40)
+    w.accept()
+    w.minutes()
+    assert not [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"] and w.problem() == "answer_not_usable" and usable(w) == (False, False)
+
+
+def test_h2_after_a_whole_run_what_was_never_asked_for_is_not_open(w, monkeypatch):
+    """The run has no calls left for some of the history that it was asked for. The writer wants it again, and nothing blocks for it."""
+    for n in range(20):
+        own(w, w.fal.request(w.clock() + n * DAY + timedelta(seconds=10)))
+    w.clock.step(days=21)
+    monkeypatch.setattr(les, "CALLS_A_RUN", 0)                              # one piece in any case, and no more
+    real, asked = les.FalEvidenceSource.coverage_plan, []
+    monkeypatch.setattr(les.FalEvidenceSource, "coverage_plan", lambda self, g: (asked.append(real(self, g)), asked[-1])[1])
+    skipped = 0
+    for _ in range(12):
+        w.minutes()
+        assert not w.run.state.store["row"].get("unread") and not gaps(w)
+        skipped += len(w.run.source._coverage_wanted)
+    assert skipped and max(len(x) for x in asked) > 1
+    w.caught_up()
+    w.minutes(2)
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+def test_h2_when_no_list_was_asked_for_nothing_is_open_and_when_only_a_shared_one_was_everything_is(w, monkeypatch):
+    started(w)
+    with monkeypatch.context() as m:
+        m.setattr(w.run.source, "_balance", lambda doc: (_ for _ in ()).throw(les.ReadFailed("billing shape")))
+        w.minutes(ok=False)
+        assert not w.run.state.store["row"].get("unread")
+    real = ledger_client.LedgerClient.read
+    with monkeypatch.context() as m:                                        # the writer does not say how the baseline is: the run reads only the shared lists
+        m.setattr(ledger_client.LedgerClient, "read", lambda self, name, *a, **k: Outcome("unavailable") if name == "freeze" else real(self, name, *a, **k))
+        w.minutes(ok=False)
+    assert {(x[0], x[1]) for x in jobs._unread_items(w.run.state.store["row"]["unread"])} == {("bill", "unusable"), ("tag", "unusable"), ("req", "unusable")}
+    w.caught_up(20)
+    w.minutes(2)
+    assert usable(w) == (True, True) and not gaps(w)
