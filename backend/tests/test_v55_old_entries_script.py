@@ -18,7 +18,22 @@ from types import SimpleNamespace
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "r55" / "keys" / "old_entries.ps1"
-VERSIONS = dict(re.findall(r"'(Microsoft\.[A-Za-z/]+)' = '(\d{4}-\d\d-\d\d(?:-preview)?)'", SCRIPT.read_text().partition("$AskItself = [ordered]@{")[2].partition("}")[0]))      # each kind that is asked itself, and in which version
+# Each kind that is asked itself: the version, and a whole answer without an identity, shaped after Microsoft's own documents of that kind (its "Get" page
+# under learn.microsoft.com/rest/api, and github.com/Azure/bicep-types-az), read on January 1, 2027. Written here by hand, not taken from the script.
+ANSWERS = {
+    "Microsoft.App/containerApps": ("2026-01-01", {"properties": {"provisioningState": "Succeeded", "managedEnvironmentId": "/e", "latestRevisionName": "a--1", "configuration": {"ingress": None}, "template": {"containers": [{"image": "r/a:1", "name": "a"}]}}}),
+    "Microsoft.App/jobs": ("2026-01-01", {"properties": {"provisioningState": "Succeeded", "environmentId": "/e", "configuration": {"triggerType": "Manual", "replicaTimeout": 10}, "template": {"containers": [{"image": "r/a:1", "name": "a"}]}}}),
+    "Microsoft.App/managedEnvironments": ("2026-01-01", {"properties": {"provisioningState": "Succeeded", "deploymentErrors": None, "defaultDomain": "demo1.k4apps.io", "staticIp": "20.42.33.145", "zoneRedundant": True}}),
+    "Microsoft.CognitiveServices/accounts": ("2026-05-01", {"kind": "SpeechServices", "sku": {"name": "S0"}, "etag": "e", "properties": {"provisioningState": "Succeeded", "endpoint": "https://a.cognitiveservices.azure.com/", "internalId": "i"}}),
+    "Microsoft.ContainerRegistry/registries": ("2025-11-01", {"sku": {"name": "Standard", "tier": "Standard"}, "properties": {"provisioningState": "Succeeded", "loginServer": "a.azurecr.io", "creationDate": "2017-03-01T23:15:37Z", "adminUserEnabled": False}}),
+    "Microsoft.Insights/metricAlerts": ("2026-01-01", {"location": "global", "properties": {"severity": 3, "enabled": True, "scopes": ["/r"], "evaluationFrequency": "PT1M", "windowSize": "PT15M", "criteria": {"allOf": []}}}),
+    "Microsoft.Insights/scheduledQueryRules": ("2026-03-01", {"kind": "LogAlert", "properties": {"severity": 4, "enabled": False, "scopes": ["/r"], "evaluationFrequency": "PT5M", "criteria": {"allOf": []}}}),
+    "Microsoft.OperationalInsights/workspaces": ("2026-03-01", {"properties": {"provisioningState": "Succeeded", "customerId": "c", "sku": {"name": "PerGB2018"}, "retentionInDays": 30}}),
+    "Microsoft.Storage/storageAccounts": ("2026-06-01", {"kind": "Storage", "sku": {"name": "Standard_GRS", "tier": "Standard"}, "properties": {"provisioningState": "Succeeded", "creationTime": "2017-06-01T02:42:41Z", "primaryLocation": "eastus2",
+                                          "primaryEndpoints": {"blob": "https://a.blob.core.windows.net/"}, "statusOfPrimary": "available", "supportsHttpsTrafficOnly": False}}),
+    "Microsoft.KeyVault/vaults": ("2026-10-01-preview", {"properties": {"tenantId": "t", "sku": {"family": "A", "name": "standard"}, "vaultUri": "https://a.vault.azure.net", "provisioningState": "Succeeded", "accessPolicies": []}}),
+    "Microsoft.Insights/actionGroups": ("2024-10-01-preview", {"location": "Global", "properties": {"groupShortName": "a", "enabled": False, "emailReceivers": []}}),
+}
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh")
 pytestmark = pytest.mark.skipif(not PWSH or os.name == "nt", reason="no PowerShell here")
 SUB, VAULT = "41fbffdc-1793-44f9-b70f-220ea8a9bc6c", "kv-vr-prod-41fbffdc"
@@ -132,8 +147,12 @@ if a[0] == "rest":
         assert q == ({"api-version": "2020-10-01", "$filter": "atScope()"} if "roleEligibility" in at else {"api-version": "2022-10-01"}), q
     url = at.replace("https://management.azure.com", "").partition("?")[0]
     it = next((o for o in st["others"] if o["id"] == url), None)
-    if it and (url.startswith("/x/") or "preview" in at): assert at.endswith("=" + st["versions"][it["type"]]), at      # asked itself, in exactly its version
-    if it and not it.get("refuses") and arg("--method") == "get" and (url in st["arm"] or "Storage" in it["type"]): done({"id": url, "type": it["type"], **st["arm"].get(url, {})})
+    if it and (url.startswith("/x/") or "preview" in at): assert at.endswith("=" + st["answers"][it["type"]][0]), at      # asked itself, in exactly its version
+    if it and it["type"] in st["answers"] and not it.get("refuses") and arg("--method") == "get":
+        doc, own = {"id": url, "type": it["type"], "name": url.split("/")[-1], "location": "eastus2", "tags": {}, **st["answers"][it["type"]][1]}, st["arm"].get(url, {})
+        doc = {**doc, **own, "properties": {**doc["properties"], **own.get("properties", {})}}
+        for w in it.get("lacks", []): (doc["properties"] if w[0] == "." else doc).pop(w.lstrip("."))
+        done({**doc, **it.get("instead", {})})
     if url not in st["arm"]: sys.exit(st["no_licence"] if "roleEligibility" in url else "404")
     if arg("--method") == "get": done(st["arm"][url])
     if arg("--method") == "patch":
@@ -203,7 +222,7 @@ def state():
         arm[at] = {"value": []}
     rights.append({"id": "/sub/r/9", "scope": f"/subscriptions/{SUB}", "principalId": "00000000-0000-4000-8000-0000000000dd", "principalType": "User", "roleDefinitionId": "/x/owner", "roleDefinitionName": "Owner", "name": "9", "type": "T", **MORE})
     return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID, "older_on": False, "asked": [], "logs": {}, "ledger_over": [], "no_licence": "other", "odd_right": {}, "own_log": False, "holders_refused": [], "more_holders": [], "unlisted": [], "miscount": 0, "ids": f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/",
-            "ledger": ledger(), "other": None, "others": [], "versions": VERSIONS, "kept": 90, "runs_as": runs_as}
+            "ledger": ledger(), "other": None, "others": [], "answers": ANSWERS, "kept": 90, "runs_as": runs_as}
 
 
 PERSON = "00000000-0000-4000-8000-0000000000e1"
@@ -604,7 +623,7 @@ LANE = {"id": "/x/else", "type": "Microsoft.App/jobs"}
     (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"id": "/x/another"}})), "is not about exactly this resource"),
     (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"type": "Microsoft.Storage/other"}})), "is not about exactly this resource"),
     (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"id": None}})), "is not about exactly this resource"),
-    (lambda s: s["others"].append({**VM, "type": "Microsoft.KeyVault/vaults"}), "failed"),                                                                  # it cannot be asked itself
+    (lambda s: s["others"].append({**VM, "type": "Microsoft.KeyVault/vaults", "refuses": True}), "failed"),                                                                  # it cannot be asked itself
     (lambda s: s["others"].append({**VM, "identity": {"type": "SystemAssigned, UserAssigned"}}), "does not show its identity whole"),
     (lambda s: s["others"].append({**VM, "identity": {"userAssignedIdentities": None}}), "does not show its identity whole"),
     (lambda s: s["others"].append({**VM, "identity": {"type": "Whatever"}}), "does not show its identity whole"),                                            # none of Azure's four words
@@ -726,9 +745,43 @@ def test_every_resource_that_stops_it_is_named_with_its_kind(run):
 def test_the_lists_of_kinds_do_not_overlap_and_each_kind_is_asked_in_its_version():
     text = SCRIPT.read_text()
     never = re.findall(r"'(Microsoft\.[A-Za-z/]+)'", re.search(r"^\$Never = @\((.*?)\)$", text, re.M | re.S)[1])
-    assert len(never) == len(set(never)) == 18 and len(VERSIONS) == 11 and not set(never) & set(VERSIONS)
-    assert {k for k, v in VERSIONS.items() if "preview" in v} == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
-    assert not [k for k in [*never, *VERSIONS] if k.lower().startswith(("microsoft.servicefabric/", "microsoft.blueprint/", "microsoft.machinelearningservices/"))]
+    asked, whole = (dict(re.findall(r"'(Microsoft\.[A-Za-z/]+)' = '([^']+)'", text.partition(f"${n} = [ordered]@{{")[2].partition(" }\n")[0])) for n in ("AskItself", "Whole"))
+    assert asked == {k: v for k, (v, _) in ANSWERS.items()} and list(whole) == list(asked) and len(asked) == 11
+    assert len(never) == len(set(never)) == 18 and not set(never) & set(asked)
+    assert {k for k, v in asked.items() if "preview" in v} == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
+    assert not [k for k in [*never, *asked] if k.lower().startswith(("microsoft.servicefabric/", "microsoft.blueprint/", "microsoft.machinelearningservices/"))]
+
+
+def each(**more):
+    return [{"id": f"/x/{n}", "name": f"{n}", "type": k, **more} for n, k in enumerate(ANSWERS)]
+
+
+def test_a_whole_answer_of_each_kind_without_an_identity_permits_the_plan(run):
+    st = {**state(), "others": each()}
+    code, _, said = run(st, "rights")
+    plan = run.file("rights", "plan")
+    assert code == 0 and [x["kind"] for x in json.loads(Path(plan[1]).read_text())["facts"]["withoutIdentity"]] == [x["type"] for x in sorted(each(), key=lambda o: o["id"])], said
+    code, same, said = run.apply(st, "rights", plan)
+    assert code == 0 and same["writes"], said
+
+
+STORAGE = "Microsoft.Storage/storageAccounts"
+LACKS = [("Microsoft.App/containerApps", ".template"), ("Microsoft.App/jobs", ".environmentId"), ("Microsoft.App/managedEnvironments", ".defaultDomain"), ("Microsoft.CognitiveServices/accounts", "kind"),
+         ("Microsoft.ContainerRegistry/registries", ".loginServer"), ("Microsoft.Insights/metricAlerts", ".criteria"), ("Microsoft.Insights/scheduledQueryRules", ".enabled"), ("Microsoft.OperationalInsights/workspaces", ".customerId"),
+         ("Microsoft.KeyVault/vaults", ".tenantId"), ("Microsoft.Insights/actionGroups", ".groupShortName"), *((STORAGE, w) for w in ("name", "location", "properties", "sku", ".provisioningState"))]
+
+
+@pytest.mark.parametrize("kind, more", [*((k, {"lacks": [w]}) for k, w in LACKS), (STORAGE, {"lacks": ["name", "location", "sku", "kind", "properties"]}), (STORAGE, {"instead": {"properties": []}}),
+                                        (STORAGE, {"instead": {"properties": None}}), (STORAGE, {"instead": {"name": "another"}})])
+def test_an_answer_that_is_not_whole_stops_every_change(run, kind, more):
+    """Without an identity in it, it proves nothing: neither for a new plan nor for one that is approved already."""
+    one = {"id": "/x/vm", "name": "vm", "type": kind}
+    assert run({**state(), "others": [one]}, "rights")[0] == 0
+    plan, st = run.file("rights", "plan"), {**state(), "others": [{**one, **more}]}
+    code, same, said = run(st, "rights")
+    assert code != 0 and same["writes"] == [] and f"the answer of vm, a {kind}, is not whole" in flat(said), said
+    code, same, said = run.apply(st, "rights", plan)
+    assert code != 0 and same["writes"] == [] and "is not whole" in flat(said), said
 
 
 def test_the_script_asks_for_the_powershell_that_it_needs():

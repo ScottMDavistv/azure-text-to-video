@@ -43,7 +43,7 @@ Limits, said plainly:
     What runs as an old reader comes from Azure's own list for that identity (a preview of Microsoft's), compared with the list of all
     resources and with each program's own definition; if they differ or one is not whole, it stops. A resource that shows no identity stops
     it too, unless its kind is on a list in this file, with its source, of kinds that cannot have one, or the resource itself, asked directly,
-    shows none; each one that is passed over is printed and stands in the plan
+    shows none in a whole answer; each one that is passed over is printed and stands in the plan
     (the entries of our own vault are not; they run as nobody).
     It cannot see the assignments of Azure Blueprints: they lie at the subscription, not in the list of resources.
     So "no reader is left" means: no right of any of these kinds. It is not a promise about what somebody may be given tomorrow.
@@ -212,10 +212,22 @@ $AskItself = [ordered]@{
     'Microsoft.App/containerApps' = '2026-01-01'; 'Microsoft.App/jobs' = '2026-01-01'; 'Microsoft.App/managedEnvironments' = '2026-01-01'; 'Microsoft.CognitiveServices/accounts' = '2026-05-01'
     'Microsoft.ContainerRegistry/registries' = '2025-11-01'; 'Microsoft.Insights/metricAlerts' = '2026-01-01'; 'Microsoft.Insights/scheduledQueryRules' = '2026-03-01'
     'Microsoft.OperationalInsights/workspaces' = '2026-03-01'; 'Microsoft.Storage/storageAccounts' = '2026-06-01'; 'Microsoft.KeyVault/vaults' = '2026-10-01-preview'; 'Microsoft.Insights/actionGroups' = '2024-10-01-preview' }
-# the resource's own, whole answer: it must be about exactly this resource and this kind
+# What a whole answer of each kind holds, beside id, type, name, location and properties. A word with a dot before it stands in properties. These are fields that (b) marks
+# as always there or as written by Azure itself. ``identity`` is optional in (b) for all eleven, and Microsoft's own sample of a whole answer
+# of a storage account has none (learn.microsoft.com/rest/api/storagerp/storage-accounts/get-properties, "StorageAccountGetProperties"). So in
+# a whole answer, and only there, a missing identity means that there is none
+$Whole = [ordered]@{
+    'Microsoft.App/containerApps' = '.provisioningState .configuration .template'; 'Microsoft.App/jobs' = '.provisioningState .environmentId .configuration .template'
+    'Microsoft.App/managedEnvironments' = '.provisioningState .defaultDomain'; 'Microsoft.CognitiveServices/accounts' = 'kind sku .provisioningState .endpoint'
+    'Microsoft.ContainerRegistry/registries' = 'sku .provisioningState .loginServer'; 'Microsoft.Insights/metricAlerts' = '.severity .enabled .scopes .evaluationFrequency .criteria'
+    'Microsoft.Insights/scheduledQueryRules' = '.enabled .scopes .criteria'; 'Microsoft.OperationalInsights/workspaces' = '.provisioningState .customerId'
+    'Microsoft.Storage/storageAccounts' = 'kind sku .provisioningState .creationTime .primaryEndpoints'; 'Microsoft.KeyVault/vaults' = '.tenantId .sku .vaultUri'; 'Microsoft.Insights/actionGroups' = '.groupShortName .enabled' }
+# the resource's own, whole answer: it must be about exactly this resource and this kind, and hold everything that such an answer holds
 function Ask-Itself($Row, [string]$Kind, [string]$Name) {
     $d = Get-Arm $Row['id'] $AskItself[$Kind]
     if (-not (Has $d 'id') -or (Norm $d['id']) -cne (Norm $Row['id']) -or [string]$d['type'] -ine $Kind) { throw "the answer of $Name is not about exactly this resource; stop and report" }
+    $miss = @($(foreach ($w in @('name', 'location', 'properties') + $Whole[$Kind].Split(' ')) { if (-not $(if ($w[0] -ceq [char]'.') { Has $d['properties'] $w.Substring(1) } else { Has $d $w })) { $w } }))
+    if ($d['properties'] -isnot [System.Collections.IDictionary] -or [string]$d['name'] -ine ([string]$Row['id'] -split '/')[-1] -or $miss.Count) { throw "the answer of $Name, a $Kind, is not whole$(if ($miss.Count) { ": $($miss[0]) is missing" }); stop and report" }
     return $d
 }
 # the user-assigned identities that a resource shows. An identity that is shown only in part is not passed over
