@@ -212,7 +212,7 @@ def seal(plan, values, *, root, job=None, leave_out=()):
                 s["quiet_seconds"] = max(TWICE, s["quiet_seconds"])
         g["steps"] = [x for s in g["steps"] for x in (older(s, start) if s.get("stop_older") else [s])]
     plan["stages"] = [g for g in plan["stages"] if g["steps"]]
-    _need(plan["stages"], "nothing is left to do")
+    _need(bool(plan["stages"]) is not (plan.get("look_only") is True), "nothing is left to do" if not plan.get("look_only") else "a plan that only looks changes nothing")
     if not needs_way_back(plan):
         plan.pop("way_back", None)
     if job is not None and "@@VOICE_EVENT@@" in json.dumps(plan):

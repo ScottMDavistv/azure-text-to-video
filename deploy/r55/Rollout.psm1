@@ -431,7 +431,9 @@ function Start-Probes([string[]]$Names, $With = $null) {
         $began = When $y.properties.startTime; if ($null -eq $began -or $began -lt $m.at.AddSeconds(-120)) { Stop-Rollout "the check $q began before it was asked for" }
         for ($n = 0; $null -eq ($r = Read-Report $d.part $run $d); $n++) { if ($n -ge 24) { Stop-Rollout "the check $q left no report$(if ($script:S.partly) { ' in its own log; only the lasting log has one, and one alone does not count' })" }; Wait-Step 10 'run' "the report of check $q" }
         if ([string](Get-Field $r 'run') -cne $run) { Stop-Rollout "the report of the check $q is not about its own run" }
-        $keep = [ordered]@{}; $bad = Test-Report $r $d $keep; if ($bad) { Stop-Rollout "the check ${q}: $bad" }
+        $keep = [ordered]@{}; $bad = Test-Report $r $d $keep
+        if (Get-Field $script:S.plan 'look_only') { Say "  the check ${q} said: $(@(@($d.equals.PSBase.Keys) + @($d.keep) | Select-Object -Unique | ForEach-Object { $v = Get-Field $r $_; if ("$v" -cmatch '^[A-Za-z0-9_.:-]{1,64}$') { "$_ = $v" } }) -join ', ')" }
+        if ($bad) { Stop-Rollout "the check ${q}: $bad" }
         Confirm-Shown $d.part $run
         if ((Get-FaceSha (Read-Parts @($d.part))[$d.part]) -cne $script:S.base[$d.part]) { Stop-Rollout "$($d.part) changed while the check $q ran" }
         $e = New-Proof $d.part $y $m.shape $keep; $e.check = $q; Save-Evidence $run $e; $all[$q] = $keep
@@ -859,7 +861,8 @@ function Confirm-Revision($p, $step, $doc) {
 }
 # ------------------------------------------------------------------------------- the whole rollout
 function Test-Plan($p) {
-    foreach ($k in @('release', 'subscription', 'api_version', 'log_workspace', 'ledger_probe', 'ledger_fresh_seconds', 'name', 'built_on', 'parts', 'probes', 'stages')) { if (-not $p.Contains($k) -or $null -eq $p[$k] -or "$($p[$k])" -eq '') { Stop-Rollout "the plan has no $k" } }
+    $looks = (Get-Field $p 'look_only') -eq $true; if ($looks -and @($p.stages | Where-Object { $_ }).Count) { Stop-Rollout 'a plan that only looks changes nothing' }
+    foreach ($k in @('release', 'subscription', 'api_version', 'log_workspace', 'ledger_probe', 'ledger_fresh_seconds', 'name', 'built_on', 'parts', 'probes', 'stages')) { if ($looks -and $k -ceq 'stages') { continue }; if (-not $p.Contains($k) -or $null -eq $p[$k] -or "$($p[$k])" -eq '') { Stop-Rollout "the plan has no $k" } }
     $ids = @{}; $before = @(Get-Field $p 'done_before' | Where-Object { $_ })
     foreach ($n in $p.parts.PSBase.Keys) { $s = Get-Field $p.parts[$n] 'start'; if ($null -eq (Get-Field $s 'properties.template') -or $null -eq (Get-Field $s 'properties.configuration') -or ($p.parts[$n].kind -ceq 'containerApps' -and $null -eq (Get-Field $s 'revisions'))) { Stop-Rollout "the plan does not say how $n is at the start" } }
     foreach ($b in @($p.built_on)) { if ([string](Get-Field $b 'receipt') -cnotmatch '^[0-9a-f]{64}$' -or -not (Get-Field $b 'name')) { Stop-Rollout 'the plan does not name the receipts that it is built on' } }
@@ -903,6 +906,7 @@ function Invoke-Rollout {
         $text = [IO.File]::ReadAllText($PlanFile); $script:S.planSha = Get-Sha $text
         if ($script:S.planSha -cne $PlanSha256) { Stop-Rollout 'the plan is not the approved one' }
         $script:S.plan = Read-Json $text; Test-Plan $script:S.plan
+        if ((Get-Field $script:S.plan 'look_only') -and -not $CheckOnly) { Stop-Rollout 'this plan only looks: -CheckOnly' }
         if (-not $CheckOnly -and -not $NobodyElse) { Stop-Rollout "nothing is changed without ADMIN's word that nobody else changes anything meanwhile: -NobodyElse" }
         $copy = Join-Path $Folder 'plan.json'; if (-not (Test-Path -LiteralPath $copy)) { [IO.File]::WriteAllText($copy, $text) } elseif ((Get-Sha ([IO.File]::ReadAllText($copy))) -cne $script:S.planSha) { Stop-Rollout 'this folder belongs to another plan' }
         $cps = Get-Checkpoints; $last = $(if ($cps.Count) { $cps[-1].sha } else { '' })
