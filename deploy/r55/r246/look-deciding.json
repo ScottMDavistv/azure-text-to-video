@@ -76,6 +76,9 @@
     "collectorEpoch",
     "stopVersion",
     "postedNano"
+   ],
+   "moves": [
+    "collectorEpoch"
    ]
   },
   "coverage": {

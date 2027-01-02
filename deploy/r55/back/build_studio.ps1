@@ -3,15 +3,20 @@ Release 5.5 (R243, R256, R219): builds ONE image, Studio's way back, and puts it
 Made after the approved p26a_images.ps1 of 5.4.4, for Studio alone. What is built stands in studio-build.json beside this file.
 
   pwsh -File .\build_studio.ps1            looks only: the files, Docker, the free name, the private registry
-  pwsh -File .\build_studio.ps1 -Build     builds, tries the image without a network, pushes it to staging, copies it into Production by digest
+  pwsh -File .\build_studio.ps1 -Build -NobodyElse
+                                           builds, tries the image without a network, pushes it to staging, copies it into Production by digest
 
 NO app, job, setting, identity or right is changed. The Production registry lets Azure's own services in for the copy, about a minute, and is read
-back as private, whatever happens. Run it before plan 0 begins, or between two rollouts whose evidence is finished, never during one: both use the
-same lock. Needs beside it: studio-back.tar, r55-versions.json, studio_reads.py. Cost: storage of one image, a few cents a month.
-It stops at the first failure and repeats nothing. Its receipt goes into the sealing of plan 1 (--way-back).
+back as private, also after an error or Ctrl+C, but not if the window is closed or the PC goes off. After any run that was interrupted, the registry
+is read once more on its own.
+Run it before plan 0 begins, or between two rollouts whose evidence is finished. Never during one, also not between two stages, nor after a stop: the
+lock does not notice that, and the rollout could then never finish, because Azure's log shows something that it did not send. -NobodyElse is ADMIN's
+word for exactly this: no rollout is unfinished, and nobody else changes anything until the script ends. Needs beside it: studio-back.tar, r55-versions.json, studio_reads.py. Cost: storage of one image, a few cents a month.
+It stops at the first failure. Only the copy and the closing are tried again. Its receipt goes into the sealing of plan 1 (--way-back).
 #>
-param([switch]$Build)
+param([switch]$Build, [switch]$NobodyElse)
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 is needed (pwsh)' }
 $Sub = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Group = 'rg-textvideo-r4-window'; $Staging = 'acrtextvideo1794671698'
 $StagingId = "/subscriptions/$Sub/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Staging"
 $B = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'studio-build.json') -Raw | ConvertFrom-Json
@@ -35,6 +40,7 @@ function Confirm-Free {
 }
 function Inside([string]$File) { $o = docker run --rm --platform linux/amd64 --network none --entrypoint sha256sum $Local $File; if ($LASTEXITCODE -ne 0) { throw "$File is not in the image" }; return (($o | Out-String).Trim() -split '\s+')[0] }
 
+$Close = "az acr update -n $Production -g $Group --subscription $Sub --allow-trusted-services false"
 $lock = $null; $code = 2; $receipt = [ordered]@{ step = 'studio-back-build'; result = 'STOPPED'; utc = $Stamp; commit = $B.commit; context_sha256 = $B.context_sha256; page_sha256 = $B.page_sha256; gateway_sha256 = $B.gateway_sha256; versions_sha256 = $B.versions_sha256; lists_sha256 = $B.lists_sha256; image = $null }
 try {
     # the lock that every script of this release holds (Rollout.psm1, Enter-OnlyOne)
@@ -51,6 +57,7 @@ try {
     Say 'Docker is ready, the name is free, the Production registry is private'
     if (-not $Build) { $receipt.result = 'LOOKED'; $code = 0; Say 'RESULT: LOOKED. Nothing was built or changed.'; return }
 
+    if (-not $NobodyElse) { throw "nothing is built without ADMIN's word that no rollout is unfinished and nobody else changes anything meanwhile: -NobodyElse" }
     Say '== Building and trying, without a network =='
     $dir = Join-Path (Get-Location) "studio-back-$Stamp"; $null = New-Item -ItemType Directory -Path $dir
     tar -xf (Join-Path $PSScriptRoot 'studio-back.tar') -C $dir; if ($LASTEXITCODE -ne 0) { throw 'the sources could not be unpacked' }
@@ -69,7 +76,7 @@ try {
     $o = (docker buildx imagetools inspect $ref | Out-String); if ($LASTEXITCODE -ne 0 -or $o -cnotmatch '(?m)^Digest:\s+(sha256:[0-9a-f]{64})\s*$' -or $Matches[1] -cne $digest -or $o -cnotmatch '(?m)^MediaType:\s+application/vnd\.(oci\.image|docker\.distribution)\.manifest\.v[12]\+json\s*$') { throw 'staging does not hold exactly the image that was tried' }
     Say "Staging holds exactly the image that was tried: $digest"
 
-    Say '== Copy into Production =='
+    Say "== Copy into Production. If this window is closed or the PC goes off now, the registry can stay open. What closes it, after ADMIN's approval: $Close =="
     $no = ''; $private = $false; $taken = $false
     try {
         az acr update -n $Production -g $Group --subscription $Sub --allow-trusted-services true --only-show-errors -o none; if ($LASTEXITCODE -ne 0) { throw 'the registry did not open for the copy' }
@@ -79,8 +86,10 @@ try {
             try { az acr update -n $Production -g $Group --subscription $Sub --allow-trusted-services false --only-show-errors -o none } catch {}
             try { Start-Sleep -Seconds $(if ($env:STUDIO_BACK_TEST) { 0 } else { 10 }); $private = [bool](Test-Private (Registry)) } catch { $private = $false }
         }
+        # in here, because after Ctrl+C nothing behind this block runs
+        if (-not $private) { $receipt.result = 'REGISTRY NOT PROVEN PRIVATE'; $code = 1; Say "THE PRODUCTION REGISTRY IS NOT PROVEN PRIVATE. Tell the chat at once. What closes it, after ADMIN's approval: $Close" }
     }
-    if (-not $private) { $receipt.result = 'REGISTRY NOT PROVEN PRIVATE'; $code = 1; throw "THE PRODUCTION REGISTRY IS NOT PROVEN PRIVATE. Tell the chat at once. What closes it, after ADMIN's approval: az acr update -n $Production -g $Group --subscription $Sub --allow-trusted-services false" }
+    if (-not $private) { throw 'the Production registry is not proven private' }
     Say 'The Production registry was read back as private'
     if ($no) { throw $no }; if (-not $taken) { throw 'Production did not take the image' }
     $receipt.image = "$($B.registry)/$Repo@$digest"; $receipt.result = 'PASS'; $code = 0

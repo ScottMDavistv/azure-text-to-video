@@ -24,7 +24,7 @@ try:
     bare = sorted({s["endpoint"] for s in shapes.values() if (s["endpoint"], s["billing"].get("resolution"), s["billing"].get("aspect_ratio"), s["unit"]) not in cards})
     mine = {s["endpoint"] for s in shapes.values() if s["endpoint"].startswith("alibaba/happy-wan/")}
     out["happywan"] = "covered" if mine and not mine & set(bare) else "not covered"
-    out["ends"] = min(c["expiresAt"] for c in cards.values())
+    out["ends"] = min(when(c, "expiresAt") for c in cards.values()).astimezone(timezone.utc).isoformat()       # the first card that ends, as a time and not as a text
     out["without"] = ", ".join(bare) or "none"                      # these models can no longer be approved
     wrong = sorted({f"{c['endpoint']} {c['resolution']}" for c in cards.values() if c["endpoint"] in TIERED_LIST
                     and (c["unit"] != "second" or Decimal(c["usdPerUnit"]) != TIERED_LIST[c["endpoint"]].get(c["resolution"]))})
