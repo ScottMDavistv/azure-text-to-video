@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "r55" / "keys" / "old_entries.ps1"
+VERSIONS = dict(re.findall(r"'(Microsoft\.[A-Za-z/]+)' = '(\d{4}-\d\d-\d\d(?:-preview)?)'", SCRIPT.read_text().partition("$AskItself = [ordered]@{")[2].partition("}")[0]))      # each kind that is asked itself, and in which version
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh")
 pytestmark = pytest.mark.skipif(not PWSH or os.name == "nt", reason="no PowerShell here")
 SUB, VAULT = "41fbffdc-1793-44f9-b70f-220ea8a9bc6c", "kv-vr-prod-41fbffdc"
@@ -130,8 +131,9 @@ if a[0] == "rest":
         q = json.load(open(arg("--uri-parameters")[1:], encoding="utf-8"))
         assert q == ({"api-version": "2020-10-01", "$filter": "atScope()"} if "roleEligibility" in at else {"api-version": "2022-10-01"}), q
     url = at.replace("https://management.azure.com", "").partition("?")[0]
-    if (it := next((o for o in st["others"] if o["id"] == url and o["type"] in ("Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups")), None)) and "preview" in at:
-        assert at.endswith("=2026-10-01-preview" if "Vault" in it["type"] else "=2024-10-01-preview"), at
+    it = next((o for o in st["others"] if o["id"] == url), None)
+    if it and (url.startswith("/x/") or "preview" in at): assert at.endswith("=" + st["versions"][it["type"]]), at      # asked itself, in exactly its version
+    if it and not it.get("refuses") and arg("--method") == "get" and (url in st["arm"] or "Storage" in it["type"]): done({"id": url, "type": it["type"], **st["arm"].get(url, {})})
     if url not in st["arm"]: sys.exit(st["no_licence"] if "roleEligibility" in url else "404")
     if arg("--method") == "get": done(st["arm"][url])
     if arg("--method") == "patch":
@@ -201,7 +203,7 @@ def state():
         arm[at] = {"value": []}
     rights.append({"id": "/sub/r/9", "scope": f"/subscriptions/{SUB}", "principalId": "00000000-0000-4000-8000-0000000000dd", "principalType": "User", "roleDefinitionId": "/x/owner", "roleDefinitionName": "Owner", "name": "9", "type": "T", **MORE})
     return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID, "older_on": False, "asked": [], "logs": {}, "ledger_over": [], "no_licence": "other", "odd_right": {}, "own_log": False, "holders_refused": [], "more_holders": [], "unlisted": [], "miscount": 0, "ids": f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/",
-            "ledger": ledger(), "other": None, "others": [], "kept": 90, "runs_as": runs_as}
+            "ledger": ledger(), "other": None, "others": [], "versions": VERSIONS, "kept": 90, "runs_as": runs_as}
 
 
 PERSON = "00000000-0000-4000-8000-0000000000e1"
@@ -576,7 +578,7 @@ def test_a_program_that_changed_since_step_one_needs_a_new_first_step(run):
     assert code != 0 and same["writes"] == [] and "begin again with step rights" in flat(said)
 
 
-VM = {"id": "/x/vm", "name": "vm-old", "type": "Microsoft.Storage/storageAccounts"}                # a kind whose silence the lists settle
+VM = {"id": "/x/vm", "name": "vm-old", "type": "Microsoft.Storage/storageAccounts"}                # a kind that can have an identity: asked itself
 ML = "Microsoft.MachineLearningServices/workspaces"
 AN_OLD_ONE = {"type": "UserAssigned", "userAssignedIdentities": {f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/id-v501-prod-render": {}}}
 LANE = {"id": "/x/else", "type": "Microsoft.App/jobs"}
@@ -596,6 +598,12 @@ LANE = {"id": "/x/else", "type": "Microsoft.App/jobs"}
     (lambda s: s["others"].append({**VM, "type": "Microsoft.Storage/storageAccounts/inside"}), "this kind is not on the script's list"),                     # exactly the kind, not its beginning
     (lambda s: (s["others"].append({**VM, "type": "Microsoft.KeyVault/vaults"}), s["arm"].update({"/x/vm": {"identity": AN_OLD_ONE}})), "runs as an old reader"),
     (lambda s: (s["others"].append({**VM, "type": "Microsoft.Insights/actionGroups"}), s["arm"].update({"/x/vm": {"identity": {"type": "UserAssigned", "userAssignedIdentities": {}}}})), "does not show its identity whole"),
+    (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"identity": AN_OLD_ONE}})), "runs as an old reader"),                                   # silent in every list; only the resource itself says it
+    (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"identity": {"type": "UserAssigned"}}})), "does not show its identity whole"),
+    (lambda s: s["others"].append({**VM, "refuses": True}), "failed"),                                                                                     # a known kind that cannot be asked itself
+    (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"id": "/x/another"}})), "is not about exactly this resource"),
+    (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"type": "Microsoft.Storage/other"}})), "is not about exactly this resource"),
+    (lambda s: (s["others"].append(VM), s["arm"].update({"/x/vm": {"id": None}})), "is not about exactly this resource"),
     (lambda s: s["others"].append({**VM, "type": "Microsoft.KeyVault/vaults"}), "failed"),                                                                  # it cannot be asked itself
     (lambda s: s["others"].append({**VM, "identity": {"type": "SystemAssigned, UserAssigned"}}), "does not show its identity whole"),
     (lambda s: s["others"].append({**VM, "identity": {"userAssignedIdentities": None}}), "does not show its identity whole"),
@@ -715,13 +723,12 @@ def test_every_resource_that_stops_it_is_named_with_its_kind(run):
         assert "STOP, not known under which identity it runs: " + word in flat(said), said
 
 
-def test_the_lists_of_kinds_do_not_overlap_and_the_two_previews_are_asked_in_their_version():
+def test_the_lists_of_kinds_do_not_overlap_and_each_kind_is_asked_in_its_version():
     text = SCRIPT.read_text()
-    kinds = {n: re.findall(r"'(Microsoft\.[A-Za-z/]+)'", re.search(rf"^\${n} = @\((.*?)\)$", text, re.M | re.S)[1]) for n in ("Settled", "Never")}
-    itself = dict(re.findall(r"'(Microsoft\.[A-Za-z/]+)' = '(\d{4}-\d\d-\d\d-preview)'", re.search(r"^\$AskItself = .*$", text, re.M)[0]))
-    every = [*kinds["Settled"], *kinds["Never"], *itself]
-    assert len(every) == len(set(every)) == 9 + 18 + 2 and set(itself) == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
-    assert not [k for k in every if k.lower().startswith(("microsoft.servicefabric/", "microsoft.blueprint/", "microsoft.machinelearningservices/"))]
+    never = re.findall(r"'(Microsoft\.[A-Za-z/]+)'", re.search(r"^\$Never = @\((.*?)\)$", text, re.M | re.S)[1])
+    assert len(never) == len(set(never)) == 18 and len(VERSIONS) == 11 and not set(never) & set(VERSIONS)
+    assert {k for k, v in VERSIONS.items() if "preview" in v} == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
+    assert not [k for k in [*never, *VERSIONS] if k.lower().startswith(("microsoft.servicefabric/", "microsoft.blueprint/", "microsoft.machinelearningservices/"))]
 
 
 def test_the_script_asks_for_the_powershell_that_it_needs():
