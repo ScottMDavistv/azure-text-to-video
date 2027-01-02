@@ -180,6 +180,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         job = start.get("voice")
     for name in values:
         _need(re.fullmatch(r"[A-Z0-9_]+", name) and not SECRET.search(name), f"{name} does not belong into a plan")
+    for name, form in plan.get("forms", {}).items():
+        _need(re.fullmatch(form, str(values.get(name, ""))), f"{name} does not have its form")
     steps = {s["id"] for g in plan["stages"] for s in g["steps"]}
     _need(set(leave_out) <= steps, "there is no such step: " + ", ".join(sorted(set(leave_out) - steps)))
     plan = json.loads(json.dumps(plan))
@@ -223,6 +225,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         mine = {k for s in gone if s["part"] == name for k, v in s["env"].items() if k in here and fill(v) == here[k]}
         on = sorted(k for k in plan.get("off_at_start", {}).get(name, []) if k in here and k not in mine)
         _need(not on, f"{name} has settings that must be off at the start: " + ", ".join(on))
+        lacking = sorted(k for k in plan.get("on_at_start", {}).get(name, []) if not here.get(k))
+        _need(not lacking, f"{name} needs settings that are not there: " + ", ".join(lacking))
         only = plan.get("only_active", {}).get(name)
         _need(only is None or now["activeRevisions"] == [only], f"{name} has other active revisions than {only}")
         p["start"] = now
@@ -271,7 +275,8 @@ def main(argv=None):
         _need(not held, f"this plan is not for this release; it waits for {held}")
         if "@@VOICE_EVENT@@" in a.plan.read_text(encoding="utf-8"):
             _need(a.looks, "the voice job may look every minute only after a day of watching (--looks)")
-            bad = schedule.ready(schedule.read_looks(a.looks), datetime.now(timezone.utc))
+            part = next(s["part"] for g in json.loads(a.plan.read_text(encoding="utf-8"))["stages"] for s in g["steps"] if "@@VOICE_EVENT@@" in json.dumps(s))
+            bad = schedule.ready(schedule.read_looks(a.looks), datetime.now(timezone.utc), json.loads(a.start.read_text(encoding="utf-8-sig")).get(part))
             _need(not bad, "the watching is not good enough yet: " + "; ".join(bad))
         text = seal(json.loads(a.plan.read_text(encoding="utf-8")), {**json.loads(a.values.read_text(encoding="utf-8-sig")), "START": json.loads(a.start.read_text(encoding="utf-8-sig")), "BUILT_ON": chain(a.receipts)},
                     root=a.plan.resolve().parents[1], leave_out=a.leave_out)
