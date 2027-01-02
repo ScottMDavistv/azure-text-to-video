@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
 import { checkText, createFilmChecks, mayBeSeen } from './contentSafety.mjs'
@@ -9,6 +9,7 @@ import type { FilmCheck, FilmChecks } from './contentSafety.mjs'
 import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, shownVersions, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
   type Player, type PlayerView, type Prepared, type Tones, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
+import { MoneyReading, WorkReading } from './moneyReading'
 import { createReading, type ReadingView } from './filmWork.mjs'
 import type { FilmsApi, LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
 import { StudioServices } from './StudioServices'
@@ -45,6 +46,7 @@ export type StudioExtras = {
   readLedger?: (signal: AbortSignal) => Promise<LedgerSetupStatus>      // unlike readKey always there: what cannot be read is said as unknown
   services?: ServicesApi
   openSetup?: () => void
+  openKeys?: () => void              // 5.5 (R205): in its place only when the server says that it is on. The Ledger setup opens from there too
 }
 
 // Release 5.4: Studio as pages. Quotes, approvals and builds stay in LongVideoStudio; this shows its panels, the finished
@@ -61,7 +63,7 @@ export function StudioPages(parts: StudioExtras & {
   onDownload?: (quoteId: string, signal: AbortSignal) => Promise<Blob>
   onClose: () => void
 }) {
-  const { buildView, projectId, approval, films, readKey, stopLedger, readLedger, services, openSetup, owner } = parts
+  const { buildView, projectId, approval, films, readKey, stopLedger, readLedger, services, owner } = parts
   const [page, setPage] = useState<Page>('new')
   const [chosen, setChosen] = useState('')
   const [facts, setFacts] = useState<ReadonlyMap<string, Build>>(new Map())
@@ -74,6 +76,8 @@ export function StudioPages(parts: StudioExtras & {
   const [saving, setSaving] = useState('')
   const [notice, setNotice] = useState('')
   const [lastApproval, setLastApproval] = useState(approval)
+  const openSetup = versions.keys === true && parts.openKeys || parts.openSetup
+  const workOf = useContext(WorkReading), readMoneyOf = useContext(MoneyReading)      // 5.5 (R242, R188): passed on only when the server says that they are on
   const watch = useRef<VersionWatch | null>(null), play = useRef<Player | null>(null), downloads = useRef<AutoDownload | null>(null)
   const book = useRef<DownloadLedger | null>(null), approvals = useRef<Approvals | null>(null)
   const now = useRef({ parts, films })
@@ -302,7 +306,7 @@ export function StudioPages(parts: StudioExtras & {
     <header className="studio-head"><h1>{TITLES[page]}</h1><p className="muted">{page === 'new' ? `Project: ${parts.projectName}. Your draft is kept while this screen is open.` : intro}</p></header>
     {waiting.length > 0 && page !== 'voice' && page !== 'logo' && <p role="status">Studio is checking whether your last voice-over or logo was approved. This is decided within about 15 minutes. Nothing is sent twice.</p>}
     {notice && <p role="alert">{notice}</p>}
-    {body}
+    <WorkReading value={versions.work === true ? workOf : null}><MoneyReading value={versions.amounts === true ? readMoneyOf : null}>{body}</MoneyReading></WorkReading>
   </>
 }
 

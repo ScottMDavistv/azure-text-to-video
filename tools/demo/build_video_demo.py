@@ -103,6 +103,9 @@ class Demo:
 
     def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0, balance=40, safety=False):
         self.syn, self.studio = world(folder, patch, shots, seconds, balance)
+        self.open = {"segments"}                                    # the gateway's own switches: one for each part
+        for k in ("STUDIO_WORK_IDS", "STUDIO_MONEY_APART", "STUDIO_FAL_KEYS"):
+            patch.setenv(k, "0")
         self.fast = 0                                              # minutes still to pass quickly after a deposit
         self.films = finishing(self.studio, patch, folder)
         self.films.also = {}
@@ -155,9 +158,14 @@ class Demo:
         if (method, path) == ("POST", "/projects/demo-sign-in-again"):
             self.films.fresh = 1                                       # good for one step
             return reply({"ok": True})
+        if method == "POST" and path.startswith("/projects/demo-parts"):   # 5.5: which parts the server has on, as "-work-amounts-keys"
+            on = path.removeprefix("/projects/demo-parts").split("-")
+            os.environ.update({"STUDIO_WORK_IDS": "01"["work" in on], "STUDIO_MONEY_APART": "01"["amounts" in on], "STUDIO_FAL_KEYS": "01"["keys" in on]})
+            self.open = {"segments", *on}
+            return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and "/content-overrides" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and "/content-overrides" not in path and "/work" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -174,7 +182,7 @@ class Demo:
     def relayed(self, method, path, body, got):
         """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
         from studio_durable_gateway import app as gateway
-        from studio_durable_gateway import segments, versions
+        from studio_durable_gateway import money, segments, versions, work
         if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
             detail = got.json().get("detail")
             code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
@@ -183,6 +191,11 @@ class Demo:
             return got.content
         doc = got.json()
         if method == "GET":
+            amounts, job = money.ROUTE.pattern.fullmatch(path), next((r for r in work.READS if r.pattern.fullmatch(path)), None)
+            if amounts or job:
+                return json.dumps(money.read(doc, self.syn.PROJECT, amounts["quote"]) if amounts else work.read(job.name, doc, self.syn.PROJECT)).encode()
+            if path.endswith("/film-versions"):
+                return json.dumps(versions.only_open(versions.read("lv-version-list", doc), self.open)).encode()
             build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
             film = next((r for r in (*versions.READS, versions.SERVICES, *segments.READS) if r.pattern.fullmatch(path)), None)
             doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else (segments if film.name in segments.NAMES else versions).read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else

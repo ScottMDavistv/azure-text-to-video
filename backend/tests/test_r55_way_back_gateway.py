@@ -60,7 +60,7 @@ def test_old_new_and_mixed_lists_of_this_release(studio, monkeypatch):  # noqa: 
     made(1, ask(st, "voice", voice=voiced(script, "en", "fr", "ar")))                                       # as 5.4.4 makes it
     image = st.upload().json()["image"]
     take("old", "film-versions", "lv-version-list")
-    for k, v in {HD: "22000000", ONE: "1", TONES: "calm,warm,lively", PRICES: "1"}.items():
+    for k, v in {HD: "22000000", ONE: "1", TONES: "calm,warm,lively", PRICES: "1", "STUDIO_SEGMENT_LIBRARY": "1", "STUDIO_WORK_IDS": "1", "STUDIO_MONEY_APART": "1", "STUDIO_FAL_KEYS": "1"}.items():
         monkeypatch.setenv(k, v)
         st.env[k] = v
     made(2, wish(st, vid(1)))                                                                                # the one file of the first
@@ -97,7 +97,7 @@ def test_old_new_and_mixed_lists_of_this_release(studio, monkeypatch):  # noqa: 
                 taken = False
             assert taken is (on == "0")                                                                      # so the API's switch goes off before Studio goes back
     of = {v["version_id"]: v for v in answers["mixed"][2]["versions"]}
-    assert set(answers["mixed"][2]) >= {"hd_voices", "tones", "one_file", "prices"} and of[vid(2)]["kind"] == "one" and len(of[vid(4)]["files"]) == 34
+    assert set(answers["mixed"][2]) >= {"hd_voices", "tones", "one_file", "prices", "segments", "work", "amounts", "keys"} and of[vid(2)]["kind"] == "one" and len(of[vid(4)]["files"]) == 34
     three = of[vid(3)]["settings"]
     assert three["voice"]["together"] is True and three["voice"]["tone"] == "calm" and "speech_hd" in three["units"] and "logo" in three
     for n, c in ((1, "fr"), (2, "all"), (3, "all"), (3, "en"), (4, "all"), (4, "ko")):
