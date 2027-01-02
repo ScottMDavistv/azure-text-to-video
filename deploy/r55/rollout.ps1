@@ -9,6 +9,8 @@ Release 5.5: the rollout. What it does is only in the sealed plan; how it does i
       pwsh -File .\rollout.ps1 -Plan 1-mp4.sealed.json -PlanSha256 <hash> -EngineSha256 <hash> -Stage 1 -NobodyElse
   Going on after a stage or a stop, after ADMIN approved exactly the last checkpoint that was shown:
       ... -Stage 2 -Continue <hash of the last checkpoint> -NobodyElse
+After a stop, before a new plan for what is left (finds out what became of everything; changes nothing):
+      ... -Settle -Continue <hash of the last checkpoint> -NobodyElse
 -NobodyElse is ADMIN's word: while this runs he is the only operator. Nobody, he included, presses Resume, Start or Stop, starts another
 script or deployment, or changes anything in Azure. Two scripts of this release never run at once on this computer.
 A change that never arrived is never sent a second time. What is left then needs a new plan, sealed from a new look.
@@ -19,7 +21,7 @@ one harmless sentence for Azure's content check in plan 5.
 What it writes is in the folder "rollout-<plan>" next to the plan, which the next plan needs, and in ".r55-rollout" in ADMIN's own folder. Exit 0: done. Exit 2: stopped, nothing is repeated by itself.
 #>
 param([Parameter(Mandatory)][string]$Plan, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$PlanSha256, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$EngineSha256,
-    [switch]$CheckOnly, [ValidateRange(1, 9)][int]$Stage = 1, [string]$Continue = '',
+    [switch]$CheckOnly, [switch]$Settle, [ValidateRange(1, 9)][int]$Stage = 1, [string]$Continue = '',
     [switch]$NobodyElse, [ValidatePattern('^[0-9a-f]{64}$')][string[]]$Evidence = @())
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -28,4 +30,4 @@ $engine = Join-Path $PSScriptRoot 'Rollout.psm1'; $hash = (Get-FileHash -Literal
 if ($hash -cne $EngineSha256) { Write-Host 'STOP: Rollout.psm1 is not the approved file'; exit 2 }
 $file = (Resolve-Path -LiteralPath $Plan).Path
 Import-Module $engine -Force
-exit (Invoke-Rollout -PlanFile $file -PlanSha256 $PlanSha256 -ScriptSha $hash -Folder (Join-Path (Split-Path $file) "rollout-$([IO.Path]::GetFileNameWithoutExtension($file))") -CheckOnly:$CheckOnly -Stage $Stage -Continue $Continue -NobodyElse:$NobodyElse -Evidence $Evidence)
+exit (Invoke-Rollout -PlanFile $file -PlanSha256 $PlanSha256 -ScriptSha $hash -Folder (Join-Path (Split-Path $file) "rollout-$([IO.Path]::GetFileNameWithoutExtension($file))") -CheckOnly:$CheckOnly -Settle:$Settle -Stage $Stage -Continue $Continue -NobodyElse:$NobodyElse -Evidence $Evidence)

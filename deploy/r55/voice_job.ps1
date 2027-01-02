@@ -46,7 +46,7 @@ if ($Look) { $null = New-Item -ItemType Directory -Force -Path $Folder; $Folder 
 $code = & $engine {
     param($Look, $Folder, $Approved, $Evidence, $Subscription, $LogWorkspace, $Group, $Job, $Pace)
     $log = [IO.Path]::GetTempFileName()
-    $script:S = @{ log = $log; phase = $null; phases = [System.Collections.Generic.List[object]]::new(); said = (Now); beat = 60; pace = $Pace; changes = 0; notes = (Join-Path (Get-Home) 'notes'); sent = [ordered]@{}; never = @{}; own = @{}; since = (Now)
+    $script:S = @{ log = $log; phase = $null; phases = [System.Collections.Generic.List[object]]::new(); said = (Now); beat = 60; pace = $Pace; changes = 0; notes = (Join-Path (Get-Home) 'notes'); sent = [ordered]@{}; asked = [ordered]@{}; never = @{}; own = @{}; since = (Now)
         plan = [ordered]@{ subscription = $Subscription; api_version = '2024-03-01'; log_workspace = $LogWorkspace; parts = [ordered]@{ voice = [ordered]@{ kind = 'jobs'; group = $Group; name = $Job } } } }
     try {
         Start-Phase 'The voice job'; $doc = (Read-Parts @('voice')).voice; $every = Get-Field $doc 'properties.configuration.eventTriggerConfig.scale.pollingInterval'
@@ -57,12 +57,13 @@ $code = & $engine {
         $body = [ordered]@{ properties = [ordered]@{ configuration = [ordered]@{ eventTriggerConfig = $want.configuration.eventTriggerConfig } } }
         $tries = @(Get-ChildItem -LiteralPath $script:S.notes -Filter 'ask-*.json' | Sort-Object Name | ForEach-Object { $t = [IO.File]::ReadAllText($_.FullName); $a = Read-Json $t; if ((Get-Field $a 'step') -ceq 'voice-job-back' -and $a.path -ceq $path) { , @($_.FullName, $a, $t) } })
         $open = @($tries | Where-Object { -not (Test-Path -LiteralPath ($_[0] -replace 'ask-(\d+\.json)$', 'run-$1')) })
+        foreach ($t in $tries) { $script:S.asked[$t[1].number] = @{ file = $t[0]; ask = $t[1]; closed = $null } }
         $sha = Get-Sha (Canon ([ordered]@{ job = $path; from = (Get-Sha (Canon $was)); body = $body; attempt = $tries.Count + 1 }))
         if ($Look) {
             # the log first, then the list: a run that starts in between is in the list and not missing from it
             $at = Now; $rows = Read-Lasting 'the lasting log' "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(26h) | where ContainerGroupName_s startswith '$Job-' | summarize by g=ContainerGroupName_s" @('g')
             $logged = @($rows | ForEach-Object { [string]$_[0] } | Where-Object { $_ } | Sort-Object -Unique -CaseSensitive)
-            $runs = @((Read-AllRuns 'voice').PSBase.Values | ForEach-Object { [ordered]@{ name = $_.name; status = $_.status; start = $_.start; end = $_.end } })
+            $runs = @((Read-AllRuns 'voice' -Repair).PSBase.Values | ForEach-Object { [ordered]@{ name = $_.name; status = $_.status; start = $_.start; end = $_.end } })
             $c = $was.configuration; $box = @($was.template.containers)[0]; $rest = Copy-Doc $was; $rest.configuration.eventTriggerConfig.scale.Remove('pollingInterval')
             if ((Get-FaceSha (Read-Parts @('voice')).voice) -cne (Get-FaceSha $doc)) { Stop-Rollout 'the job changed during this look' }
             $size = [ordered]@{ cpu = (Get-Field $box 'resources.cpu'); memory = (Get-Field $box 'resources.memory'); limit = (Get-Field $c 'replicaTimeout'); retries = (Get-Field $c 'replicaRetryLimit'); at_once = (Get-Field $c 'eventTriggerConfig.parallelism'); copies = (Get-Field $c 'eventTriggerConfig.replicaCompletionCount'); containers = @($was.template.containers).Count }
@@ -73,11 +74,10 @@ $code = & $engine {
         $state = [string](Get-Field $doc 'properties.provisioningState'); $now = Get-FaceSha $doc
         foreach ($t in $open) {
             $f, $a, $text = $t; if ($now -ceq $a.after) { Close-Note $f ([ordered]@{ done = $true }); Say "  the attempt of $($a.asked) arrived"; continue }
-            $e = $f -replace 'ask-(\d+\.json)$', 'evidence-$1'; $no = Get-Refusal $a
+            $no = Get-Refusal $a; $d = $(if ($no) { $null } else { Get-Evidence $script:S.asked[$a.number] $Evidence })
             if ($no) { Close-Note $f ([ordered]@{ refused = $no }); Say "  Azure's own log says that the attempt of $($a.asked) was refused ($no)" }
-            elseif (Test-Path -LiteralPath $e) {
-                $x = [IO.File]::ReadAllText($e); if ($Evidence -cnotcontains (Get-Sha $x)) { Stop-Rollout "the evidence about the attempt of $($a.asked) needs ADMIN's approval of its SHA-256: -Evidence $(Get-Sha $x)" }
-                $d = Read-Json $x; Confirm-Evidence (Split-Path $f -Leaf) $a $text $d; if ($d.outcome -cne 'not accepted') { Stop-Rollout 'the evidence does not say that the change was not accepted' }; Close-Note $f ([ordered]@{ evidence = (Get-Sha $x) }); Say "  the attempt of $($a.asked) is closed by ADMIN's evidence"
+            elseif ($d) {
+                if ($d.outcome -cne 'not accepted') { Stop-Rollout 'the evidence does not say that the change was not accepted' }; Close-Note $f ([ordered]@{ evidence = $d.sha }); Say "  the attempt of $($a.asked) is closed by ADMIN's evidence"
             } else { Stop-Rollout "the change was asked for at $($a.asked), and nobody knows what became of it. It is never sent again by itself, whatever is approved. Until it is known, ADMIN can press Stop in Studio, so that no paid service is used ($(Split-Path $f -Leaf); README, `"An open question`")" }
         }
         if ($every -eq 300) { Say "  it looks every 300 s; nothing to do. Once it looks every 60 s, the way back is SHA-256 $sha"; return 0 }
@@ -87,7 +87,7 @@ $code = & $engine {
         if ($Approved -cne $sha) { Stop-Rollout 'this is not the approved change, or its one attempt was used; the job or the number of attempts is not as it was then' }
         $number = [guid]::NewGuid().ToString(); $note = Add-Note ([ordered]@{ asked = (Stamp (Now)); plan = $sha; step = 'voice-job-back'; part = 'voice'; number = $number; path = $path; does = 'microsoft.app/jobs/write'; from = $now; after = $after })
         $r = Send-Azure 'patch' $path $body 'back' $number
-        if (Get-Field $r 'refused') { Close-Note $note ([ordered]@{ refused = $r.error }); Stop-Rollout "Azure refused the change ($($r.error)); it did not happen. Another attempt needs a new approval" }
+        if (Get-Field $r 'refused') { Stop-Rollout "Azure said no to the change ($($r.error)). What counts is its own log; the next -Back asks it. Another attempt needs a new approval" }
         if ($r.Contains('failed')) { Say "  Azure's answer: $($r.error). Nothing is sent again; looking what became of it" }
         $ends = (Now).AddSeconds(600 * $script:S.pace + 1)
         while ($true) {
