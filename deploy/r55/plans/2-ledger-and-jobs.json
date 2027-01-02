@@ -235,19 +235,18 @@
         "seen.claim",
         "matched.claim",
         "over.claim"
-       ],
-       [
-        "matched.requests",
-        "matched.bills"
        ]
       ],
       "least": {
+       "matched.requests": 0,
+       "matched.bills": 0,
        "over.recorded": 4
       },
       "keep": [
        "over.epoch",
        "over.generation",
-       "matched.requests"
+       "matched.requests",
+       "matched.bills"
       ],
       "in_order": "over.generation",
       "runs": 3,
