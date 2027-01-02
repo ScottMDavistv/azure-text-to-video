@@ -214,6 +214,17 @@ def test_4_a_look_says_when_the_list_had_been_read_and_for_which_job(v):
     assert doc["at"] < listed[:23] + "Z" < doc["seen"] and len(doc["face"]) == 64
 
 
+def test_4_the_proof_that_a_failed_run_is_over_has_a_time_of_its_own_after_azures_last_answer_about_it(v):
+    """WorkSpace, V12b round 7: the list is read first, and only then is Azure asked whether a copy is left."""
+    v.edit(lambda x: x["parts"][NAME]["runs"].append(a_run(NAME, 3, status="Failed", start=iso(hours=1), end=None)))
+    v.look()
+    kept, = v.looks.glob("look-*.json")
+    doc, calls = json.loads(kept.read_text()), v.load()["calls"]
+    asked = [t for t, line in calls if "replica list" in line]
+    assert asked and [r for r in doc["runs"] if r.get("over") is True], v.said
+    assert doc["seen"] < asked[-1][:23] + "Z" < doc["proven"], (doc["seen"], asked, doc["proven"])
+
+
 @pytest.mark.parametrize("word", ["InProgress", "Failed", None])
 def test_5_an_attempt_has_arrived_only_when_azure_says_succeeded(v, word):
     key = sha(v)

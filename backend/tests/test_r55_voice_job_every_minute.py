@@ -319,7 +319,7 @@ def r(name, start, minutes=1.0):
 
 
 def look(at, runs, logged=None, **over):
-    return {"job": "/the/job", "every": 60, "rest": "r" * 64, "size": dict(vs.SIZE), "back": {"sha256": "b" * 64, "approved": True, "open": False}, **over, "at": at.isoformat(), "seen": over.get("seen", at.isoformat()), "face": over.get("face", "f" * 64), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
+    return {"job": "/the/job", "every": 60, "rest": "r" * 64, "size": dict(vs.SIZE), "back": {"sha256": "b" * 64, "approved": True, "open": False}, **over, "at": at.isoformat(), "seen": over.get("seen", at.isoformat()), "proven": over.get("proven", over.get("seen", at.isoformat())), "face": over.get("face", "f" * 64), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
 
 
 DAY = datetime(2027, 1, 13, tzinfo=timezone.utc)
@@ -671,5 +671,19 @@ def test_a_failed_run_that_was_seen_over_only_inside_the_judged_day_is_not_taken
              look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])]
     got = vs.verdict(looks, END)
     assert got["verdict"] == "HOLD" and any("in the lasting log and in no list" in w for w in got["why"]), got
-    looks[0]["seen"] = ago(1)                                                              # the same list, read before the judged day
+    looks[0].update(seen=ago(1), proven=ago(1))                                            # the same list and its proof, before the judged day
     assert vs.verdict(looks, END)["verdict"] == "OK"
+
+
+@pytest.mark.parametrize("proven,good", [(1, True), (0, True), (-1, False), (-5, False), (None, False), ("x", False), (2, False)])
+def test_the_proof_that_a_failed_run_is_over_must_also_come_before_the_judged_day(proven, good):
+    """WorkSpace, V12b round 7: the list was read before the day, but that no copy is left was proven only after it began."""
+    first = END - vs.DAY
+    ago = lambda m: (first - timedelta(minutes=m)).isoformat() if isinstance(m, int) else m  # noqa: E731
+    failed = {"name": "failed", "status": "Failed", "start": ago(40), "end": None, "over": True}
+    looks = [look(first - timedelta(minutes=3), [EARLY, failed], logged=[], seen=ago(1), proven=ago(proven)), look(first - timedelta(minutes=1), [EARLY], logged=[], seen=ago(0)),
+             look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])]
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == ("OK" if good else "HOLD") and any("in the lasting log and in no list" in w for w in got["why"]) is not good, got
+    del looks[0]["proven"]                                                                 # a look that does not say when its proof came
+    assert vs.verdict(looks, END)["verdict"] == "HOLD"

@@ -173,7 +173,7 @@ ODD = (ValueError, KeyError, TypeError, AttributeError)
 
 
 def _ahead(look, now):
-    for word in ("at", "seen"):
+    for word in ("at", "seen", "proven"):
         try:
             if _at(look[word]) > now:
                 return True
@@ -315,12 +315,13 @@ def verdict(looks, now):
         names = {n for n, (begin, end, r) in _readable([x for x in used if x["job"].lower() == newest["job"].lower()], []).items() if any(n == m["name"] for m in most)}
         # the log of a look reaches 26 hours back, so the oldest one names runs from before the 24 hours that are judged, and Azure's list no longer
         # has them. An older look at this job answers such a name only if it read the whole run and proves that it was over before those 24 hours: by
-        # the run's own end; for a failed run, which has none, by a list read before those 24 hours that already showed it as over (never by a limit)
+        # the run's own end; for a failed run, which has none, by a look whose list and whose proof that no copy is left (``proven``, the time after the
+        # last of these answers) both came before those 24 hours. Never by a limit, and a look that does not say when its proof came proves nothing here
         mine = [x for x in looks if isinstance(x, dict) and not _ahead(x, now) and str(x.get("job")).lower() == newest["job"].lower()]
         early = []
         for x in mine:
             try:
-                early += [x] if _at(x["at"]) <= _at(x["seen"]) <= first else []
+                early += [x] if _at(x["at"]) <= _at(x["seen"]) <= _at(x["proven"]) <= first else []
             except ODD:
                 continue
         gone = {r.get("name") for x in early for r in _listed(x) if r.get("status") == "Failed" and r.get("over") is True}
