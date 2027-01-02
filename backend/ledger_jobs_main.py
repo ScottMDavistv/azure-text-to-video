@@ -424,10 +424,10 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
 
 
-        def unread():
+        def unread(cut_off=True):
             """This run ends without its word. A time of the first note leaves it only if its own outcome is known. If even this cannot be noted, the first note stays."""
             if getattr(source, "coverage", None):
-                claim.write(unread=_unread_text(owed + source.coverage_open()))
+                claim.write(unread=_unread_text(owed + source.coverage_open(cut_off)))
         try:
             rows = _bounded(lambda: list(_source_rows(source, epoch, next_gen, deadline)), budget, cap=None)
             if time.monotonic() > deadline:              # step 3i3: a result after the cutoff is discarded
@@ -438,7 +438,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         except Exception:
             unread()
             return 2, {"halted": "evidence source failed", "epoch_rolled": rolled}
-        unread()                                                 # what Fal did answer, before the first publish: should this run stop there, the next one knows it
+        unread(cut_off=False)                                    # what Fal did answer, before the first publish: should this run stop there, the next one knows it
         if _check_generations(rows, epoch, next_gen) is None:
             return 2, {"halted": "source rows are not this epoch's next generations", "epoch_rolled": rolled}
         reads, covered = getattr(source, "coverage_reads", None) or [], None

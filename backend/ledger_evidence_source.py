@@ -450,7 +450,7 @@ class FalEvidenceSource:
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
                 # nothing of this run counts, and what it wanted to read is open: the writer is told each list and time
-                self.coverage_reads = [(feed, kind, start, end, []) for feed, kind, start, end in self.coverage_open() if start < end]
+                self.coverage_reads = [(feed, kind, start, end, []) for feed, kind, start, end in self.coverage_open(cut_off=True) if start < end]
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             return out
         finally:
@@ -536,11 +536,14 @@ class FalEvidenceSource:
                 rows += self._bills(start, end) if feed == "bill" else self._tags(start, end)      # the same answer, read once
         return rows
 
-    def coverage_open(self):
+    def coverage_open(self, cut_off=False):
         """What nobody will take from this tick: [(feed, kind, start, end)]. Only what is proven to have brought nothing is noted as
         ``failed``. What Fal did answer, usable or not, and what was still going on and nobody knows, is ``unusable``.
         Until the tick came to its own end, every time that the runner noted before the first call is in here, also one that no read has named yet: a
-        list that several questions share may have brought a part of it. Only before the first list was asked for it is known that nothing came."""
+        list that several questions share may have brought a part of it. Only before the first list was asked for it is known that nothing came.
+        ``cut_off``: nothing of this tick counts, although it may have come to its end. Then the whole first note stays."""
+        if cut_off:
+            self._coverage_ended = False
         self._coverage_closed = True                                 # first: a tick that still goes on either is seen here, or sees this
         if not self._coverage_asked and not self.coverage_tried:
             return []
@@ -565,6 +568,8 @@ class FalEvidenceSource:
         """The tick's own end. Told to the writer as not usable: a time that this tick began and nobody judged, and one that no read has named
         although a list that holds it came only in part, or says something about it that cannot be used. Any other time that no read has named is
         not reported; the writer still wants it. That is so too when a list was too long: then only its first pages came."""
+        if not self.coverage:
+            return
         for name, (feed, start, end) in list(self._coverage_wanted.items()):
             if start < end and (self._coverage_held(feed, start, end, ("asked", "part")) or not self._coverage_shared_good(feed, start, end)):
                 self._coverage_try(feed, start, end, name)
@@ -584,6 +589,11 @@ class FalEvidenceSource:
         ok, items = self._feeds.get({"bill": "events:billed", "tag": "events:tagged-billed", "req": "requests"}[feed], (False, None))
         if not ok:
             return True
+        if feed == "req":
+            if end <= self._req_start:                               # this list does not hold that time
+                return True
+            sent = [(_ts(r.get("sent_at")) if type(r) is dict else None, r) for r in items]
+            items = [r for at, r in sent if at is None or start <= at[0] < end]      # its own rows, and those that do not say when
         try:
             self._as_facts(feed, self._request_rows(items) if feed == "req" else [(e, ident) for e, ident, ts in items if start <= ts < end], start, end)
             return True
@@ -592,9 +602,13 @@ class FalEvidenceSource:
 
     @contextlib.contextmanager
     def _coverage_list(self, feed, start, end):
-        """Around every call for one of the three lists. The entry is made before the call, and goes only if it is proven that nothing came."""
+        """Around every call for one of the three lists. The entry is made before the call, and goes only if it is proven that nothing came.
+        Assumed, because Fal does not say it: its list of requests is cut by the time at which a request was sent, as the facts are here. If it
+        were cut by another time, a list could bring a request that was sent before the list begins."""
         entry = [feed, start, end, "asked"]
         self._coverage_came.append(entry)
+        if self.coverage and self._coverage_closed:                  # the runner has given this tick up: it asks for no list any more
+            raise ReadFailed("this tick is over")
         try:
             yield
             entry[3] = "whole"

@@ -763,6 +763,8 @@ is known. Only a run that ends before it asked for the first list can still say 
 not matter whether the list could be used, in which order the reads came, or how the run ended.
 - A time that no read of its own has named is `unusable` if a list that holds it came only in part, or says something about it that cannot be
 used. A list that was too long came only in its first pages. A time that no read has named is then not reported; the writer still wants it.
+Nothing of this holds for a run that is cut off or ends too late: there the whole first note stays.
+- Assumed, because Fal does not say it: its list of requests is cut by the time at which a request was sent.
 
 ### A contradiction
 Something shown before is missing (`contradicted`), or is different now (`conflict`): also an ended request that is open again, a

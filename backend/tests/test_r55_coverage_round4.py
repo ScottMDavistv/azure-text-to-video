@@ -545,7 +545,7 @@ def test_b_what_the_reader_says_about_an_answer(w):
     w.minutes(2)
     source, now = w.run.source, w.clock()
     source.reader.begin(None)
-    source._tick_now, source._feeds, source._coverage_came = now, {}, []
+    source._tick_now, source._feeds, source._coverage_came, source._coverage_closed = now, {}, [], False      # a run that goes on
     said = lambda: (source._read_facts("bill", "check", now - HOUR, now - HOUR / 2, 1), source.coverage_reads[-1][1])[1]       # noqa: E731
     w.fal.broken.add("bill")
     assert said() == "failed" and said() == "failed"
@@ -1244,3 +1244,94 @@ def test_h2_a_list_that_was_too_long_forbids_failed_but_reports_no_piece_that_ha
     assert pages
     mine = {k for f, k, s, e, _ in w.run.source.coverage_reads if (f, s, e) == ("req", lo, hi)}
     assert mine == ({"unusable"} if own else set())
+
+
+# ================================================================== the fresh look at round 7
+def judged(w, feed, piece, rows_, begins):
+    """What a tick says at its end about a piece that had no turn, when its shared list came whole with these rows."""
+    source = w.run.source
+    source.coverage = {"feeds": {}, "next": []}
+    source.coverage_plan(1)
+    source._tick_now, source._feeds, source._req_start = w.clock(), {"requests": (True, rows_)}, begins
+    source._coverage_came.append(["req", begins, w.clock(), "whole"])
+    source._coverage_wanted[("piece",)] = (feed, *piece)
+    source._coverage_end()
+    return [(k, s, e) for f, k, s, e, _ in source.coverage_reads]
+
+
+def test_h2_one_bad_row_counts_only_for_the_time_that_it_belongs_to(w):
+    w.minutes(2)
+    now = w.clock()
+    text = lambda at: at.isoformat().replace("+00:00", "Z")                 # noqa: E731
+    good = lambda at: {"request_id": str(uuid.uuid4()), "endpoint_id": base.ENDPOINT, "started_at": text(at), "sent_at": text(at), "ended_at": None, "status_code": None}      # noqa: E731
+    bad = {**good(now - 10 * HOUR), "request_id": "not-an-id"}
+    begins, held = now - 24 * HOUR, (now - 12 * HOUR, now - 8 * HOUR)
+    for piece, row, blocks in (((now - 101 * HOUR, now - 100 * HOUR), bad, False), ((now - 101 * HOUR, now - 100 * HOUR), {**bad, "sent_at": "yesterday"}, False),
+                               ((now - 20 * HOUR, now - 19 * HOUR), bad, False), (held, bad, True), ((now - 20 * HOUR, now - 19 * HOUR), {**bad, "sent_at": "yesterday"}, True),
+                               (held, good(now - 10 * HOUR), False), ((now - 30 * HOUR, now - 23 * HOUR), {**bad, "sent_at": None}, True), (held, "no row at all", True)):
+        assert judged(w, "req", piece, [good(now - 3 * HOUR), row], begins) == ([("unusable", *piece)] if blocks else []), (piece, row)
+
+
+@pytest.mark.parametrize("hours", [100, 5])
+def test_h2_a_bad_row_of_the_last_day_does_not_open_an_old_piece(w, monkeypatch, hours):
+    """The reviewer's case, with the whole run. The ordinary read of the last hours is open, as it has to be."""
+    started(w)
+    with monkeypatch.context() as m:
+        m.setitem(globals(), "wanted_inside", lambda w, feed: (w.clock() - hours * HOUR, w.clock() - (hours - 1) * HOUR))
+        lo, hi = history_want(w, m, "bill" if hours == 5 else "req", calls=0)
+        seen = spoil(w, m, "req", w.clock() - 10 * HOUR, False)
+        w.minutes(ok=False)
+    assert "shared" in seen and not holes_of(w, "bill" if hours == 5 else "req", lo, hi)
+
+
+@pytest.mark.parametrize("where", ["the source sees it", "the runner sees it"])
+def test_h2_a_run_that_ends_too_late_keeps_its_whole_first_note(w, monkeypatch, where):
+    """The shared list came whole and good, and the piece that it holds had no turn. Then the run is thrown away as late."""
+    started(w)
+    with monkeypatch.context() as m:
+        lo, hi = history_want(w, m, "bill", calls=0)
+        if where == "the source sees it":
+            m.setattr(w.run.source.reader, "past_deadline", lambda: True)
+        else:
+            real, clock, late = jobs._source_rows, jobs.time.monotonic, []
+            m.setattr(jobs, "_source_rows", lambda *a: (real(*a), late.append(1))[0])
+            m.setattr(jobs.time, "monotonic", lambda: clock() + (10 ** 6 if late else 0))
+        w.minutes(ok=False)
+    if where == "the runner sees it":
+        kept = jobs._unread_items(w.run.state.store["row"]["unread"])
+        assert ("bill", "unusable", lo, hi) in kept and {x[0] for x in kept} == {"bill", "tag", "req"}
+        w.fal.broken.update({"bill", "tag", "req"})
+        one_run(w)                                                          # the next one tells the writer
+        w.fal.broken.clear()
+    assert "answer_not_usable" in holes_of(w, "bill", lo, hi) and usable(w)[0] is False
+    w.caught_up(30)
+    w.minutes()
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+def test_h2_a_thread_that_was_given_up_asks_for_no_list_any_more(w):
+    started(w)
+    source, at, asked = w.run.source, w.clock() - 9 * HOUR, []
+    source.coverage_plan(1)
+    source._coverage_begins("bill", w.clock())
+
+    def pages(*a, **k):
+        asked.append(a)
+        raise les.NoAnswer("500")
+    source.reader.pages = pages
+    assert source._read_facts("bill", "check", at, at + HOUR, 1) is None and len(asked) == 1
+    assert ("bill", "failed", at, at + HOUR) in source.coverage_open(cut_off=True)
+    for feed in ("bill", "tag", "req"):
+        assert source._read_facts(feed, "sweep", at - HOUR, at + 2 * HOUR, 1) is None
+    assert len(asked) == 1
+
+
+def test_without_the_record_the_end_of_a_tick_says_nothing(w):
+    started(w)
+    source = w.run.source
+    source.coverage_plan(1)
+    source._coverage_wanted[("piece",)] = ("bill", w.clock() - 5 * HOUR, w.clock() - 4 * HOUR)
+    source._coverage_came.append(["bill", w.clock() - 8 * HOUR, w.clock(), "part"])
+    source.coverage = None
+    source._coverage_end()
+    assert source.coverage_reads == []
