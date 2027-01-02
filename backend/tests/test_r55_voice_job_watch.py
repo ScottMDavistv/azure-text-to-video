@@ -214,6 +214,33 @@ def test_4_a_look_says_when_the_list_had_been_read_and_for_which_job(v):
     assert doc["at"] < listed[:23] + "Z" < doc["seen"] and len(doc["face"]) == 64
 
 
+def test_4_the_proof_that_a_failed_run_is_over_has_a_time_of_its_own_after_azures_last_answer_about_it(v):
+    """WorkSpace, V12b round 7: the list is read first, and only then is Azure asked whether a copy is left."""
+    v.edit(lambda x: x["parts"][NAME]["runs"].append(a_run(NAME, 3, status="Failed", start=iso(hours=1), end=None)))
+    v.look()
+    kept, = v.looks.glob("look-*.json")
+    doc, calls = json.loads(kept.read_text()), v.load()["calls"]
+    asked = [t for t, line in calls if "replica list" in line]
+    assert asked and [r for r in doc["runs"] if r.get("over") is True], v.said
+    assert doc["seen"] < asked[-1][:23] + "Z" < doc["proven"], (doc["seen"], asked, doc["proven"])
+
+
+@pytest.mark.parametrize("reply,over", [("[]", True), ("", False), ("null", False), ('[{"name": "copy"}]', False)])
+def test_4_only_an_empty_list_says_that_no_copy_of_a_failed_run_is_left(v, tmp_path, monkeypatch, reply, over):
+    """A fresh reviewer, round 8: no answer at all counted as an empty list."""
+    bin_ = tmp_path / "reply-bin"
+    bin_.mkdir()
+    (tmp_path / "reply").write_text(reply)
+    az = bin_ / "az"
+    az.write_text(f'#!/bin/bash\ncase " $* " in *" job replica list "*) cat {tmp_path}/reply; exit 0;; esac\nexec {base.BIN}/az "$@"\n')
+    az.chmod(0o755)
+    monkeypatch.setattr(base, "BIN", f"{bin_}:{base.BIN}")
+    v.edit(lambda x: x["parts"][NAME]["runs"].append(a_run(NAME, 3, status="Failed", start=iso(hours=1), end=None)))
+    assert v.look() == (0 if over else 2), v.said
+    kept, = v.looks.glob("look-*.json")
+    assert any(r.get("over") is True for r in json.loads(kept.read_text())["runs"]) is over, v.said
+
+
 @pytest.mark.parametrize("word", ["InProgress", "Failed", None])
 def test_5_an_attempt_has_arrived_only_when_azure_says_succeeded(v, word):
     key = sha(v)
