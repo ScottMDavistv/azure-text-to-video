@@ -209,21 +209,23 @@ def _kept(state):
 
 
 def _unread_text(items):
-    """[(feed, start, end)] as one text: the same list from the same start once, up to its latest end."""
+    """[(feed, kind, start, end)] as one text: the same list from the same start once, up to its latest end."""
     each = {}
-    for feed, start, end in items:
+    for feed, kind, start, end in items:
         if start >= end:
             continue                                                 # no time at all: nothing to read
-        each[(feed, start)] = max(end, each.get((feed, start), end))
+        each[(feed, kind, start)] = max(end, each.get((feed, kind, start), end))
     if len(each) > UNREAD_MOST:
         every, each = each, {}
-        for feed in {f for f, _ in every}:
-            each[(feed, min(s for f, s in every if f == feed))] = max(e for (f, _), e in every.items() if f == feed)
-    return json.dumps([[feed, start.isoformat(), end.isoformat()] for (feed, start), end in sorted(each.items())]) if each else ""
+        for (feed, kind, start), end in every.items():
+            first, last = each.get((feed, kind), (start, end))
+            each[(feed, kind)] = (min(first, start), max(last, end))
+        each = {(*name, start): end for name, (start, end) in each.items()}
+    return json.dumps([[feed, kind, start.isoformat(), end.isoformat()] for (feed, kind, start), end in sorted(each.items())]) if each else ""
 
 
 def _unread_items(text):
-    return [(feed, datetime.fromisoformat(start), datetime.fromisoformat(end)) for feed, start, end in json.loads(text or "[]")]
+    return [(feed, kind, datetime.fromisoformat(start), datetime.fromisoformat(end)) for feed, kind, start, end in json.loads(text or "[]")]
 
 
 class _Claim:
@@ -414,16 +416,16 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         owed = []                                                # R246: what an earlier run wanted to read and never said a word about
         if getattr(source, "coverage", None):
             since = datetime.fromisoformat(source.coverage["baselineAt"])
-            owed = [x for x in _unread_items(claim.state.get("unread")) if x[1] >= since]
+            owed = [x for x in _unread_items(claim.state.get("unread")) if x[2] >= since]
             claim.write(unread=_unread_text(owed + source.coverage_plan(next_gen)))      # before the first call: this run may not live to say it
         budget = claim.left() - CLAIM_MARGIN_SECONDS
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
 
 
-        def unread():
+        def unread(broke=False):
             """This run ends without its word: what it began to read is open. If even this cannot be noted, all it might have read is."""
             if getattr(source, "coverage", None):
-                claim.write(unread=_unread_text(owed + list(source.coverage_tried)))
+                claim.write(unread=_unread_text(owed + source.coverage_open(broke)))
         try:
             rows = _bounded(lambda: list(_source_rows(source, epoch, next_gen, deadline)), budget, cap=None)
             if time.monotonic() > deadline:              # step 3i3: a result after the cutoff is discarded
@@ -432,13 +434,13 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             unread()
             return 2, {"halted": "evidence source timed out", "epoch_rolled": rolled}
         except Exception:
-            unread()
+            unread(broke=True)
             return 2, {"halted": "evidence source failed", "epoch_rolled": rolled}
         if _check_generations(rows, epoch, next_gen) is None:
             return 2, {"halted": "source rows are not this epoch's next generations", "epoch_rolled": rolled}
         reads, covered = getattr(source, "coverage_reads", None) or [], None
         if owed:
-            reads = [(feed, "failed", start, end, []) for feed, start, end in owed] + list(reads)
+            reads = [(feed, kind, start, end, []) for feed, kind, start, end in owed] + list(reads)
         # the tick is the run's last word: with coverage it follows the lists, so it is a batch of its own. A late run has none
         word = rows[-1:] if rows and rows[-1].get("kind") == "tick" else []
         parts = batches(rows, epoch=epoch) if not reads else batches(rows[:len(rows) - len(word)], epoch=epoch) + [None] + (batches(word, epoch=epoch) if word else [])

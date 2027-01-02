@@ -752,7 +752,8 @@ fact known from its time unchanged, every bill and every tag is in the ledger wi
 list is settled, or earlier. A list is settled two hours after its time. Otherwise `problem` is `gap`, `contradicted`,
 `conflict`, `bill_not_recorded`, `tag_not_recorded` or `scope_changed`.
 - kinds: `recent` goes on from what is covered; `sweep` reads an old piece again; `check` reads the place of a contradiction
-again; `dense` (no facts) says that a piece holds more than a run can carry: the next one is half as long.
+again. Without facts: `failed`, Fal gave no answer; `unusable`, it did, and the answer could not be read or taken; `dense`, a piece
+holds more than a run can carry, so the next one is half as long.
 
 ### A contradiction
 Something shown before is missing (`contradicted`), or is different now (`conflict`): also an ended request that is open again, a
@@ -788,13 +789,19 @@ receipts together to join up to the end of the last round. After the start one c
 nothing is open. A new model needs everything Fal still shows read in two rounds again.
 
 ### Time that is not proven whole
-A wanted read that failed, was too large for one run, or was not taken by the writer (`read_failed`), a read that stopped halfway (`unfinished`), one that starts too late (`gap`), one for other models (`scope_changed`) and a bill or a
+A wanted read that Fal did not answer (`read_failed`), an answer that could not be used, was too large for one run, or was not taken by
+the writer (`answer_not_usable`), a read that stopped halfway (`unfinished`; what was already wrong in it has its own row), one that starts too late (`gap`), one for other models (`scope_changed`) and a bill or a
 tag the ledger does not have (`bill_not_recorded`, `tag_not_recorded`) leave an open row with that time (`covhole:`). Only a complete
-read of exactly that list and time closes it. The reader tells of a failed read before anything else (`kind` `failed` or `dense`, no
+read of exactly that list and time closes it. The reader tells of a failed read before anything else (`kind` `failed`, `unusable` or `dense`, no
 facts); if even that cannot be written, its run does not end as a good one. What is read again is cut to what fits, by the facts already
 known from there, so that a busy day is no gap each time. Time that was never read and is too old for Fal now is `covaged:` with the state `open` (`aged_out`);
 so is the time before a new model was added: that nothing was billed does not show that nothing was asked for. The risk ADMIN accepts
 with `LEDGER_COVERAGE_RESIDUAL` is about late bills in time that **was** read whole. It does not cover such a row.
+
+A gap at the edge of what Fal shows is asked for again, first of all, for nearly a day. After that it blocks for good, with one exception:
+`read_failed` or `unfinished`, for time that two different rounds had read whole, each at least two hours after that time. It becomes a
+`covaged:` row with the state `residual` that names those receipts and their digest. `residual` in the read `coverage` is then another
+value, so ADMIN has to accept it anew. If one of the receipts is ever gone or changed, the row is open again and the value changes too.
 
 **With `enforce`, any open row stops at once, however new the last good read is:** nothing new is approved, sent, resumed or given
 back. So does a last run that ended without one of the three lists, or an earlier run that never ended (`last_read_incomplete`): only

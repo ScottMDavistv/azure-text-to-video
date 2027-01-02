@@ -123,6 +123,7 @@ MAX_EVIDENCE_ROWS = 20
 # 5.5 (R246): lasting coverage. Fal answers for at most 90 days, so what it said is kept here: one create-only row for
 # each request, bill and tagged bill, and for each of the three lists how far it is covered without a gap.
 COVERAGE_FEEDS = ("bill", "req", "tag")
+COVERAGE_NOT_READ = ("failed", "unusable", "dense")      # a read that brought no facts: no answer, one that cannot be used, one that is too large
 COVERAGE_PART = {"bill": 84, "req": 42, "tag": 84}       # facts in one part; a request may also write its end: 2 x 42 rows
 COVERAGE_MAX_PARTS = 400
 COVERAGE_WINDOW = 200                        # facts in one piece of history; more: a smaller piece
@@ -2762,7 +2763,8 @@ class Ledger:
         fact known from that time is in it unchanged, every bill and tag is in the ledger, and it joins what was covered before.
         ``kind``: "recent" goes on from what is covered; "sweep" reads an old piece again, for what came late; "check" reads
         the place of a contradiction again; "dense" says that a piece holds too much for one run, so the next one is smaller;
-        "failed" that a list could not be read or sent whole. Both leave their exact list and time as an open row at once.
+        "failed" that Fal gave no answer; "unusable" that it did, and that the answer could not be read or sent whole. All three leave
+        their exact list and time as an open row at once.
         A contradiction is a row of its own (``covissue:``) from the moment it is seen. It keeps each disputed fact: what had to
         be there and what was shown. Each one is settled only when two complete reads of two finished runs, each with its own claim
         and with no doubt about it in between, show exactly that fact as it had to be and the other version is nowhere. A read that stopped halfway, a hole or a missing bill
@@ -2774,7 +2776,7 @@ class Ledger:
         if int(epoch) != int(acct.get("collectorEpoch", 0)) or int(epoch) <= 0:
             raise LedgerRefused("epoch_stale")
         feed, kind, start, end, part, parts, keys = self._coverage_args(acct, gen, read, facts)
-        if kind in ("dense", "failed"):
+        if kind in COVERAGE_NOT_READ:
             return self._coverage_failed(acct, feed, kind, start, end, epoch, gen, claim, read["scope"], fence)
         now, lo, hi = self.clock(), _fact_time(start), _fact_time(end)
         read_id = self._hash(int(epoch), int(gen), int(claim), feed, kind, lo, hi, parts, read["digest"], read["scope"])
@@ -2859,8 +2861,11 @@ class Ledger:
         doubted = bool({d["key"] for d in wrong} & {d["key"] for d in disputes if d["once"]})      # a disputed fact was not as it had to be: what was shown before this counts no more
         if whole:
             ops += self._coverage_moves(acct, cov, feed, kind, lo, hi, lines, facts, oldest, problem, me, bool(wrong), read["scope"], shown, read_id, doubted, parts, 100 - len(ops))
-        elif part == 1:                                              # until its last part this read is not whole, whatever happens to it
-            ops.append(self._hole(acct, feed, "unfinished", lo, hi, epoch, gen, claim, read_id))
+        else:
+            if part == 1:                                            # until its last part this read is not whole, whatever happens to it
+                ops.append(self._hole(acct, feed, "unfinished", lo, hi, epoch, gen, claim, read_id))
+            if problem and problem != "conflict" and not (mine and cr["problem"]):      # and what is wrong in it stays, should the rest never come
+                ops.append(self._hole(acct, feed, problem, lo, hi, epoch, gen, claim, read_id))
         if doubted and not whole:
             ops.append(self._put("cov:" + feed, **{**self._cov_fields(acct, cov), "doubt": me}))
         ops.append(self._put("covread:" + feed, readId=read_id, done=part, digests=json.dumps(digests), problem=problem,
@@ -2874,7 +2879,7 @@ class Ledger:
                 or set(read) != {"feed", "kind", "start", "end", "part", "parts", "digest", "scope"}:
             raise bad
         feed, kind, part, parts = read["feed"], read["kind"], read["part"], read["parts"]
-        if feed not in COVERAGE_FEEDS or kind not in ("recent", "sweep", "check", "dense", "failed") or type(part) is not int or type(parts) is not int \
+        if feed not in COVERAGE_FEEDS or kind not in ("recent", "sweep", "check", *COVERAGE_NOT_READ) or type(part) is not int or type(parts) is not int \
                 or not 1 <= part <= parts <= COVERAGE_MAX_PARTS or any(type(read[k]) is not str or not SHA256_RE.fullmatch(read[k]) for k in ("digest", "scope")):
             raise bad
         try:
@@ -2882,8 +2887,8 @@ class Ledger:
         except Exception:
             raise bad from None
         now = self.clock()
-        if not _utc(acct["baselineAt"]) <= start < end <= now + FUTURE_SKEW or kind != "failed" and now - start > COVERAGE_AGAIN_UNTIL + timedelta(hours=1) \
-                or len(facts) > COVERAGE_PART[feed] or (not facts and parts != 1) or (kind in ("dense", "failed") and (facts or parts != 1)):
+        if not _utc(acct["baselineAt"]) <= start < end <= now + FUTURE_SKEW or kind not in COVERAGE_NOT_READ and now - start > COVERAGE_AGAIN_UNTIL + timedelta(hours=1) \
+                or len(facts) > COVERAGE_PART[feed] or (not facts and parts != 1) or (kind in COVERAGE_NOT_READ and (facts or parts != 1)):
             raise bad
         keys = []
         for f in facts:
@@ -2974,26 +2979,36 @@ class Ledger:
     def _out_of_reach(self, acct, feed, me, now):
         """WorkSpace's rule of January 1, 2027: a failed piece that Fal cannot be asked about any more blocks for good if it was not read
         whole twice before. If it was, by two rounds with lasting receipts and no claim in both, it stays on record as a part of the
-        residual (``covaged:``, ``residual``) and blocks until ADMIN accepts exactly that: ``_residual_terms`` names it. Only reads that
-        failed or did not finish; a doubt about a fact never becomes a residual."""
+        residual (``covaged:``, ``residual``) together with those receipts, and blocks until ADMIN accepts exactly that:
+        ``_residual_terms`` names it. Only reads that Fal did not answer or that did not finish. An answer that could not be used, or a
+        doubt about a fact, has a row of its own and never becomes a residual."""
         cut, last = _fact_time(now - COVERAGE_AGAIN_UNTIL), _fact_time(now - COVERAGE_LAST_ASKED)
         for r in self._holes(acct, feed, me):
-            if r["problem"] in ("read_failed", "unfinished") and r["since"] < last and r["closedBy"] != me and self._read_twice(acct, feed, r["since"], min(cut, r["to"])):
+            if r["problem"] in ("read_failed", "unfinished") and r["since"] < last and r["closedBy"] != me:
                 end = min(cut, r["to"])
-                return [*self._aged_out(acct, feed, r["since"], end, "read_twice_not_again", hole=r["RowKey"]),
-                        self._upd(r, closedBy=me, before=r["since"], beforeTo=r["to"], **({"since": end, "readId": ""} if end < r["to"] else {"state": "resolved", "resolvedAt": _iso(now)}))]
+                names = self._read_twice(acct, feed, r["since"], end)
+                if names and len(json.dumps(names)) <= 30_000:
+                    return [*self._aged_out(acct, feed, r["since"], end, "read_twice_not_again", hole=r["RowKey"], receipts=json.dumps(names), proof=self._twice_proof(acct, names)),
+                            self._upd(r, closedBy=me, before=r["since"], beforeTo=r["to"], **({"since": end, "readId": ""} if end < r["to"] else {"state": "resolved", "resolvedAt": _iso(now)}))]
         return []
 
     def _read_twice(self, acct, feed, lo, hi):
-        """Whether two different rounds each read all of [lo, hi), by receipts that are there, unchanged, and of runs that ended."""
+        """The receipts of two different rounds that each read all of [lo, hi), or []. They are unchanged, of runs that ended, and made only
+        when the time they prove was settled: two looks at the last few minutes say nothing about a bill that comes half an hour later."""
         rounds = {}
         for r in self._between(f"covpiece:{feed}:r", f"covpiece:{feed}:s"):       # by round, and in the order of their time
-            if r["to"] > lo and r["since"] < hi and self._piece_good(acct, r) and (feed != "req" or set(self._coverage_models()) <= set(json.loads(r["models"]))):
-                at, claims = rounds.get(r["RowKey"].split(":")[2], (lo, frozenset()))
+            if r["to"] > lo and r["since"] < hi and _utc(r["at"]) - _fact_at(min(hi, r["to"])) >= COVERAGE_OVERLAP and self._piece_good(acct, r) \
+                    and (feed != "req" or set(self._coverage_models()) <= set(json.loads(r["models"]))):
+                at, claims, names = rounds.get(r["RowKey"].split(":")[2], (lo, frozenset(), ()))
                 if r["since"] <= at < r["to"]:
-                    rounds[r["RowKey"].split(":")[2]] = (r["to"], claims | {r["run"].split("-")[2]})
-        whole = [claims for at, claims in rounds.values() if at >= hi]
-        return any(not a & b for i, a in enumerate(whole) for b in whole[i + 1:])
+                    rounds[r["RowKey"].split(":")[2]] = (r["to"], claims | {r["run"].split("-")[2]}, (*names, r["RowKey"]))
+        whole = [(claims, names) for at, claims, names in rounds.values() if at >= hi]
+        return next(([*a[1], *b[1]] for i, a in enumerate(whole) for b in whole[i + 1:] if not a[0] & b[0]), [])
+
+    def _twice_proof(self, acct, names):
+        """One digest of these receipts as they are now; '' if one is gone or changed."""
+        pieces = [self._get(x) for x in names]
+        return self._hash("coverage_residual_proof", [[r["RowKey"], r["receipt"]] for r in pieces]) if pieces and all(r is not None and self._piece_intact(acct, r) for r in pieces) else ""
 
     def _coverage_missing(self, acct, feed, start, end, every):
         """What was shown before, or what we know we made, and is not in this complete list: each with what had to be there."""
@@ -3100,14 +3115,16 @@ class Ledger:
     def _settled(self, acct, row):
         """Whether a resolved row still is: its closing run ended and every one of its receipts is there, unchanged."""
         if row["final"]:                                             # looked at once in full; from then on: nothing of the proof is gone or changed
-            return bool(row.get("proof")) and row["proof"] == self._proof(row) and all(r is not None and self._piece_intact(acct, r) for r in map(self._get, json.loads(row["runs"])))
+            pieces = [self._get(x) for x in json.loads(row["runs"])]
+            return bool(row.get("proof")) and all(r is not None and self._piece_intact(acct, r) for r in pieces) and row["proof"] == self._proof(row, pieces)
         return self._ended(row["closedBy"]) and not row["unrecorded"] and self._issue_facts(acct, row) == [] and self._get("covfact:" + row["RowKey"][len("covissue:"):]) is not None
 
-    def _proof(self, row):
+    def _proof(self, row, pieces=None):
         """One digest over everything a settled dispute rests on: its facts, every row that says what was shown, and the receipts
         of those reads. Stored at the one full look and compared at every check after it."""
         name = row["RowKey"][len("covissue:"):]
-        kept, sights, pieces = self._get("covfact:" + name), self._rows(f"covsight:{name}:"), [self._get(x) for x in json.loads(row["runs"])]
+        kept, sights = self._get("covfact:" + name), self._rows(f"covsight:{name}:")
+        pieces = [self._get(x) for x in json.loads(row["runs"])] if pieces is None else pieces
         if kept is None or not sights or None in pieces:
             return ""
         return self._hash("coverage_proof", dict(kept), sorted((dict(r) for r in sights), key=lambda r: r["RowKey"]), [dict(r) for r in pieces], row["sights"], row["factsDigest"], int(row["count"]))
@@ -3161,9 +3178,10 @@ class Ledger:
         if kind == "dense":
             base = self._cov_fields(acct, self._cov(acct, feed))
             ops.append(self._put("cov:" + feed, **{**base, "step": max(COVERAGE_STEP_MIN, min(int((end - start).total_seconds()), int(base["step"])) // 2)}))
-        ops.append(self._hole(acct, feed, "read_failed", _fact_time(start), _fact_time(end), epoch, gen, claim, read_id))
+        problem = "read_failed" if kind == "failed" else "answer_not_usable"
+        ops.append(self._hole(acct, feed, problem, _fact_time(start), _fact_time(end), epoch, gen, claim, read_id))
         self._finish(acct, ops, **fence)
-        return {"state": "narrowed" if kind == "dense" else "refused", "problem": None if kind == "dense" else "read_failed"}
+        return {"state": "narrowed" if kind == "dense" else "refused", "problem": None if kind == "dense" else problem}
 
     def _cov_fields(self, acct, cov):
         baseline = _fact_time(_utc(acct["baselineAt"]))
@@ -3355,7 +3373,11 @@ class Ledger:
                           problem="aged_out", since=since, to=to, why=why, at=_iso(self.clock()), **more)]
 
     def _aged(self, acct):
-        return [r for r in self._rows("covaged:") if r["state"] == "open" and r["baselineAt"] == acct.get("baselineAt")]
+        """Open for good; also a residual whose two reads are not both on record any more, whatever ADMIN accepted before."""
+        return [r for r in self._rows("covaged:") if r["baselineAt"] == acct.get("baselineAt") and (r["state"] == "open" or r["state"] == "residual" and not self._twice_whole(acct, r))]
+
+    def _twice_whole(self, acct, row):
+        return bool(row["proof"]) and row["proof"] == self._twice_proof(acct, json.loads(row["receipts"]))
 
     def _coverage_mark(self, acct, feed, lo, hi, lines, just_now, epoch, gen, claim, scope, read_id):
         """The receipt of one run that read a list up to its own time: bound to that run's observation, claim and scope, and to
@@ -3502,8 +3524,9 @@ class Ledger:
 
     def _residual_terms(self, acct):
         """What ADMIN accepts when he accepts that Fal cannot be asked about older bills: this account, baseline and limit, and each piece
-        whose last read failed (``_out_of_reach``). Another such piece is another value: what was accepted before does not cover it."""
-        pieces = sorted(r["RowKey"] for r in self._rows("covaged:") if r["state"] == "residual" and r["baselineAt"] == acct.get("baselineAt"))
+        whose last read failed, with the receipts of its two earlier reads (``_out_of_reach``). Another such piece, or a receipt that is
+        gone or changed, is another value: what was accepted before does not cover it."""
+        pieces = sorted(r["RowKey"] + " " + (r["proof"] if self._twice_whole(acct, r) else "not whole") for r in self._rows("covaged:") if r["state"] == "residual" and r["baselineAt"] == acct.get("baselineAt"))
         return self._hash("coverage_residual", self.account, self.env, acct.get("baselineAt"), COVERAGE_ASKABLE.days, *pieces)
 
     def _coverage_problem(self, acct):

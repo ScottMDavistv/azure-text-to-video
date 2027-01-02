@@ -33,7 +33,7 @@ def too_late(w, monkeypatch, times=1):
         if old(w.run.source, start, end) and len(hit) < times:
             hit.append((feed, L._fact_time(start), L._fact_time(end)))
             w.run.source.reader.deadline = float("-inf")
-            raise les.ReadFailed("finished after the tick deadline")
+            raise les.NoAnswer("finished after the tick deadline")
         return real(feed, start, end, **kw)
     monkeypatch.setattr(w.run.source, "_facts", facts)
     return hit
@@ -121,7 +121,7 @@ def test_1_a_run_that_cannot_say_it_leaves_it_to_the_next_one(w, monkeypatch, ho
     assert json.loads(w.run.state.store["row"]["unread"])
     w.run.state.store["row"].update(owner="", claimUntil=0.0)           # a killed run's claim ends by itself after four minutes
     w.minutes(ok=False)
-    assert [r for r in w.ledger._rows(f"covhole:{feed}:read_failed:") if r["since"] <= lo and hi <= r["to"] or r["before"] and r["before"] <= lo and hi <= r["beforeTo"]]
+    assert [r for r in w.ledger._rows(f"covhole:{feed}:" + ("answer_not_usable:" if how == "breaks" else "read_failed:")) if r["since"] <= lo and hi <= r["to"] or r["before"] and r["before"] <= lo and hi <= r["beforeTo"]]
     assert "unread" not in w.run.state.store["row"]
     w.caught_up(20)
     w.minutes()
@@ -156,10 +156,10 @@ def test_1_the_state_row_is_as_before_while_it_is_off(w):
 def test_1_the_note_survives_the_real_state_row():
     from hosted_lv_fakes import MemTable
     at = L._utc("2027-01-01T00:00:00+00:00")
-    text = jobs._unread_text([("req", at, at + HOUR), ("req", at, at + DAY), ("bill", at, at + HOUR), ("tag", at, at)])
-    assert jobs._unread_items(text) == [("bill", at, at + HOUR), ("req", at, at + DAY)]
-    many = jobs._unread_text([("req", at + n * HOUR, at + (n + 1) * HOUR) for n in range(400)])
-    assert jobs._unread_items(many) == [("req", at, at + 400 * HOUR)]
+    text = jobs._unread_text([("req", "failed", at, at + HOUR), ("req", "failed", at, at + DAY), ("req", "unusable", at, at + HOUR), ("bill", "failed", at, at + HOUR), ("tag", "failed", at, at)])
+    assert jobs._unread_items(text) == [("bill", "failed", at, at + HOUR), ("req", "failed", at, at + DAY), ("req", "unusable", at, at + HOUR)]
+    many = jobs._unread_text([("req", "failed", at + n * HOUR, at + (n + 1) * HOUR) for n in range(400)])
+    assert jobs._unread_items(many) == [("req", "failed", at, at + 400 * HOUR)]
 
     class Table(MemTable):
         def create_entity(self, entity=None, **kw):
@@ -194,7 +194,7 @@ def edge(w, monkeypatch, feed="bill", rounds=0):
     def facts(f, start, end, **kw):
         if f == feed and old(w.run.source, start, end) and not hit and start <= w.run.source._tick_now - 89 * DAY + timedelta(minutes=2):
             hit.append(L._fact_time(start))
-            raise les.ReadFailed("one 500 of Fal")
+            raise les.NoAnswer("one 500 of Fal")
         return real(f, start, end, **kw)
     monkeypatch.setattr(w.run.source, "_facts", facts)
     begin = w.ledger._askable_from(w.acct(), w.clock())
@@ -261,7 +261,7 @@ def test_2_a_piece_that_was_not_read_whole_twice_blocks_for_good(w, monkeypatch,
     if how == "no claim of its own":
         real = w.ledger._read_twice
         monkeypatch.setattr(w.ledger, "_piece_good", lambda acct, r: r.update(run="2-1-1") or True)
-        assert real(w.acct(), "bill", since, at) is False
+        assert real(w.acct(), "bill", since, at) == []
         return
     w.clock.step(hours=23)
     w.minutes(30)
@@ -460,3 +460,114 @@ def test_6_the_whole_way_with_380_bills_that_vanish_and_come_back(w):
     w.fal.hidden.clear()
     w.caught_up(60)
     assert not refused and not issues(w)
+
+
+# ================================================================== the second fresh look (round 4): A, B and the addition
+def residual(w, monkeypatch):
+    """A piece at the edge that failed and is out of reach now, after two whole rounds; ADMIN has accepted it."""
+    since = edge(w, monkeypatch, rounds=2)
+    w.clock.step(hours=23)
+    w.minutes(40)
+    (row,) = [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    w.accept()
+    w.minutes()
+    assert row["since"] == since and w.problem() is None and usable(w) == (True, True)
+    return row
+
+
+def test_a_the_two_reads_behind_a_residual_are_named_and_looked_at_each_time(w, monkeypatch, often):
+    row = residual(w, monkeypatch)
+    names, accepted = json.loads(row["receipts"]), w.ledger.residual_accepted
+    assert row["proof"] and len({x.split(":")[2] for x in names}) == 2 and all(w.ledger._get(x) for x in names)      # of two rounds
+    for name in names:
+        for how in ("gone", "changed"):
+            kept = dict(w.table.rows[(PK, name)])
+            if how == "gone":
+                del w.table.rows[(PK, name)]
+            else:
+                w.table.rows[(PK, name)]["count"] += 1
+            assert w.problem() == "aged_out" and usable(w) == (False, False) and w.ledger.read_coverage(w.collector)["residual"] != accepted
+            w.accept()                                                     # nor does a new acceptance help: there is nothing to accept
+            assert w.problem() == "aged_out" and any(r["RowKey"] == row["RowKey"] for r, _ in w.ledger._held(w.acct()))
+            w.table.rows[(PK, name)], w.ledger.residual_accepted = kept, accepted
+            assert w.problem() is None
+    w.table.rows[(PK, row["RowKey"])]["receipts"] = json.dumps(names[:1])       # the row itself was changed
+    assert w.problem() == "aged_out"
+
+
+@pytest.mark.parametrize("what", ["too many", "an unusable entry", "both, one after the other", "no answer"])
+def test_b_an_answer_that_cannot_be_used_never_becomes_a_residual(w, monkeypatch, often, what):
+    """250 late bills in one second, or one whose ID nobody can use: Fal did answer, so this is not "could not be read"."""
+    since = edge(w, monkeypatch, rounds=2)
+    at = L._fact_at(since) + timedelta(seconds=30)
+    if what == "no answer":
+        w.fal.broken.add("bill")
+    elif what == "an unusable entry":
+        w.fal.bills[("not-an-id", 0)] = dict(request_id="not-an-id", endpoint_id=base.ENDPOINT, at=at, nano=5, tag=None, seen_from=at)
+    else:
+        for i in range(250):
+            w.fal.bill(str(uuid.uuid4()), at, nano=5)
+    w.minutes(8)
+    word = "read_failed" if what == "no answer" else "answer_not_usable"
+    assert word in [p for p, a, b in gaps(w) if a <= L._fact_time(at) < b] and w.problem() is not None
+    if what.startswith("both"):                                            # and then Fal does not answer at all any more
+        w.fal.broken.add("bill")
+        w.minutes(3)
+        assert {"read_failed", "answer_not_usable"} <= {p for p, _, _ in gaps(w)}
+    w.clock.step(hours=23)
+    w.fal.broken.clear()
+    w.minutes(40)
+    w.accept()
+    w.minutes()
+    if what == "no answer":
+        assert w.problem() is None and usable(w) == (True, True) and [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    else:
+        assert "answer_not_usable" in [p for p, _, _ in gaps(w)] and w.problem() is not None and usable(w) == (False, False)
+
+
+def test_b_a_read_in_parts_keeps_what_was_wrong_in_it(w):
+    w.minutes(2)
+    w.clock.step(minutes=10)
+    at = w.clock() - timedelta(minutes=5)
+    facts = [[L._fact_time(at), "bill-" + "a" * 40, str(uuid.uuid4()), base.ENDPOINT, "5", ""]]
+    another_run(w)
+    assert send(w, facts, feed="bill", part=1, parts=2, digest="0" * 64)["state"] == "partial"
+    assert {p for p, _, _ in gaps(w)} == {"unfinished", "bill_not_recorded"}       # the second part never comes
+    w.clock.step(minutes=2)
+    another_run(w)
+    assert w.problem() in ("unfinished", "bill_not_recorded") and usable(w)[0] is False
+
+
+def test_b_what_the_reader_says_about_an_answer(w):
+    """No answer, an answer it cannot use, and the same again from what this run remembers of it."""
+    w.minutes(2)
+    source, now = w.run.source, w.clock()
+    source.reader.begin(None)
+    source._tick_now, source._feeds = now, {}
+    said = lambda: (source._read_facts("bill", "check", now - HOUR, now - HOUR / 2, 1), source.coverage_reads[-1][1])[1]       # noqa: E731
+    w.fal.broken.add("bill")
+    assert said() == "failed" and said() == "failed"
+    w.fal.broken.clear()
+    source.reader.begin(None)
+    source.coverage_reads, source.coverage_tried = [], []
+    w.fal.bills[("x", 0)] = dict(request_id="x", endpoint_id=base.ENDPOINT, at=now - 0.9 * HOUR, nano=5, tag=None, seen_from=now - HOUR)
+    assert said() == "unusable" and said() == "unusable"
+    source.reader.begin(None)
+    source.reader.send = lambda *a, **k: (200, b"{not json")
+    assert said() == "unusable" and said() == "unusable"
+    assert {k for _, k, _, _ in source.coverage_open()} == {"unusable"}
+
+
+def test_two_looks_at_the_last_minutes_are_not_read_twice(w):
+    """Both rounds of the start ran while the time was minutes old; a bill that came half an hour later was in neither."""
+    w.minutes(6)
+    acct = w.acct()
+    lo, hi = acct["baselineAt"], w.cov("bill")["settledTo"]
+    lo = L._fact_time(L._utc(lo))
+    hi = max(hi, L._fact_time(L._fact_at(lo) + timedelta(minutes=1)))
+    assert w.ledger._start_proven(acct, "bill", w.cov("bill")) and w.ledger._read_twice(acct, "bill", lo, hi) == []
+    for k in rows(w, "covpiece:bill:r"):                                    # the same two, had they been made two hours after it
+        r = w.table.rows[k]
+        r["at"] = (L._fact_at(hi) + L.COVERAGE_OVERLAP).isoformat()
+        r["receipt"] = w.ledger._hash(r["RowKey"], {a: b for a, b in r.items() if a not in ("PartitionKey", "RowKey", "receipt")})
+    assert len({x.split(":")[2] for x in w.ledger._read_twice(acct, "bill", lo, hi)}) == 2

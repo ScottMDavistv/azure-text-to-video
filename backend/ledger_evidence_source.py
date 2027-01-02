@@ -83,6 +83,10 @@ class ReadFailed(Exception):
     """A Fal read that is not evidence. The message is a fixed label, never response content."""
 
 
+class NoAnswer(ReadFailed):
+    """Fal gave no answer at all, or not in time. Every other ``ReadFailed`` is an answer that this reader cannot use."""
+
+
 class TooMuch(ReadFailed):
     """The list holds more pages or facts than this read may take (R246)."""
 
@@ -214,17 +218,17 @@ class FalReader:
         own = self.clock() + self.budget
         self.deadline = own if deadline is None else min(own, deadline)
         if self.clock() >= self.deadline:
-            raise ReadFailed("tick budget exhausted")
+            raise NoAnswer("tick budget exhausted")
         try:
             import inspect
             takes = "before_io" in inspect.signature(self.read_keys).parameters
             keys = self.read_keys(before_io=self._vault_check) if takes else self.read_keys()
         except Exception:
-            raise ReadFailed("key unavailable") from None
+            raise NoAnswer("key unavailable") from None
         if self.clock() >= self.deadline:                 # a slow vault read does not extend the tick
-            raise ReadFailed("tick budget exhausted")
+            raise NoAnswer("tick budget exhausted")
         if type(keys) is not tuple or len(keys) != 2 or not all(valid_fal_key(k) for k in keys):
-            raise ReadFailed("key unavailable")
+            raise NoAnswer("key unavailable")
         self._keys = {"billing": keys[0], "requests": keys[1]}
         self._memo, self.calls, self.diagnostics_429 = {}, 0, 0
 
@@ -237,7 +241,7 @@ class FalReader:
         if memo_key is not None and memo_key in self._memo:
             ok, value = self._memo[memo_key]
             if not ok:
-                raise ReadFailed(value)                              # a failed read is not re-spent this tick
+                raise value                                          # a failed read is not re-spent this tick
             return copy.deepcopy(value)                              # an independent copy, same answer
         try:
             try:
@@ -253,7 +257,7 @@ class FalReader:
                 doc = self._request_once(method, url, body, key)
         except ReadFailed as exc:
             if memo_key is not None:
-                self._memo[memo_key] = (False, str(exc))
+                self._memo[memo_key] = (False, type(exc)(str(exc)))
             raise
         if memo_key is not None:
             self._memo[memo_key] = (True, copy.deepcopy(doc))
@@ -262,7 +266,7 @@ class FalReader:
     def _request_once(self, method, url, body=None, key="billing"):
         left = self.deadline - self.clock()
         if left <= 1:
-            raise ReadFailed("tick budget exhausted")
+            raise NoAnswer("tick budget exhausted")
         self.calls += 1
         headers = {"Authorization": "Key " + self._keys[key], "Accept": "application/json"}
         if body is not None:
@@ -274,11 +278,11 @@ class FalReader:
             else:
                 status, raw = self.send(method, url, headers, body, min(REQUEST_TIMEOUT_SECONDS, left))
         except Exception:
-            raise ReadFailed("transport") from None
+            raise NoAnswer("transport") from None
         if self.clock() > self.deadline:
-            raise ReadFailed("finished after the tick deadline")
+            raise NoAnswer("finished after the tick deadline")
         if status != 200:
-            raise ReadFailed("http %d" % (status if type(status) is int else 0))
+            raise NoAnswer("http %d" % (status if type(status) is int else 0))
         if type(raw) is not bytes or len(raw) > MAX_PAGE_BYTES:
             raise ReadFailed("page shape")
         try:
@@ -288,7 +292,7 @@ class FalReader:
         if type(doc) is not dict:
             raise ReadFailed("page shape")
         if self.clock() > self.deadline:                      # step 3i3: parsing counts too
-            raise ReadFailed("finished after the tick deadline")
+            raise NoAnswer("finished after the tick deadline")
         return doc
 
     def past_deadline(self):
@@ -296,7 +300,7 @@ class FalReader:
 
     def _vault_check(self):
         if self.clock() >= self.deadline:
-            raise ReadFailed("tick budget exhausted")
+            raise NoAnswer("tick budget exhausted")
 
     def get(self, path, params, key="billing"):
         return self._request("GET", API + path + ("?" + urlencode(params) if params else ""), key=key)
@@ -421,7 +425,7 @@ class FalEvidenceSource:
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
                 # nothing of this run counts, and what it wanted to read is open: the writer is told each list and time
-                self.coverage_reads = [(feed, "failed", start, end, []) for feed, start, end in self.coverage_tried if start < end]
+                self.coverage_reads = [(feed, kind, start, end, []) for feed, kind, start, end in self.coverage_open() if start < end]
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             return out
         finally:
@@ -507,6 +511,13 @@ class FalEvidenceSource:
                 rows += self._bills(start, end) if feed == "bill" else self._tags(start, end)      # the same answer, read once
         return rows
 
+    def coverage_open(self, broke=False):
+        """What this tick began to read and nobody will take from it: [(feed, kind, start, end)]. An answer that could not be used stays
+        just that; ``broke``: the tick stopped with an error of its own, which the last answer may have caused."""
+        known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads) if kind in ("dense", "unusable")}
+        tried = list(self.coverage_tried)
+        return [(x[0], known.get(x, "unusable" if broke and x == tried[-1] else "failed"), x[1], x[2]) for x in tried]
+
     def coverage_plan(self, generation):
         """Every list and time that a run of this generation may read for the writer, from the writer's answer alone. The runner
         notes it before the first call: whatever then happens to the run, the next one can say what was not read."""
@@ -514,9 +525,9 @@ class FalEvidenceSource:
             return []
         now, out = self.clock(), []
         for feed in COVERAGE_PART:
-            out += [(feed, start, now) for start in self._coverage_from(feed, now)]
+            out += [(feed, "failed", start, now) for start in self._coverage_from(feed, now)]
         if self.coverage_only or self._history_run(generation):
-            out += [(w["feed"], _utc(w["from"]), _utc(w["to"])) for w in self.coverage.get("next") or [] if w["kind"] != "sweep" or self._again(generation)]
+            out += [(w["feed"], "failed", _utc(w["from"]), _utc(w["to"])) for w in self.coverage.get("next") or [] if w["kind"] != "sweep" or self._again(generation)]
         return out
 
     def _again(self, generation):
@@ -549,10 +560,10 @@ class FalEvidenceSource:
             if kind != "recent" or end != self._tick_now:
                 self.coverage_reads.append((feed, "dense", start, end, []))
             else:
-                self.coverage_reads.append((feed, "failed", start, end, []))
+                self.coverage_reads.append((feed, "unusable", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:dense")
-        except (ReadFailed, KeyError, TypeError, ValueError):
-            self.coverage_reads.append((feed, "failed", start, end, []))      # the writer keeps it: this list and this time are open
+        except (ReadFailed, KeyError, TypeError, ValueError) as exc:          # the writer keeps it: this list and this time are open
+            self.coverage_reads.append((feed, "failed" if isinstance(exc, NoAnswer) else "unusable", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:{kind}")
         return None
 
@@ -928,7 +939,7 @@ class FalEvidenceSource:
         raises ReadFailed), each with a valid identity. The requests key must be bound to this account.
         12-22: shared per tick (a wider list can only add IDs) unless ``exact`` (reconciliation)."""
         if not self._requests_key_bound():
-            raise ReadFailed("requests key not bound to this account")
+            raise NoAnswer("requests key not bound to this account")
         endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
         items = self._request_list(start, now, exact=exact, limit=limit)
         out = []

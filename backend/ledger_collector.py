@@ -101,8 +101,8 @@ def cover(client, reads, *, now, scope, epoch, claim, gen, before_call):
     from fal_capacity_ledger import COVERAGE_PART, coverage_digest
     ended = []
 
-    def failed(feed, start, end):
-        read = {"feed": feed, "kind": "failed", "start": start.isoformat(), "end": end.isoformat(), "part": 1, "parts": 1, "digest": coverage_digest([]), "scope": scope}
+    def failed(feed, start, end, kind):
+        read = {"feed": feed, "kind": kind, "start": start.isoformat(), "end": end.isoformat(), "part": 1, "parts": 1, "digest": coverage_digest([]), "scope": scope}
         for _ in range(MAX_TRIES_PER_BATCH):
             before_call()
             o = client.command("record_coverage", {"epoch": epoch, "claim": claim, "gen": gen, "read": read, "facts": []})
@@ -111,10 +111,10 @@ def cover(client, reads, *, now, scope, epoch, claim, gen, before_call):
             if o.kind == REFUSED:
                 break
         raise CollectorHalt("coverage failure not recorded", batch_index=None, code=o.code if o.kind == REFUSED else "unconfirmed")
-    for feed, kind, start, end, facts in sorted(reads, key=lambda r: r[1] != "failed"):
-        if kind == "failed":
-            failed(feed, start, end)
-            ended.append([feed, "history" if end != now else "recent", "read_failed"])
+    for feed, kind, start, end, facts in sorted(reads, key=lambda r: r[1] not in ("failed", "unusable")):
+        if kind in ("failed", "unusable"):
+            failed(feed, start, end, kind)
+            ended.append([feed, "history" if end != now else "recent", "read_failed" if kind == "failed" else "answer_not_usable"])
             continue
         size = COVERAGE_PART[feed]
         chunks = [facts[i:i + size] for i in range(0, len(facts), size)] or [[]]
@@ -128,7 +128,7 @@ def cover(client, reads, *, now, scope, epoch, claim, gen, before_call):
                     break
             how = o.result["problem"] or o.result["state"] if o.kind == COMMITTED else o.code if o.kind == REFUSED else "unconfirmed"
             if o.kind != COMMITTED:
-                failed(feed, start, end)
+                failed(feed, start, end, "unusable")                # Fal did answer: what it said is not in the ledger
                 break
         ended.append([feed, "history" if kind == "recent" and end != now else kind, how])
     return ended

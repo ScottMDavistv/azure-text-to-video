@@ -122,9 +122,9 @@ def pieces_fail(w, monkeypatch, feed, error=les.ReadFailed):
     monkeypatch.setattr(w.run.source, "_facts", facts)
 
 
-@pytest.mark.parametrize("error", [les.ReadFailed, les.TooMuch])
+@pytest.mark.parametrize("error, word", [(les.NoAnswer, "read_failed"), (les.ReadFailed, "answer_not_usable"), (les.TooMuch, "answer_not_usable")])
 @pytest.mark.parametrize("feed", ["req", "bill", "tag"])
-def test_h2_a_failed_piece_of_history_blocks_at_once_although_the_ordinary_reads_are_whole(w, monkeypatch, feed, error):
+def test_h2_a_failed_piece_of_history_blocks_at_once_although_the_ordinary_reads_are_whole(w, monkeypatch, feed, error, word):
     for n in range(3):
         own(w, w.fal.request(w.clock() + n * DAY + timedelta(seconds=10)))
     w.clock.step(days=4)
@@ -139,17 +139,17 @@ def test_h2_a_failed_piece_of_history_blocks_at_once_although_the_ordinary_reads
                 break
         assert [r for r in got["coverage"]["reads"] if r[1:] == ["recent", "complete"]] and got["coverage"]["complete"] is False
         (hole,) = w.ledger._holes(w.acct())
-        assert hole["problem"] == "read_failed" and hole["RowKey"].split(":")[1] == feed and w.problem() == "read_failed" and usable(w) == (False, False)
+        assert hole["problem"] == word and hole["RowKey"].split(":")[1] == feed and w.problem() == word and usable(w) == (False, False)
         rid = own(w, w.fal.request(w.clock()))
         w.fal.bill(rid, w.clock() + timedelta(seconds=5), nano=7000)
         w.minutes(4)
         restart(w)
         assert [r for r in w.ledger._rows("ev:bill:") if r["request_id"] == rid]      # money is still collected
-        assert w.problem() == "read_failed" and usable(w) == (False, False)
+        assert w.problem() == word and usable(w) == (False, False)
     w.caught_up(40)
     w.minutes()
     assert not w.ledger._holes(w.acct()) and usable(w) == (True, True)
-    assert {r["state"] for r in w.ledger._rows(f"covhole:{feed}:read_failed:")} == {"resolved"}
+    assert {r["state"] for r in w.ledger._rows(f"covhole:{feed}:{word}:")} == {"resolved"}
 
 
 def test_h2_only_a_whole_read_of_that_time_closes_it(w):
@@ -181,7 +181,7 @@ def test_h2_a_list_that_the_writer_did_not_take_is_on_record_too(w, monkeypatch,
     with monkeypatch.context() as m:
         m.setattr(ledger_client.LedgerClient, "command", command)
         w.minutes()
-    assert n and [h["problem"] for h in w.ledger._holes(w.acct())] == ["read_failed"] and w.problem() == "read_failed"
+    assert n and [h["problem"] for h in w.ledger._holes(w.acct())] == ["answer_not_usable"] and w.problem() == "answer_not_usable"      # Fal did answer
 
 
 def test_h2_a_failure_that_cannot_be_recorded_ends_the_run_without_its_last_word(w, monkeypatch):
