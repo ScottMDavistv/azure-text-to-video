@@ -16,7 +16,6 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | `plans/8-finished-parts.json` | After plan 2: the job list, kept sentences, amounts apart, exact words; the price cards as a second stage |
 | `renew/` | New price cards, before the day on which the present ones end: `renew/README.md` |
 | `r246/` | The lasting Fal record (R246): plans 6, 7 and 9, their order and ways back. See `r246/README.md`. Not approved; sealing refuses them while `held_for` stands in them |
-| `back/studio.json` | Takes Studio back to the prepared 5.4.4 after the first one-file video or HD voice. Never automatic |
 | `back/r246-record.json` | The way back when only plan 6 is in effect |
 | `back/r246.json` | The way back from the lasting Fal record (R246), when it was switched on. Never automatic |
 | `back/studio.json` | Takes Studio back to the prepared 5.4.4 after the first one-file video or HD voice. Never automatic. Plan 1 has to be finished first. Meanwhile Studio has no page for saved clips, their bin and the Fal keys |
