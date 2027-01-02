@@ -96,7 +96,7 @@ def link(folder, before, *, pace=1):
     _need(receipt["result"] in ("PASS", "STAGE DONE", "STOPPED", "SETTLED") and receipt["nobody_else"] is True, f"{said} has no result")
     _need([(b["name"], b["receipt"]) for b in plan["built_on"]] == [(b["name"], b["receipt"]) for b in before], f"{said} was built on other receipts than these")
     open_ = sorted(f.name[6:-5] for f in folder.glob("twice-*.json"))
-    _need(open_ == sorted(receipt["last_look"]) and not list(folder.glob("activity-open.json")), f"{said} has not finished its evidence; run it once more with -Settle")
+    _need(not open_ and not receipt["last_look"] and not list(folder.glob("activity-open.json")), f"{said} has not finished its evidence; run it once more with -Settle")
     who = {n: {k: p[k] for k in ("kind", "group", "name")} for n, p in plan["parts"].items()}
     end = {n: {"who": who[n], "face": face, "revisions": cps[0]["revisions"].get(n)} for n, face in cps[0]["base"].items()}
     _need(set(end) == set(who), f"{said}: its first checkpoint does not name every part")

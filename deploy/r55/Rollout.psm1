@@ -219,11 +219,12 @@ function Wait-Quiet([string]$Part) {
 # Old runs of a job are proven ended once. The proof is kept under everything that made it, and is good only while Azure's fresh list
 # still shows exactly the same run. A run that is new, changed, unproven or gone is never skipped. Nothing after ``Since`` is ever kept.
 # The second source: every run of this job that wrote anything, in a time of more than twice its longest run. Both must name the same runs.
-# A list that lacks one of them, or one that we started or proved ourselves while older ones are still in it, is known not to be whole: after
-# two minutes of patience it stops everything, however short it is. ``Repair``: only for the watching of the voice job's cost, which changes
+# A list that lacks one of them, or one that we started ourselves in that time, is known not to be whole, also an empty list: after two
+# minutes of patience it stops everything, however short it is. A run that was proven before has the same rule in ``Confirm-OldRuns``. ``Repair``: only for the watching of the voice job's cost, which changes
 # nothing; there a run that only the log names is read by its own name and counted. What neither source names nobody can see from here.
+function Get-Back($p) { return [math]::Max(3600, 4 * [int]$p.limit_seconds) }          # seconds in which every run of a job that we know of must still be in Azure's list
 function Read-AllRuns([string]$Part, [switch]$Repair) {
-    $p = $script:S.plan.parts[$Part]; $back = [math]::Max(3600, 4 * [int]$p.limit_seconds)
+    $p = $script:S.plan.parts[$Part]; $back = Get-Back $p
     for ($n = 0; ; $n++) {
         $rows = Read-Lasting "runs of $Part in the lasting log" "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(${back}s) | where ContainerGroupName_s startswith '$($p.name)-' | summarize by g=ContainerGroupName_s" @('g')
         $live = Read-Runs $Part; $names = @{}; $at = @($live.PSBase.Values | ForEach-Object { When $_.start } | Where-Object { $null -ne $_ } | Sort-Object); $oldest = $(if ($at.Count) { $at[0] } else { $null })
@@ -233,7 +234,7 @@ function Read-AllRuns([string]$Part, [switch]$Repair) {
             $others = @(@($script:S.plan.parts.PSBase.Values | ForEach-Object { $_.name }) + @(Get-Field $script:S.plan 'other_jobs') | Where-Object { $_ -and $_ -clike "$($p.name)-*" })      # a longer name is another job, if the plan knows it
             if (-not @($others | Where-Object { $g -clike "$_-*" }).Count) { Stop-Rollout "the lasting log names something that could be a run of $($p.name), and nobody knows what it is: $(if ($g -cmatch '^[a-z0-9-]{1,90}$') { $g } else { 'not readable' })" }
         }
-        $miss = @(@($names.PSBase.Keys) + @($script:S.own.PSBase.Keys | Where-Object { $_ -clike "$($p.name)-*" -and $script:S.own[$_] -is [datetime] -and $null -ne $oldest -and $script:S.own[$_] -gt $oldest -and ((Now) - $script:S.own[$_]).TotalSeconds -lt $back }) | Where-Object { -not $live.Contains($_) } | Sort-Object -Unique -CaseSensitive)
+        $miss = @(@($names.PSBase.Keys) + @($script:S.own.PSBase.Keys | Where-Object { $_ -clike "$($p.name)-*" -and $script:S.own[$_] -is [datetime] -and ((Now) - $script:S.own[$_]).TotalSeconds -lt $back }) | Where-Object { -not $live.Contains($_) } | Sort-Object -Unique -CaseSensitive)
         if ($Repair -or -not $miss.Count) { break }
         if ($n -ge 12) { Stop-Rollout "Azure's list of runs of $Part is not whole: $($miss[0]) is missing" }; Wait-Step 10 'retry' "Azure's list of runs to show $($miss[0])"
     }
@@ -254,10 +255,12 @@ function Confirm-OldRuns([string]$Part, [datetime]$Since) {
     $p = $script:S.plan.parts[$Part]; $file = Join-Path $script:S.proofs "$($p.name).json"; $kept = [ordered]@{}
     if (Test-Path -LiteralPath $file) { $kept = Read-Json ([IO.File]::ReadAllText($file)) }
     $live = Read-AllRuns $Part; $fresh = 0; $open = @()
+    if ($kept.Count -and -not $live.Count) { Stop-Rollout "Azure's list of runs of $Part is empty, and $($kept.Count) runs of it were proven before. So it is not whole" }
     foreach ($k in @($kept.PSBase.Keys)) {
         $x = $live[$k]
         if ($null -eq $x) {                                          # Azure keeps only the last runs; a proof without its run is worth nothing
-            $was = When $kept[$k].run.start; if (@($live.PSBase.Values | Where-Object { $t = When $_.start; $null -ne $t -and $t -lt $was }).Count) { Stop-Rollout "Azure's list of runs of $Part is not whole: $k is gone, and older ones are still in it" }
+            $was = When $kept[$k].run.start; if ($null -eq $was -or ((Now) - $was).TotalSeconds -lt (Get-Back $p)) { Stop-Rollout "Azure's list of runs of $Part is not whole: $k is gone, and it is too young for that" }
+            if (@($live.PSBase.Values | Where-Object { $t = When $_.start; $null -ne $t -and $t -lt $was }).Count) { Stop-Rollout "Azure's list of runs of $Part is not whole: $k is gone, and older ones are still in it" }
             $kept.Remove($k); continue
         }
         if ((Canon $x) -cne (Canon $kept[$k].run)) { Stop-Rollout "run $k changed after it was proven ended" }
@@ -311,7 +314,7 @@ function Read-Lines([string]$Run) { $r = Read-Lasting "report of $Run" "Containe
 # The one report in these lines, or, if the plan names ``lines``, each of them once, as one document. $null: not (yet) there.
 # ``$script:S.partly``: some of it is there. Two different lines are no proof at all, wherever they stand.
 function Select-Report([string]$Run, $Lines, $Want) {
-    $found = @{}
+    $found = [System.Collections.Hashtable]::new([StringComparer]::Ordinal)            # capitals count: @{} would take two reports for one
     foreach ($l in @($Lines | Where-Object { $_ -and $_.Contains($Want.marker) })) { $i = $l.IndexOf('{'); if ($i -lt 0) { Stop-Rollout "run $Run has a report that cannot be read" }; try { $d = Read-Json $l.Substring($i).Trim(); $found[(Canon $d)] = $d } catch { Stop-Rollout "run $Run has a report that cannot be read" } }
     $script:S.partly = $found.Count -gt 0; $named = Get-Field $Want 'lines'
     if ($null -eq $named) { if ($found.Count -gt 1) { Stop-Rollout "run $Run has $($found.Count) different reports" }; return ($found.PSBase.Values | Select-Object -First 1) }
@@ -525,7 +528,11 @@ function Read-Events($Lists) {
     }
     return , $out
 }
-# Each entry since the beginning is one that we sent: same number, same resource, same operation, and only once.
+# From when on the log is read: the beginning of this rollout, or earlier, if something was asked within the last day and then closed as never
+# taken. The log can be late, and what it says about such a question still counts.
+function Get-From { $t = $script:S.since; foreach ($k in $script:S.never.PSBase.Keys) { $a = $script:S.sent[$k].at; if ($a -lt $t -and ((Now) - $a).TotalHours -lt 24) { $t = $a } }; return (Stamp $t.AddMinutes(-10)) }
+# Each entry since the beginning is one that we sent: same number, same resource, same operation, and only once. Nothing that was closed as
+# never taken may have been taken after all.
 function Test-Events($Events) {
     $seen = @{}
     foreach ($e in $Events) {
@@ -533,22 +540,26 @@ function Test-Events($Events) {
         $m = $script:S.sent[$e.number]
         if ($null -eq $m) { if ($e.at -lt $script:S.since) { continue }; Stop-Rollout "Azure's activity log shows something that no script of ours sent: $($e.does) on $($e.path.Split('/')[-1]) at $(Stamp $e.at)" }
         if ($e.path -ine $m.path -or $e.does -cne $m.does) { Stop-Rollout "Azure's activity log shows $($e.does) on $($e.path.Split('/')[-1]) under the number of our $($m.what)" }
+        if ($script:S.never[$e.number] -and @('Succeeded', 'Accepted') -ccontains $e.state) { Stop-Rollout "it was said that Azure never took our $($m.what), and Azure's activity log now shows that it did" }
         if (-not $seen[$e.number]) { $seen[$e.number] = @{ once = $e.once; good = $false } } elseif ($seen[$e.number].once -cne $e.once) { Stop-Rollout "Azure's activity log shows our $($m.what) twice" }
         if (@('Succeeded', 'Accepted') -ccontains $e.state) { $seen[$e.number].good = $true }
     }
     return $seen
 }
-# At the end: Azure's log shows each of our own changes and starts, also the last one. Until then there is no PASS.
+# At the end: Azure's log shows each of our own changes and starts, also the last one. Until then there is no PASS. It only looks: what was
+# found foreign, now or later in the same run, is found again by the next one, from the same moment, until ``Close-Activity``.
 function Wait-Activity {
     $ends = (Now).AddSeconds(1800 * $script:S.pace + 20)
     while ($true) {
-        $seen = Test-Events (Read-Events (Read-Azure (Get-ActivityCalls (Stamp $script:S.since.AddMinutes(-10)))))
+        $seen = Test-Events (Read-Events (Read-Azure (Get-ActivityCalls (Get-From))))
         $miss = @($script:S.sent.PSBase.Keys | Where-Object { $m = $script:S.sent[$_]; $m.plan -ceq $script:S.planSha -and $m.at -ge $script:S.since -and -not $script:S.never[$_] -and -not ($seen[$_] -and $seen[$_].good) })
         if (-not $miss.Count) { break }
         if ((Now) -gt $ends) { Stop-Rollout "Azure's activity log does not show our $($script:S.sent[$miss[0]].what). So it cannot say that nobody else changed anything" }; Wait-Step 30 'run' "Azure's activity log to show our $($script:S.sent[$miss[0]].what)"
     }
-    $f = Join-Path $script:S.dir 'activity-open.json'; if (Test-Path -LiteralPath $f) { [IO.File]::Move($f, (Join-Path $script:S.dir "activity-$((Now).ToString('yyyyMMddTHHmmssfffZ')).json")) }; $script:S.watched = $true; Say "  Azure's activity log shows every change and start of ours, and nothing else"
+    Say "  Azure's activity log shows every change and start of ours, and nothing else"
 }
+# Once, directly before the result: everything was compared, and nothing of this run is open any more.
+function Close-Activity { $f = Join-Path $script:S.dir 'activity-open.json'; if (Test-Path -LiteralPath $f) { [IO.File]::Move($f, (Join-Path $script:S.dir "activity-$((Now).ToString('yyyyMMddTHHmmssfffZ')).json")) }; $script:S.watched = $true }
 function Read-Number($Ask) { return , @((Read-Events (Read-Azure (Get-ActivityCalls (Stamp (When $Ask.asked).AddMinutes(-10))))) | Where-Object { $_.number -ceq $Ask.number }) }
 # Azure's own word that exactly this was refused: every entry with our number names this operation on this resource, all of them are one
 # single record, it failed with a refusal, and nothing says anything else. '' : Azure does not say so.
@@ -584,7 +595,7 @@ function Confirm-Rest([string]$But = '') {
     if ($g) { foreach ($k in $g.PSBase.Keys) { $calls[$k] = @('rest', '--method', 'get', '--url', "https://management.azure.com$($g[$k].path)") } }
     $names = @($script:S.plan.parts.PSBase.Keys); foreach ($n in $names) { $calls["part $n"] = @('rest', '--method', 'get', '--url', (Get-Url (Get-Path $script:S.plan.parts[$n]))) }
     $apps = @($names | Where-Object { $script:S.plan.parts[$_].kind -ceq 'containerApps' }); foreach ($n in $apps) { $calls["revisions of $n"] = Get-RevisionCall $script:S.plan.parts[$n] }
-    $log = Get-ActivityCalls (Stamp $script:S.since.AddMinutes(-10)); foreach ($k in $log.PSBase.Keys) { $calls[$k] = $log[$k] }
+    $log = Get-ActivityCalls (Get-From); foreach ($k in $log.PSBase.Keys) { $calls[$k] = $log[$k] }
     $at = Now; $got = Read-Azure $calls; $seen = [ordered]@{}; foreach ($k in $log.PSBase.Keys) { $seen[$k] = $got[$k] }; $null = Test-Events (Read-Events $seen)
     foreach ($n in $apps) { if ($n -cne $But) { $w = Test-Revisions $script:S.revs[$n] (Get-Revisions $n $got["revisions of $n"]); if ($w) { Stop-Rollout "${n}: $w" } } }
     if ($g) { foreach ($k in $g.PSBase.Keys) { foreach ($f in $g[$k].equals.PSBase.Keys) { if ((Canon (Get-Field $got[$k] $f)) -cne (Canon $g[$k].equals[$f])) { Stop-Rollout "${k}: $f is not what the plan says" } } } }
@@ -818,7 +829,7 @@ Returns 0 (everything asked for is done), 2 (stopped; nothing is retried).
   -NobodyElse  ADMIN's word for the time of this run: he is the only operator. Nobody, he included, presses Resume, Start or Stop, starts
                another script or deployment, or changes anything in Azure. No script can enforce that. Without it nothing is changed.
   -Settle      changes nothing and begins nothing: it finds out what became of everything that this rollout asked for, and finishes its
-               evidence. Needed after a stop, before a new plan can be sealed for what is left.
+               evidence. Needed after a stop, before a new plan can be sealed for what is left, and after a PASS whose last look is open.
   -Evidence    the SHA-256 of what ADMIN found out about an open question, one for each file.
 #>
 function Invoke-Rollout {
@@ -874,11 +885,11 @@ function Invoke-Rollout {
         Resolve-Notes $Evidence; foreach ($c in @($open)) { if ($script:S.plan.parts[$c.doc.part].kind -ceq 'jobs') { $script:S.base[$c.doc.part] = $now[$c.doc.part] } }    # a check may run in the part in between, as it is now
         Confirm-Now ([string]($open | ForEach-Object { $_.doc.part } | Select-Object -First 1))
         foreach ($n in $used) { if ($script:S.plan.parts[$n].kind -ceq 'jobs') { Resolve-Runs $n } }
-        if ($CheckOnly) { Confirm-Reports; Wait-Activity; $result = 'CHECKED'; $code = 0; return $code }
+        if ($CheckOnly) { Confirm-Reports; Wait-Activity; Close-Activity; $result = 'CHECKED'; $code = 0; return $code }
         if ($Settle) {
             if (-not $cps.Count) { Stop-Rollout 'there is nothing to settle; this rollout never began' }; $all = [ordered]@{}; foreach ($g in $script:S.plan.stages) { foreach ($t in $g.steps) { $all[$t.id] = $t } }
             foreach ($c in $open) { Say "  $($c.doc.step): $(Resolve-Change $all[$c.doc.step] $c)" }
-            Confirm-Reports; Wait-Activity; $result = 'SETTLED'; $code = 0; return $code
+            Confirm-Reports; Wait-Activity; Close-Activity; $result = 'SETTLED'; $code = 0; return $code
         }
         if (-not $cps.Count) { $null = Add-Checkpoint 'start' 'base' ([ordered]@{ base = $script:S.base; revisions = $script:S.revs; nobody_else = $true; ledger = $script:S.ledgerSha }) }
         $n = 0
@@ -889,17 +900,19 @@ function Invoke-Rollout {
         Start-Phase 'Looking at everything once more'
         # first the waiting for both logs; then the proof that everything is stopped and idle, as new as before a change; then both logs must show
         # these last checks too. If that took longer than a proof may be old, one more is made right at the end. Its own two runs are proven one
-        # by one and named in the receipt; the lasting log cannot have them yet.
+        # by one and named in the receipt; the lasting log cannot have them yet. That is enough to end this rollout, but not to build the next plan on
+        # it: the evidence stays open, and the next plan can be sealed only after -Settle has finished it.
         Confirm-Twins; Confirm-Now; Confirm-Reports; Wait-Activity; Confirm-Now; Confirm-Reports; Wait-Activity; Confirm-Now
-        if (-not (Test-Ready)) { Stop-Rollout 'the last proof is too old' }; $script:S.last_look = @(Get-ChildItem -LiteralPath $Folder -Filter 'twice-*.json' | ForEach-Object { $_.Name -replace '^twice-|\.json$', '' }); $result = $(if ($Stage -lt $script:S.plan.stages.Count) { 'STAGE DONE' } else { 'PASS' }); $code = 0
+        if (-not (Test-Ready)) { Stop-Rollout 'the last proof is too old' }; $script:S.last_look = @(Get-ChildItem -LiteralPath $Folder -Filter 'twice-*.json' | ForEach-Object { $_.Name -replace '^twice-|\.json$', '' }); if (-not $script:S.last_look.Count) { Close-Activity }; $result = $(if ($Stage -lt $script:S.plan.stages.Count) { 'STAGE DONE' } else { 'PASS' }); $code = 0
     } catch [RolloutStop] { $why = $_.Exception.Message } catch { $why = "unexpected: $($_.Exception.GetType().Name) at line $($_.InvocationInfo.ScriptLineNumber)"; if ($env:ROLLOUT_DEBUG) { $why += " $($_.Exception.Message)" } }
     finally {
         Stop-Phase; $total = ((Now) - $began).TotalSeconds; $waited = 0; $azure = 0; foreach ($q in $script:S.phases) { $waited += $q.wait_seconds; $azure += $q.az_seconds }
         $last = ''; try { if ($script:S.plan) { $c = Get-Checkpoints; if ($c.Count) { $last = $c[-1].sha } } } catch { $last = 'unreadable' }
         if ($why) { Say "STOP: $why"; Say 'Nothing is sent again. The way back of each step is in its back- file.' }
         if ($code -and $last) { Say "To go on, once the cause is known and approved:  -Continue $last" }
+        if (-not $code -and $last -and -not $script:S.watched) { Say "The evidence of the last look is still open: $($script:S.last_look -join ', '). Before the next plan can be sealed:  -Settle -Continue $last" }
         Say ("{0}. {1:n1} min, of it {2:n1} min waiting and {4:n1} min in calls to Azure; {3} calls" -f $result, ($total / 60), ($waited / 60), (($script:S.phases | ForEach-Object { $_.az_calls } | Measure-Object -Sum).Sum), ($azure / 60))
-        $receipt = [ordered]@{ result = $result; name = $(if ($script:S.plan) { Get-Field $script:S.plan 'name' } else { $null }); pace = $Pace; nobody_else = [bool]$NobodyElse; activity_confirmed = $script:S.watched; last_look = $script:S.last_look; why = $why; release = $(if ($script:S.plan) { $script:S.plan.release } else { $null }); plan = $script:S.planSha; script = $script:S.scriptSha; began = (Stamp $began); ended = (Stamp (Now)); seconds = [math]::Round($total, 1)
+        $receipt = [ordered]@{ result = $result; name = $(if ($script:S.plan) { Get-Field $script:S.plan 'name' } else { $null }); pace = $Pace; nobody_else = [bool]$NobodyElse; activity_confirmed = $script:S.watched; evidence = $(if ($script:S.watched) { 'finished' } else { 'open' }); last_look = $script:S.last_look; why = $why; release = $(if ($script:S.plan) { $script:S.plan.release } else { $null }); plan = $script:S.planSha; script = $script:S.scriptSha; began = (Stamp $began); ended = (Stamp (Now)); seconds = [math]::Round($total, 1)
             waited_seconds = [math]::Round($waited, 1); az_seconds = [math]::Round($azure, 1); own_seconds = [math]::Round([math]::Max(0, $total - $waited - $azure), 1); phases = $script:S.phases.ToArray(); last_checkpoint = $last; ledger = $script:S.ledgerSha; continued = [bool]$Continue; check_only = [bool]$CheckOnly }
         $r = Join-Path $Folder "receipt-$($began.ToString('yyyyMMddTHHmmssfffZ')).json"; [IO.File]::WriteAllText($r, (Canon $receipt)); Say "Receipt $(Split-Path $r -Leaf), SHA-256 $(Get-Sha ([IO.File]::ReadAllText($r)))"; $only.Dispose()
     }
