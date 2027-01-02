@@ -58,16 +58,34 @@ jobs:
           python -m pip install -r backend/requirements.txt
           python -m pip install jsonschema==4.26.0 pytest-xdist==3.6.1
 
+      - name: Name this week
+        id: week
+        run: echo "name=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the FFmpeg packages between runs
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-packages
+          key: ffmpeg-packages-${{ runner.os }}-${{ steps.week.outputs.name }}
+          restore-keys: |
+            ffmpeg-packages-${{ runner.os }}-
+
       - name: Install FFmpeg for the media tests
-        timeout-minutes: 12
+        timeout-minutes: 15
         run: |
-          # the package servers sometimes never answer: three tries of at most three minutes each, instead of an hour of waiting
-          for try in 1 2 3; do
-            if sudo timeout -k 10 180 sh -c 'apt-get update -qq && apt-get install -y --no-install-recommends ffmpeg'; then break; fi
+          # the package server is sometimes very slow: what was downloaded is kept, also between runs; the second and later tries use Ubuntu's main server.
+          set -euo pipefail
+          keep="$HOME/ffmpeg-packages"; mkdir -p "$keep/partial"
+          apt="sudo apt-get -o Dir::Cache::Archives=$keep -o APT::Keep-Downloaded-Packages=true -o APT::Sandbox::User=root -o Acquire::Retries=2 -o Acquire::http::Timeout=20"
+          for try in 1 2 3 4; do
+            if [ "$try" -gt 1 ]; then sudo sed -i 's#http://azure.archive.ubuntu.com#http://archive.ubuntu.com#g' /etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/*.sources 2>/dev/null || true; fi
+            if timeout -k 10 200 $apt update -qq && timeout -k 10 200 $apt install -y --no-install-recommends ffmpeg; then break; fi
             sudo dpkg --configure -a || true
           done
-          test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
-          /usr/bin/ffmpeg -hide_banner -version | head -n1
+          sudo rm -rf "$keep/partial" "$keep/lock"; sudo chown -R "$(id -u)" "$keep"
+          test -x /usr/bin/ffmpeg
+          test -x /usr/bin/ffprobe
+          /usr/bin/ffmpeg -hide_banner -version > /tmp/ffmpeg-version; head -n1 /tmp/ffmpeg-version
 
       - name: Run this part of the backend regression tests
         env:
