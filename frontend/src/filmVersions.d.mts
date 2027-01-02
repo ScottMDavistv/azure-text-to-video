@@ -3,11 +3,12 @@ export type Speaker = 'female' | 'male'
 export type Position = 'top-left' | 'top-right' | 'center' | 'bottom-left' | 'bottom-right'
 export type Appearance = { start_ms: number; end_ms: number; position: Position; width_percent: number; fade_in_ms: number; fade_out_ms: number; black_from_ms: number | null; black_to_ms: number | null }
 export type LogoSettings = { image: string; appearances: Appearance[] }
-export type VoiceSettings = { script: string; languages: { language: Language; voice: string }[]; scene_percent: number; captions: boolean }
+export type VoiceSettings = { script: string; languages: { language: Language; voice: string }[]; scene_percent: number; captions: boolean; tone?: string }
 export type WordsTask = { task: 'translate'; script: string; to: Language[] } | { task: 'shorten'; script: string; language: Language; line: number; characters: number } | { task: 'logo'; description: string }
 export type Ask = { kind: 'film' | 'stills' | 'voice' | 'words'; quote_id: string; logo: LogoSettings | null; voice: VoiceSettings | null; words: WordsTask | null }
-export type Version = { id: string; video: string; kind: Ask['kind']; seconds: number; state: 'intent' | 'approved' | 'expired' | 'ready' | 'failed'; reason: string | null; createdAt: string; endedAt: string | null
+export type Version = { id: string; video: string; kind: Ask['kind'] | 'one'; seconds: number; state: 'intent' | 'approved' | 'expired' | 'ready' | 'failed'; reason: string | null; createdAt: string; endedAt: string | null
   maxMicro: number; logo: LogoSettings | null; voice: VoiceSettings | null; words: { task: string } | null
+  one: { from: string; languages: Language[] } | null          // 5.5: every language of a finished voice-over in one file
   tooLong: TooLong[]; cuts: { appearance: number; at_ms: number }[]; hardToSee: { appearance: number; at_ms: number }[]; files: string[] }
 export type TooLong = { language: Language; count: number; lines: { line: number; overMs: number }[] }
 export type VersionMoney = { leftMicro: number; smallLeftMicro: number; dailyMicro: number; smallDailyMicro: number; storedShare: number }
@@ -50,6 +51,7 @@ export function smallUsd(micro: number): string
 export function clock(seconds: number): string
 export function parseClock(value: string, seconds: number): number | null
 export function showClock(ms: number, seconds: number): string
+export function ownVoice(v: Version): boolean
 export function versionTitle(v: Version): string
 type FilmFacts = { film: { seconds: number; shot: number | null }[]; shotCount: number; sound: string | null }
 export function videoFacts(build: FilmFacts): string

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
-import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, versionProblem,
+import { ownVoice, createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
   type Player, type PlayerView, type Prepared, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
 import { createReading, type ReadingView } from './filmWork.mjs'
@@ -159,13 +159,13 @@ export function StudioPages(parts: StudioExtras & {
   }, [canDownload, lastRead, rows, nameOf, auto])
   useEffect(() => {
     if (!versions.versions) return
-    void downloads.current?.offer('version', versions.versions.filter(v => v.state === 'ready' && (v.kind === 'film' || v.kind === 'voice')).flatMap(v => filesOf(v).map(c => ({
+    void downloads.current?.offer('version', versions.versions.filter(v => v.state === 'ready' && (v.kind === 'film' || v.kind === 'voice' || v.kind === 'one')).flatMap(v => filesOf(v).map(c => ({
       id: 'v:' + v.id + (c ? ':' + c : ''), name: versionFile(nameOf(v.video, rows.find(r => r.id === v.video)?.at ?? null), v, c), get: (signal: AbortSignal) => now.current.films!.file(v.id, c, signal) }))))
   }, [versions.versions, rows, nameOf, auto])
 
-  const mine = (versions.versions ?? []).filter(v => v.video === picked?.id && (v.kind === 'film' || v.kind === 'voice'))
+  const mine = (versions.versions ?? []).filter(v => v.video === picked?.id && (v.kind === 'film' || v.kind === 'voice' || v.kind === 'one'))
   const made = mine.filter(v => v.state === 'ready')
-  const newestLogo = made.find(v => v.logo) ?? null, newestVoice = made.find(v => v.voice) ?? null
+  const newestLogo = made.find(v => v.logo) ?? null, lastVoice = made.find(v => v.voice) ?? null, newestVoice = lastVoice && ownVoice(lastVoice) ? lastVoice : null
 
   function go(next: Page, id?: string) {
     setNotice('')
@@ -283,8 +283,12 @@ export function StudioPages(parts: StudioExtras & {
   </>
 }
 
-const filesOf = (v: Version): (Language | null)[] => v.kind === 'voice' ? v.voice!.languages.map(r => r.language) : [null]
-const versionFile = (name: string, v: Version, language: Language | null) => fileName(`${name}${v.logo ? ' with logo' : ''}${language ? ' ' + LANGUAGES[language] : ''}`, '.mp4')
+/** 'all': the one file of 5.5 with every language inside. As there, it stands for the whole voice-over in the automatic download, so
+ *  that nothing that was downloaded there comes a second time here. */
+type FileOf = Language | 'all' | null
+const allInOne = (v: Version) => v.files.includes('voice-all.mp4')
+const filesOf = (v: Version): FileOf[] => v.one ? ['all'] : v.kind !== 'voice' ? [null] : allInOne(v) ? ['all'] : v.voice!.languages.map(r => r.language)
+const versionFile = (name: string, v: Version, language: FileOf) => fileName(`${name}${v.logo ? ' with logo' : ''}${language === 'all' ? ' all languages' : language ? ' ' + LANGUAGES[language] : ''}`, '.mp4')
 
 function Watch({ title, about, id, at, build, versions, problem, player, canPlay, saving, films, off, canRedo, go, load, original, download }: {
   title: string; about: string; id: string; at: string | null; build: Build | null; versions: Version[]; problem: string; player: PlayerView; canPlay: boolean; saving: string
@@ -298,10 +302,11 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
   const [language, setLanguage] = useState<Language | null>(null)       // until one is chosen: the script's own
   const [captions, setCaptions] = useState(false)                    // off until the owner asks for them
   const screen = useRef<HTMLVideoElement>(null)
-  const version = versions.find(v => v.id === picked && v.state === 'ready') ?? null
+  const version = versions.find(v => v.id === picked && v.state === 'ready' && !v.one) ?? null
   const spoken = version?.voice?.languages.map(r => r.language) ?? []
   const code = language && spoken.includes(language) ? language : spoken[0] ?? null
   const captioned = !!version?.voice?.captions
+  const whole = version && (allInOne(version) ? version : versions.find(v => v.one?.from === version.id && v.state === 'ready')) || null       // where the one file is
   const keyOf = (v: Version | null, c: Language | null) => v ? 'v:' + v.id + (c ? ':' + c : '') : id
   const key = keyOf(version, code)
   const start = (v: Version | null, c: Language | null) => load(keyOf(v, c), async signal => {
@@ -344,6 +349,8 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
         <div className="studio-choices">
           <button type="button" className="primary" disabled={!!saving} onClick={() => version ? download(key, versionFile(title, version, code), () => films!.file(version.id, code)) : download('b:' + id, fileName(title, '.mp4'), () => original(new AbortController().signal))}>
             {saving === (version ? key : 'b:' + id) ? 'Getting it…' : 'Download video'}</button>
+          {whole && <button type="button" className="secondary" disabled={!!saving} onClick={() => download('v:' + whole.id + ':all', versionFile(title, version!, 'all'), () => films!.file(whole.id, 'all'))}>
+            {saving === 'v:' + whole.id + ':all' ? 'Getting it…' : 'Download all languages in one video'}</button>}
           {captioned && spoken.map(c => <button key={c} type="button" className="secondary" disabled={!!saving}
             onClick={() => download('c:' + version!.id + c, fileName(`${title} ${LANGUAGES[c]}`, '.srt'), () => captionFile(c))}>Caption file, {LANGUAGES[c]}</button>)}
         </div>
@@ -352,7 +359,7 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
         <h2 id="watch-versions">Versions of this video</h2>
         {problem && <p role="status">{problem}</p>}
         <ul className="studio-versions">
-          {versions.map(v => <li key={v.id}>{v.state === 'ready' ? <button type="button" className="studio-link" aria-pressed={version?.id === v.id} onClick={() => choose(v)}>{versionTitle(v)}</button> : <strong>{versionTitle(v)}</strong>}
+          {versions.map(v => <li key={v.id}>{v.state === 'ready' && !v.one ? <button type="button" className="studio-link" aria-pressed={version?.id === v.id} onClick={() => choose(v)}>{versionTitle(v)}</button> : <strong>{versionTitle(v)}</strong>}
             <span className="muted">{openVersion(v) ? 'Being made. It usually starts within 5 minutes, and then takes a few more. You can close this page.' : v.state === 'ready' ? dayTime(v.endedAt) : `Not made. ${reasonText(v.reason)}`}{v.state !== 'ready' && !openVersion(v) && <small> Reason code: {reasonCode(v.reason)}</small>}</span>
             {v.tooLong.map(r => <span key={r.language} className="muted">{LANGUAGES[r.language]}: {r.count === 1 ? 'line' : 'lines'} {r.lines.map(x => x.line).join(', ')}{r.count > r.lines.length ? ` and ${r.count - r.lines.length} more` : ''}</span>)}</li>)}
           <li><button type="button" className="studio-link" aria-pressed={!version} onClick={() => canPlay && choose(null)}>Original</button><span className="muted">{dayTime(at)}</span></li>

@@ -1,0 +1,1609 @@
+{
+ "captions 1": [
+  "lv-version-captions",
+  "film-versions/00000000-0000-0000-0000-000000001001/captions",
+  {
+   "captions": [
+    {
+     "language": "en",
+     "srt": "1\n00:00:00,200 --> 00:00:01,200\nHello & welcome.\n\n2\n00:00:05,200 --> 00:00:06,000\nThis is the end.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:01.200\nHello &amp; welcome.\n\n00:00:05.200 --> 00:00:06.000\nThis is the end.\n"
+    },
+    {
+     "language": "fr",
+     "srt": "1\n00:00:00,200 --> 00:00:01,250\nBonjour et bienvenue.\n\n2\n00:00:05,200 --> 00:00:05,850\nC'est la fin.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:01.250\nBonjour et bienvenue.\n\n00:00:05.200 --> 00:00:05.850\nC'est la fin.\n"
+    },
+    {
+     "language": "ar",
+     "srt": "1\n00:00:00,200 --> 00:00:00,750\nأهلا وسهلا.\n\n2\n00:00:05,200 --> 00:00:05,950\nهذه هي النهاية.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.750\nأهلا وسهلا.\n\n00:00:05.200 --> 00:00:05.950\nهذه هي النهاية.\n"
+    }
+   ],
+   "version_id": "00000000-0000-0000-0000-000000001001"
+  }
+ ],
+ "captions 3": [
+  "lv-version-captions",
+  "film-versions/00000000-0000-0000-0000-000000001003/captions",
+  {
+   "captions": [
+    {
+     "language": "en",
+     "srt": "1\n00:00:00,200 --> 00:00:03,700\nHello & welcome.\n\n2\n00:00:05,200 --> 00:00:08,500\nThis is the end.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:03.700\nHello &amp; welcome.\n\n00:00:05.200 --> 00:00:08.500\nThis is the end.\n"
+    },
+    {
+     "language": "fr",
+     "srt": "1\n00:00:00,200 --> 00:00:01,250\nBonjour et bienvenue.\n\n2\n00:00:05,200 --> 00:00:05,850\nC'est la fin.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:01.250\nBonjour et bienvenue.\n\n00:00:05.200 --> 00:00:05.850\nC'est la fin.\n"
+    },
+    {
+     "language": "ar",
+     "srt": "1\n00:00:00,200 --> 00:00:00,750\nأهلا وسهلا.\n\n2\n00:00:05,200 --> 00:00:05,950\nهذه هي النهاية.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.750\nأهلا وسهلا.\n\n00:00:05.200 --> 00:00:05.950\nهذه هي النهاية.\n"
+    }
+   ],
+   "version_id": "00000000-0000-0000-0000-000000001003"
+  }
+ ],
+ "captions 4": [
+  "lv-version-captions",
+  "film-versions/00000000-0000-0000-0000-000000001004/captions",
+  {
+   "captions": [
+    {
+     "language": "en",
+     "srt": "1\n00:00:00,200 --> 00:00:01,200\nHello & welcome.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:01.200\nHello &amp; welcome.\n"
+    },
+    {
+     "language": "fr",
+     "srt": "1\n00:00:00,200 --> 00:00:01,250\nBonjour et bienvenue.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:01.250\nBonjour et bienvenue.\n"
+    },
+    {
+     "language": "de",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "it",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "uk",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "sv",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "ja",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "zh",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "ko",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    },
+    {
+     "language": "ar",
+     "srt": "1\n00:00:00,200 --> 00:00:00,750\nأهلا وسهلا.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.750\nأهلا وسهلا.\n"
+    },
+    {
+     "language": "es",
+     "srt": "1\n00:00:00,200 --> 00:00:00,400\nJa.\n",
+     "vtt": "WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nJa.\n"
+    }
+   ],
+   "version_id": "00000000-0000-0000-0000-000000001004"
+  }
+ ],
+ "file 1 fr": [
+  "lv-version-file",
+  "film-versions/00000000-0000-0000-0000-000000001001/file/fr",
+  178760
+ ],
+ "file 2 all": [
+  "lv-version-file",
+  "film-versions/00000000-0000-0000-0000-000000001002/file/all",
+  509450
+ ],
+ "file 3 all": [
+  "lv-version-file",
+  "film-versions/00000000-0000-0000-0000-000000001003/file/all",
+  510010
+ ],
+ "file 3 en": [
+  "lv-version-file",
+  "film-versions/00000000-0000-0000-0000-000000001003/file/en",
+  179110
+ ],
+ "file 4 all": [
+  "lv-version-file",
+  "film-versions/00000000-0000-0000-0000-000000001004/file/all",
+  1821830
+ ],
+ "file 4 ko": [
+  "lv-version-file",
+  "film-versions/00000000-0000-0000-0000-000000001004/file/ko",
+  177957
+ ],
+ "mixed": [
+  "lv-version-list",
+  "film-versions",
+  {
+   "as_of": "2026-12-20T13:26:01+00:00",
+   "hd_voices": {
+    "de": [
+     "de-DE-Seraphina:DragonHDLatestNeural",
+     "de-DE-Florian:DragonHDLatestNeural"
+    ],
+    "en": [
+     "en-US-Ava:DragonHDLatestNeural",
+     "en-US-Andrew:DragonHDLatestNeural"
+    ],
+    "es": [
+     "es-ES-Ximena:DragonHDLatestNeural",
+     "es-ES-Tristan:DragonHDLatestNeural"
+    ],
+    "fr": [
+     "fr-FR-Vivienne:DragonHDLatestNeural",
+     "fr-FR-Remy:DragonHDLatestNeural"
+    ],
+    "it": [
+     "it-IT-Isabella:DragonHDLatestNeural",
+     "it-IT-Alessio:DragonHDLatestNeural"
+    ],
+    "ja": [
+     "ja-JP-Nanami:DragonHDLatestNeural",
+     "ja-JP-Masaru:DragonHDLatestNeural"
+    ],
+    "ko": [
+     "ko-KR-SunHi:DragonHDLatestNeural",
+     "ko-KR-Hyunsu:DragonHDLatestNeural"
+    ],
+    "zh": [
+     "zh-CN-Xiaochen:DragonHDLatestNeural",
+     "zh-CN-Yunfan:DragonHDLatestNeural"
+    ]
+   },
+   "money": {
+    "daily_micro": 2800000,
+    "preview_daily_micro": 250000,
+    "preview_reserved_micro": 0,
+    "preview_spent_micro": 0,
+    "reserved_micro": 0,
+    "spent_micro": 406710,
+    "storage_bytes": 53687091200,
+    "stored_bytes": 5874574
+   },
+   "one_file": true,
+   "prices": {
+    "film": 500000
+   },
+   "tones": {
+    "en": [
+     "calm",
+     "warm",
+     "lively"
+    ]
+   },
+   "versions": [
+    {
+     "created_at": "2026-12-20T13:26:01+00:00",
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "files": [],
+     "kind": "voice",
+     "maximum_micro": 203860,
+     "notes": null,
+     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "reason": "services_changed",
+     "seconds": 10,
+     "settings": {
+      "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+      "units": {
+       "speech": 26,
+       "speech_hd": 70
+      },
+      "voice": {
+       "captions": false,
+       "languages": [
+        {
+         "billed": 36,
+         "language": "en",
+         "voice": "en-US-Ava:DragonHDLatestNeural"
+        },
+        {
+         "billed": 34,
+         "language": "fr",
+         "voice": "fr-FR-Vivienne:DragonHDLatestNeural"
+        },
+        {
+         "billed": 26,
+         "language": "ar",
+         "voice": "ar-EG-SalmaNeural"
+        }
+       ],
+       "scene_percent": 25,
+       "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d",
+       "together": true
+      }
+     },
+     "settings_digest": "c4d9de19558bb0a54ff286e159ce27aa8e25e73e12acc42ddcc8a38d164f59bb",
+     "state": "failed",
+     "version_id": "00000000-0000-0000-0000-000000001005"
+    },
+    {
+     "created_at": "2026-12-20T13:26:01+00:00",
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "files": [
+      {
+       "name": "voice-en.mp4",
+       "sha256": "0f013aabcf156ae42fc94cd5f2b29ea7ee3c6359ddb01d6c2a74637e56debf0b",
+       "size_bytes": 178162,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-en.vtt",
+       "sha256": "065082eb172150e6de2dc5c8b01c44ad7cb90ee98ce29510ba546a7dc14213e4",
+       "size_bytes": 59,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-en.srt",
+       "sha256": "7bf9d53d661cc59de034934baf084ad50fa0c5c2a694c72bd251015d41a2ff6a",
+       "size_bytes": 49,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-fr.mp4",
+       "sha256": "37fdc12d84741a417a97c6a11b19eee51153f0f2660b223bac3a642a8512d39f",
+       "size_bytes": 178374,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-fr.vtt",
+       "sha256": "c7ca3ac92146430f475efd32cb8025a41621e1559421257fd7a28e10b891ad6a",
+       "size_bytes": 60,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-fr.srt",
+       "sha256": "311139be743dc6260009cf44b225ddb9a3f25099a5e5d31542f227c7edaf5446",
+       "size_bytes": 54,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-de.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-de.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-de.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-it.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-it.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-it.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-uk.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-uk.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-uk.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-sv.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-sv.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-sv.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-ja.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-ja.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-ja.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-zh.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-zh.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-zh.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-ko.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-ko.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-ko.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-ar.mp4",
+       "sha256": "b67c5cb91398f55202aae4e7cc2a4eccf93e4274d79543ee41c1831c623d2ab3",
+       "size_bytes": 177948,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-ar.vtt",
+       "sha256": "3738a7ecf117e0a4c80e844d7d016eeae824db21a2f327ce53dd60294d46cabd",
+       "size_bytes": 59,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-ar.srt",
+       "sha256": "da703a34ba7e347f4dec7cb4061eb95e2dfc65d3cda6f9db771a44d5a71c6b52",
+       "size_bytes": 53,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-es.mp4",
+       "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+       "size_bytes": 177957,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-es.vtt",
+       "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+       "size_bytes": 42,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-es.srt",
+       "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+       "size_bytes": 36,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-all.mp4",
+       "sha256": "b71098b3acf4452ee47c9acc564dbd14218032dc7bc239f2259800d51460c8df",
+       "size_bytes": 1821830,
+       "type": "video/mp4"
+      }
+     ],
+     "kind": "voice",
+     "maximum_micro": 202280,
+     "notes": null,
+     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "reason": null,
+     "seconds": 10,
+     "settings": {
+      "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+      "units": {
+       "speech": 76
+      },
+      "voice": {
+       "captions": true,
+       "languages": [
+        {
+         "billed": 20,
+         "language": "en",
+         "voice": "en-US-JennyNeural"
+        },
+        {
+         "billed": 21,
+         "language": "fr",
+         "voice": "fr-FR-DeniseNeural"
+        },
+        {
+         "billed": 3,
+         "language": "de",
+         "voice": "de-DE-KatjaNeural"
+        },
+        {
+         "billed": 3,
+         "language": "it",
+         "voice": "it-IT-ElsaNeural"
+        },
+        {
+         "billed": 3,
+         "language": "uk",
+         "voice": "uk-UA-PolinaNeural"
+        },
+        {
+         "billed": 3,
+         "language": "sv",
+         "voice": "sv-SE-SofieNeural"
+        },
+        {
+         "billed": 3,
+         "language": "ja",
+         "voice": "ja-JP-NanamiNeural"
+        },
+        {
+         "billed": 3,
+         "language": "zh",
+         "voice": "zh-CN-XiaoxiaoNeural"
+        },
+        {
+         "billed": 3,
+         "language": "ko",
+         "voice": "ko-KR-SunHiNeural"
+        },
+        {
+         "billed": 11,
+         "language": "ar",
+         "voice": "ar-EG-SalmaNeural"
+        },
+        {
+         "billed": 3,
+         "language": "es",
+         "voice": "es-ES-ElviraNeural"
+        }
+       ],
+       "scene_percent": 25,
+       "script": "3569446a35bd35029e38c0300111d20c468dd705de7a8e5a5c15e60b99398f84",
+       "together": true
+      }
+     },
+     "settings_digest": "cb165d55eccf608e678407328441044c0255f07457f3723cfa486cfde6c5f8ef",
+     "state": "ready",
+     "version_id": "00000000-0000-0000-0000-000000001004"
+    },
+    {
+     "created_at": "2026-12-20T13:26:01+00:00",
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "files": [
+      {
+       "name": "voice-en.mp4",
+       "sha256": "068f758094369dde4f5dd6011494b8e7e6d3e31077895af133f44dd03148b4f6",
+       "size_bytes": 179110,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-en.vtt",
+       "sha256": "2824a5d3df3627e4b7942d23e0cd78f9ccb93218b84254a4565b33e4636fa3ed",
+       "size_bytes": 107,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-en.srt",
+       "sha256": "97e2279d00aa4b1bb4f58bd2b819dac182fc3311df9f6a97b533b9072e43f312",
+       "size_bytes": 99,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-fr.mp4",
+       "sha256": "4126ebcafcef33b04602047dc7f8acb69b27d1e113a82f844bd6322278a4867a",
+       "size_bytes": 178973,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-fr.vtt",
+       "sha256": "af0ef2c8f509ed3e26407f44781edf733222b47ffac86e68a05a128849fddb60",
+       "size_bytes": 105,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-fr.srt",
+       "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+       "size_bytes": 101,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-ar.mp4",
+       "sha256": "04079ddc55238e77f08d3bbacebeaa16e82e8694b4ea3f79ab3193d6e6b136fa",
+       "size_bytes": 178485,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-ar.vtt",
+       "sha256": "06b3ebdc1dd190ef7ebbca3e61ea9c57dff0acb7382a376ad62726f66655df2d",
+       "size_bytes": 118,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-ar.srt",
+       "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+       "size_bytes": 114,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-all.mp4",
+       "sha256": "a7c33e671e1df16d9d7b7a97fdfe072333196dfc04629b8cc176729ee988ab76",
+       "size_bytes": 510010,
+       "type": "video/mp4"
+      }
+     ],
+     "kind": "voice",
+     "maximum_micro": 208260,
+     "notes": null,
+     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "reason": null,
+     "seconds": 10,
+     "settings": {
+      "logo": {
+       "appearances": [
+        {
+         "black_from_ms": null,
+         "black_to_ms": null,
+         "end_ms": 2000,
+         "fade_in_ms": 0,
+         "fade_out_ms": 0,
+         "position": "bottom-right",
+         "start_ms": 0,
+         "width_percent": 20
+        }
+       ],
+       "height": 51,
+       "image": "bb07c2bac676f464f8159f6b4b1dcab587700e4809e557b6e52301e5e9452238",
+       "light": 255,
+       "width": 301
+      },
+      "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+      "units": {
+       "speech": 26,
+       "speech_hd": 170
+      },
+      "voice": {
+       "captions": true,
+       "languages": [
+        {
+         "billed": 136,
+         "language": "en",
+         "voice": "en-US-Ava:DragonHDLatestNeural"
+        },
+        {
+         "billed": 34,
+         "language": "fr",
+         "voice": "fr-FR-Vivienne:DragonHDLatestNeural"
+        },
+        {
+         "billed": 26,
+         "language": "ar",
+         "voice": "ar-EG-SalmaNeural"
+        }
+       ],
+       "scene_percent": 25,
+       "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d",
+       "together": true,
+       "tone": "calm"
+      }
+     },
+     "settings_digest": "a964f9ade19cd496c365945b229c40ab039abf7d01ac9087280126bb63229df6",
+     "state": "ready",
+     "version_id": "00000000-0000-0000-0000-000000001003"
+    },
+    {
+     "created_at": "2026-12-20T13:26:01+00:00",
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "files": [
+      {
+       "name": "voice-all.mp4",
+       "sha256": "ac1276a2738611e1a00c51a56dea2151ba3dbefe4566420debc78c529613c47a",
+       "size_bytes": 509450,
+       "type": "video/mp4"
+      }
+     ],
+     "kind": "one",
+     "maximum_micro": 200000,
+     "notes": null,
+     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "reason": null,
+     "seconds": 10,
+     "settings": {
+      "one": {
+       "captions": true,
+       "files": [
+        {
+         "name": "voice-en.mp4",
+         "sha256": "f4d63656ac84f70a5dac8b23e1c5c5f5ef3e2d68098f9a60b123cd44ee28fdba",
+         "size_bytes": 178550
+        },
+        {
+         "name": "voice-fr.mp4",
+         "sha256": "7757267157b586a45bd340d241140200f0cac5b7b4f58a1caaef92a6d245a20b",
+         "size_bytes": 178760
+        },
+        {
+         "name": "voice-ar.mp4",
+         "sha256": "ff7a0641f54caf895a3f34efbfa7900bc581ad82872b47973afc6345b69554ad",
+         "size_bytes": 178272
+        },
+        {
+         "name": "captions-en.srt",
+         "sha256": "a5e86019bcd9f207d5ac344edb5b9a0172bee86cd1eba87aa21d7a69bccd3422",
+         "size_bytes": 99
+        },
+        {
+         "name": "captions-fr.srt",
+         "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+         "size_bytes": 101
+        },
+        {
+         "name": "captions-ar.srt",
+         "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+         "size_bytes": 114
+        }
+       ],
+       "from": "00000000-0000-0000-0000-000000001001",
+       "languages": [
+        "en",
+        "fr",
+        "ar"
+       ]
+      }
+     },
+     "settings_digest": "a28cf03ecec45ec73cfce10c0399a6ab9d8e4cec90396663a4ad62bb093c4dab",
+     "state": "ready",
+     "version_id": "00000000-0000-0000-0000-000000001002"
+    },
+    {
+     "created_at": "2026-12-20T13:26:01+00:00",
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "files": [
+      {
+       "name": "voice-en.mp4",
+       "sha256": "f4d63656ac84f70a5dac8b23e1c5c5f5ef3e2d68098f9a60b123cd44ee28fdba",
+       "size_bytes": 178550,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-en.vtt",
+       "sha256": "f761f8234a16064b6fff08a4d68a0376cc8ac117e4aface0f3675b565a2682c1",
+       "size_bytes": 107,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-en.srt",
+       "sha256": "a5e86019bcd9f207d5ac344edb5b9a0172bee86cd1eba87aa21d7a69bccd3422",
+       "size_bytes": 99,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-fr.mp4",
+       "sha256": "7757267157b586a45bd340d241140200f0cac5b7b4f58a1caaef92a6d245a20b",
+       "size_bytes": 178760,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-fr.vtt",
+       "sha256": "af0ef2c8f509ed3e26407f44781edf733222b47ffac86e68a05a128849fddb60",
+       "size_bytes": 105,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-fr.srt",
+       "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+       "size_bytes": 101,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-ar.mp4",
+       "sha256": "ff7a0641f54caf895a3f34efbfa7900bc581ad82872b47973afc6345b69554ad",
+       "size_bytes": 178272,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-ar.vtt",
+       "sha256": "06b3ebdc1dd190ef7ebbca3e61ea9c57dff0acb7382a376ad62726f66655df2d",
+       "size_bytes": 118,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-ar.srt",
+       "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+       "size_bytes": 114,
+       "type": "application/x-subrip"
+      }
+     ],
+     "kind": "voice",
+     "maximum_micro": 202880,
+     "notes": null,
+     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "reason": null,
+     "seconds": 10,
+     "settings": {
+      "services": "c793e3b9bdb0937d5cb5064ae6ea7c2e97016fcde0b42507f254145172b4972b",
+      "units": {
+       "speech": 96
+      },
+      "voice": {
+       "captions": true,
+       "languages": [
+        {
+         "billed": 36,
+         "language": "en",
+         "voice": "en-US-JennyNeural"
+        },
+        {
+         "billed": 34,
+         "language": "fr",
+         "voice": "fr-FR-DeniseNeural"
+        },
+        {
+         "billed": 26,
+         "language": "ar",
+         "voice": "ar-EG-SalmaNeural"
+        }
+       ],
+       "scene_percent": 25,
+       "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
+      }
+     },
+     "settings_digest": "656113cde690f51d11c2da9083ccfc05b72763705829ae6e24f49da204419da9",
+     "state": "ready",
+     "version_id": "00000000-0000-0000-0000-000000001001"
+    }
+   ]
+  }
+ ],
+ "old": [
+  "lv-version-list",
+  "film-versions",
+  {
+   "as_of": "2026-12-20T13:26:01+00:00",
+   "money": {
+    "daily_micro": 2800000,
+    "preview_daily_micro": 250000,
+    "preview_reserved_micro": 0,
+    "preview_spent_micro": 0,
+    "reserved_micro": 0,
+    "spent_micro": 101440,
+    "storage_bytes": 53687091200,
+    "stored_bytes": 536733
+   },
+   "versions": [
+    {
+     "created_at": "2026-12-20T13:26:01+00:00",
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "files": [
+      {
+       "name": "voice-en.mp4",
+       "sha256": "f4d63656ac84f70a5dac8b23e1c5c5f5ef3e2d68098f9a60b123cd44ee28fdba",
+       "size_bytes": 178550,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-en.vtt",
+       "sha256": "f761f8234a16064b6fff08a4d68a0376cc8ac117e4aface0f3675b565a2682c1",
+       "size_bytes": 107,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-en.srt",
+       "sha256": "a5e86019bcd9f207d5ac344edb5b9a0172bee86cd1eba87aa21d7a69bccd3422",
+       "size_bytes": 99,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-fr.mp4",
+       "sha256": "7757267157b586a45bd340d241140200f0cac5b7b4f58a1caaef92a6d245a20b",
+       "size_bytes": 178760,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-fr.vtt",
+       "sha256": "af0ef2c8f509ed3e26407f44781edf733222b47ffac86e68a05a128849fddb60",
+       "size_bytes": 105,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-fr.srt",
+       "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+       "size_bytes": 101,
+       "type": "application/x-subrip"
+      },
+      {
+       "name": "voice-ar.mp4",
+       "sha256": "ff7a0641f54caf895a3f34efbfa7900bc581ad82872b47973afc6345b69554ad",
+       "size_bytes": 178272,
+       "type": "video/mp4"
+      },
+      {
+       "name": "captions-ar.vtt",
+       "sha256": "06b3ebdc1dd190ef7ebbca3e61ea9c57dff0acb7382a376ad62726f66655df2d",
+       "size_bytes": 118,
+       "type": "text/vtt"
+      },
+      {
+       "name": "captions-ar.srt",
+       "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+       "size_bytes": 114,
+       "type": "application/x-subrip"
+      }
+     ],
+     "kind": "voice",
+     "maximum_micro": 202880,
+     "notes": null,
+     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "reason": null,
+     "seconds": 10,
+     "settings": {
+      "services": "c793e3b9bdb0937d5cb5064ae6ea7c2e97016fcde0b42507f254145172b4972b",
+      "units": {
+       "speech": 96
+      },
+      "voice": {
+       "captions": true,
+       "languages": [
+        {
+         "billed": 36,
+         "language": "en",
+         "voice": "en-US-JennyNeural"
+        },
+        {
+         "billed": 34,
+         "language": "fr",
+         "voice": "fr-FR-DeniseNeural"
+        },
+        {
+         "billed": 26,
+         "language": "ar",
+         "voice": "ar-EG-SalmaNeural"
+        }
+       ],
+       "scene_percent": 25,
+       "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
+      }
+     },
+     "settings_digest": "656113cde690f51d11c2da9083ccfc05b72763705829ae6e24f49da204419da9",
+     "state": "ready",
+     "version_id": "00000000-0000-0000-0000-000000001001"
+    }
+   ]
+  }
+ ],
+ "services": [
+  "lv-services",
+  "film-services",
+  {
+   "as_of": "2026-12-20T13:26:01+00:00",
+   "failed": [
+    {
+     "ended_at": "2026-12-20T13:26:01+00:00",
+     "kind": "voice",
+     "reason": "services_changed",
+     "version_id": "00000000-0000-0000-0000-000000001005"
+    }
+   ],
+   "money": {
+    "daily_micro": 2800000,
+    "preview_daily_micro": 250000,
+    "preview_reserved_micro": 0,
+    "preview_spent_micro": 0,
+    "reserved_micro": 0,
+    "spent_micro": 406710,
+    "storage_bytes": 53687091200,
+    "stored_bytes": 5874574
+   },
+   "running": 0,
+   "running_until": null,
+   "runs_today": 4,
+   "stopped": false,
+   "stopped_at": null,
+   "waiting": 0
+  }
+ ],
+ "version 1": [
+  "lv-version-read",
+  "film-versions/00000000-0000-0000-0000-000000001001",
+  {
+   "created_at": "2026-12-20T13:26:01+00:00",
+   "ended_at": "2026-12-20T13:26:01+00:00",
+   "files": [
+    {
+     "name": "voice-en.mp4",
+     "sha256": "f4d63656ac84f70a5dac8b23e1c5c5f5ef3e2d68098f9a60b123cd44ee28fdba",
+     "size_bytes": 178550,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-en.vtt",
+     "sha256": "f761f8234a16064b6fff08a4d68a0376cc8ac117e4aface0f3675b565a2682c1",
+     "size_bytes": 107,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-en.srt",
+     "sha256": "a5e86019bcd9f207d5ac344edb5b9a0172bee86cd1eba87aa21d7a69bccd3422",
+     "size_bytes": 99,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-fr.mp4",
+     "sha256": "7757267157b586a45bd340d241140200f0cac5b7b4f58a1caaef92a6d245a20b",
+     "size_bytes": 178760,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-fr.vtt",
+     "sha256": "af0ef2c8f509ed3e26407f44781edf733222b47ffac86e68a05a128849fddb60",
+     "size_bytes": 105,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-fr.srt",
+     "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+     "size_bytes": 101,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-ar.mp4",
+     "sha256": "ff7a0641f54caf895a3f34efbfa7900bc581ad82872b47973afc6345b69554ad",
+     "size_bytes": 178272,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-ar.vtt",
+     "sha256": "06b3ebdc1dd190ef7ebbca3e61ea9c57dff0acb7382a376ad62726f66655df2d",
+     "size_bytes": 118,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-ar.srt",
+     "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+     "size_bytes": 114,
+     "type": "application/x-subrip"
+    }
+   ],
+   "kind": "voice",
+   "maximum_micro": 202880,
+   "notes": null,
+   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "reason": null,
+   "seconds": 10,
+   "settings": {
+    "services": "c793e3b9bdb0937d5cb5064ae6ea7c2e97016fcde0b42507f254145172b4972b",
+    "units": {
+     "speech": 96
+    },
+    "voice": {
+     "captions": true,
+     "languages": [
+      {
+       "billed": 36,
+       "language": "en",
+       "voice": "en-US-JennyNeural"
+      },
+      {
+       "billed": 34,
+       "language": "fr",
+       "voice": "fr-FR-DeniseNeural"
+      },
+      {
+       "billed": 26,
+       "language": "ar",
+       "voice": "ar-EG-SalmaNeural"
+      }
+     ],
+     "scene_percent": 25,
+     "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
+    }
+   },
+   "settings_digest": "656113cde690f51d11c2da9083ccfc05b72763705829ae6e24f49da204419da9",
+   "state": "ready",
+   "version_id": "00000000-0000-0000-0000-000000001001"
+  }
+ ],
+ "version 2": [
+  "lv-version-read",
+  "film-versions/00000000-0000-0000-0000-000000001002",
+  {
+   "created_at": "2026-12-20T13:26:01+00:00",
+   "ended_at": "2026-12-20T13:26:01+00:00",
+   "files": [
+    {
+     "name": "voice-all.mp4",
+     "sha256": "ac1276a2738611e1a00c51a56dea2151ba3dbefe4566420debc78c529613c47a",
+     "size_bytes": 509450,
+     "type": "video/mp4"
+    }
+   ],
+   "kind": "one",
+   "maximum_micro": 200000,
+   "notes": null,
+   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "reason": null,
+   "seconds": 10,
+   "settings": {
+    "one": {
+     "captions": true,
+     "files": [
+      {
+       "name": "voice-en.mp4",
+       "sha256": "f4d63656ac84f70a5dac8b23e1c5c5f5ef3e2d68098f9a60b123cd44ee28fdba",
+       "size_bytes": 178550
+      },
+      {
+       "name": "voice-fr.mp4",
+       "sha256": "7757267157b586a45bd340d241140200f0cac5b7b4f58a1caaef92a6d245a20b",
+       "size_bytes": 178760
+      },
+      {
+       "name": "voice-ar.mp4",
+       "sha256": "ff7a0641f54caf895a3f34efbfa7900bc581ad82872b47973afc6345b69554ad",
+       "size_bytes": 178272
+      },
+      {
+       "name": "captions-en.srt",
+       "sha256": "a5e86019bcd9f207d5ac344edb5b9a0172bee86cd1eba87aa21d7a69bccd3422",
+       "size_bytes": 99
+      },
+      {
+       "name": "captions-fr.srt",
+       "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+       "size_bytes": 101
+      },
+      {
+       "name": "captions-ar.srt",
+       "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+       "size_bytes": 114
+      }
+     ],
+     "from": "00000000-0000-0000-0000-000000001001",
+     "languages": [
+      "en",
+      "fr",
+      "ar"
+     ]
+    }
+   },
+   "settings_digest": "a28cf03ecec45ec73cfce10c0399a6ab9d8e4cec90396663a4ad62bb093c4dab",
+   "state": "ready",
+   "version_id": "00000000-0000-0000-0000-000000001002"
+  }
+ ],
+ "version 3": [
+  "lv-version-read",
+  "film-versions/00000000-0000-0000-0000-000000001003",
+  {
+   "created_at": "2026-12-20T13:26:01+00:00",
+   "ended_at": "2026-12-20T13:26:01+00:00",
+   "files": [
+    {
+     "name": "voice-en.mp4",
+     "sha256": "068f758094369dde4f5dd6011494b8e7e6d3e31077895af133f44dd03148b4f6",
+     "size_bytes": 179110,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-en.vtt",
+     "sha256": "2824a5d3df3627e4b7942d23e0cd78f9ccb93218b84254a4565b33e4636fa3ed",
+     "size_bytes": 107,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-en.srt",
+     "sha256": "97e2279d00aa4b1bb4f58bd2b819dac182fc3311df9f6a97b533b9072e43f312",
+     "size_bytes": 99,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-fr.mp4",
+     "sha256": "4126ebcafcef33b04602047dc7f8acb69b27d1e113a82f844bd6322278a4867a",
+     "size_bytes": 178973,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-fr.vtt",
+     "sha256": "af0ef2c8f509ed3e26407f44781edf733222b47ffac86e68a05a128849fddb60",
+     "size_bytes": 105,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-fr.srt",
+     "sha256": "241bf2ef11af482e503bce3139af3df839853789b1d13fe88030b8bced560791",
+     "size_bytes": 101,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-ar.mp4",
+     "sha256": "04079ddc55238e77f08d3bbacebeaa16e82e8694b4ea3f79ab3193d6e6b136fa",
+     "size_bytes": 178485,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-ar.vtt",
+     "sha256": "06b3ebdc1dd190ef7ebbca3e61ea9c57dff0acb7382a376ad62726f66655df2d",
+     "size_bytes": 118,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-ar.srt",
+     "sha256": "697907d62cd8427da453dd20b5e533a7a69dbf7c24de24e45c5d10cd2bd64288",
+     "size_bytes": 114,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-all.mp4",
+     "sha256": "a7c33e671e1df16d9d7b7a97fdfe072333196dfc04629b8cc176729ee988ab76",
+     "size_bytes": 510010,
+     "type": "video/mp4"
+    }
+   ],
+   "kind": "voice",
+   "maximum_micro": 208260,
+   "notes": null,
+   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "reason": null,
+   "seconds": 10,
+   "settings": {
+    "logo": {
+     "appearances": [
+      {
+       "black_from_ms": null,
+       "black_to_ms": null,
+       "end_ms": 2000,
+       "fade_in_ms": 0,
+       "fade_out_ms": 0,
+       "position": "bottom-right",
+       "start_ms": 0,
+       "width_percent": 20
+      }
+     ],
+     "height": 51,
+     "image": "bb07c2bac676f464f8159f6b4b1dcab587700e4809e557b6e52301e5e9452238",
+     "light": 255,
+     "width": 301
+    },
+    "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+    "units": {
+     "speech": 26,
+     "speech_hd": 170
+    },
+    "voice": {
+     "captions": true,
+     "languages": [
+      {
+       "billed": 136,
+       "language": "en",
+       "voice": "en-US-Ava:DragonHDLatestNeural"
+      },
+      {
+       "billed": 34,
+       "language": "fr",
+       "voice": "fr-FR-Vivienne:DragonHDLatestNeural"
+      },
+      {
+       "billed": 26,
+       "language": "ar",
+       "voice": "ar-EG-SalmaNeural"
+      }
+     ],
+     "scene_percent": 25,
+     "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d",
+     "together": true,
+     "tone": "calm"
+    }
+   },
+   "settings_digest": "a964f9ade19cd496c365945b229c40ab039abf7d01ac9087280126bb63229df6",
+   "state": "ready",
+   "version_id": "00000000-0000-0000-0000-000000001003"
+  }
+ ],
+ "version 4": [
+  "lv-version-read",
+  "film-versions/00000000-0000-0000-0000-000000001004",
+  {
+   "created_at": "2026-12-20T13:26:01+00:00",
+   "ended_at": "2026-12-20T13:26:01+00:00",
+   "files": [
+    {
+     "name": "voice-en.mp4",
+     "sha256": "0f013aabcf156ae42fc94cd5f2b29ea7ee3c6359ddb01d6c2a74637e56debf0b",
+     "size_bytes": 178162,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-en.vtt",
+     "sha256": "065082eb172150e6de2dc5c8b01c44ad7cb90ee98ce29510ba546a7dc14213e4",
+     "size_bytes": 59,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-en.srt",
+     "sha256": "7bf9d53d661cc59de034934baf084ad50fa0c5c2a694c72bd251015d41a2ff6a",
+     "size_bytes": 49,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-fr.mp4",
+     "sha256": "37fdc12d84741a417a97c6a11b19eee51153f0f2660b223bac3a642a8512d39f",
+     "size_bytes": 178374,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-fr.vtt",
+     "sha256": "c7ca3ac92146430f475efd32cb8025a41621e1559421257fd7a28e10b891ad6a",
+     "size_bytes": 60,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-fr.srt",
+     "sha256": "311139be743dc6260009cf44b225ddb9a3f25099a5e5d31542f227c7edaf5446",
+     "size_bytes": 54,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-de.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-de.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-de.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-it.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-it.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-it.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-uk.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-uk.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-uk.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-sv.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-sv.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-sv.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-ja.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-ja.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-ja.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-zh.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-zh.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-zh.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-ko.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-ko.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-ko.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-ar.mp4",
+     "sha256": "b67c5cb91398f55202aae4e7cc2a4eccf93e4274d79543ee41c1831c623d2ab3",
+     "size_bytes": 177948,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-ar.vtt",
+     "sha256": "3738a7ecf117e0a4c80e844d7d016eeae824db21a2f327ce53dd60294d46cabd",
+     "size_bytes": 59,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-ar.srt",
+     "sha256": "da703a34ba7e347f4dec7cb4061eb95e2dfc65d3cda6f9db771a44d5a71c6b52",
+     "size_bytes": 53,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-es.mp4",
+     "sha256": "bc272acc35b6fce1b7dcc22724de01e244eb21bab5fb8c9403b98c5f1df099a3",
+     "size_bytes": 177957,
+     "type": "video/mp4"
+    },
+    {
+     "name": "captions-es.vtt",
+     "sha256": "7d90c70ab9bd4b52b159221202a63a14dc646626be1101b8c8c1a1f776dc2472",
+     "size_bytes": 42,
+     "type": "text/vtt"
+    },
+    {
+     "name": "captions-es.srt",
+     "sha256": "fa52c14822f976dbb13cbd43fb11f4edc025f857f773b26c867e883d2524a5ea",
+     "size_bytes": 36,
+     "type": "application/x-subrip"
+    },
+    {
+     "name": "voice-all.mp4",
+     "sha256": "b71098b3acf4452ee47c9acc564dbd14218032dc7bc239f2259800d51460c8df",
+     "size_bytes": 1821830,
+     "type": "video/mp4"
+    }
+   ],
+   "kind": "voice",
+   "maximum_micro": 202280,
+   "notes": null,
+   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "reason": null,
+   "seconds": 10,
+   "settings": {
+    "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+    "units": {
+     "speech": 76
+    },
+    "voice": {
+     "captions": true,
+     "languages": [
+      {
+       "billed": 20,
+       "language": "en",
+       "voice": "en-US-JennyNeural"
+      },
+      {
+       "billed": 21,
+       "language": "fr",
+       "voice": "fr-FR-DeniseNeural"
+      },
+      {
+       "billed": 3,
+       "language": "de",
+       "voice": "de-DE-KatjaNeural"
+      },
+      {
+       "billed": 3,
+       "language": "it",
+       "voice": "it-IT-ElsaNeural"
+      },
+      {
+       "billed": 3,
+       "language": "uk",
+       "voice": "uk-UA-PolinaNeural"
+      },
+      {
+       "billed": 3,
+       "language": "sv",
+       "voice": "sv-SE-SofieNeural"
+      },
+      {
+       "billed": 3,
+       "language": "ja",
+       "voice": "ja-JP-NanamiNeural"
+      },
+      {
+       "billed": 3,
+       "language": "zh",
+       "voice": "zh-CN-XiaoxiaoNeural"
+      },
+      {
+       "billed": 3,
+       "language": "ko",
+       "voice": "ko-KR-SunHiNeural"
+      },
+      {
+       "billed": 11,
+       "language": "ar",
+       "voice": "ar-EG-SalmaNeural"
+      },
+      {
+       "billed": 3,
+       "language": "es",
+       "voice": "es-ES-ElviraNeural"
+      }
+     ],
+     "scene_percent": 25,
+     "script": "3569446a35bd35029e38c0300111d20c468dd705de7a8e5a5c15e60b99398f84",
+     "together": true
+    }
+   },
+   "settings_digest": "cb165d55eccf608e678407328441044c0255f07457f3723cfa486cfde6c5f8ef",
+   "state": "ready",
+   "version_id": "00000000-0000-0000-0000-000000001004"
+  }
+ ],
+ "version 5": [
+  "lv-version-read",
+  "film-versions/00000000-0000-0000-0000-000000001005",
+  {
+   "created_at": "2026-12-20T13:26:01+00:00",
+   "ended_at": "2026-12-20T13:26:01+00:00",
+   "files": [],
+   "kind": "voice",
+   "maximum_micro": 203860,
+   "notes": null,
+   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "reason": "services_changed",
+   "seconds": 10,
+   "settings": {
+    "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+    "units": {
+     "speech": 26,
+     "speech_hd": 70
+    },
+    "voice": {
+     "captions": false,
+     "languages": [
+      {
+       "billed": 36,
+       "language": "en",
+       "voice": "en-US-Ava:DragonHDLatestNeural"
+      },
+      {
+       "billed": 34,
+       "language": "fr",
+       "voice": "fr-FR-Vivienne:DragonHDLatestNeural"
+      },
+      {
+       "billed": 26,
+       "language": "ar",
+       "voice": "ar-EG-SalmaNeural"
+      }
+     ],
+     "scene_percent": 25,
+     "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d",
+     "together": true
+    }
+   },
+   "settings_digest": "c4d9de19558bb0a54ff286e159ce27aa8e25e73e12acc42ddcc8a38d164f59bb",
+   "state": "failed",
+   "version_id": "00000000-0000-0000-0000-000000001005"
+  }
+ ]
+}

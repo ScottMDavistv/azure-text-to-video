@@ -32,13 +32,19 @@ const tooLongOk = r => Object.hasOwn(LANGUAGES, r?.language) && whole(r.count) &
 /** One language: how many lines do not fit, and the first twenty. */
 export const readTooLong = r => ({ language: r.language, count: r.count, lines: r.lines.map(x => ({ line: x.line, overMs: x.over_ms })) })
 
+/** 5.5: the one file made there from a finished voice-over: which one, and its languages in order. This Studio only reads it. */
+const oneOk = d => UUID.test(d?.from ?? '') && Array.isArray(d.languages) && d.languages.length > 0 && d.languages.every(c => Object.hasOwn(LANGUAGES, c)) && typeof d.captions === 'boolean'
+/** A voice-over that this Studio could ask for itself: today's voices, no tone. Only such a one can be kept under a new logo. */
+export const ownVoice = v => !!v.voice && v.voice.tone === undefined && v.voice.languages.every(r => VOICES[r.language]?.includes(r.voice))
+
 export function readVersion(v) {
-  if (!v || !UUID.test(v.version_id ?? '') || !UUID.test(v.quote_id ?? '') || !['film', 'stills', 'voice', 'words'].includes(v.kind) || !whole(v.seconds) ||
+  if (!v || !UUID.test(v.version_id ?? '') || !UUID.test(v.quote_id ?? '') || !['film', 'stills', 'voice', 'words', 'one'].includes(v.kind) || (v.kind === 'one') !== oneOk(v.settings?.one) || !whole(v.seconds) ||
       !['intent', 'approved', 'expired', 'ready', 'failed'].includes(v.state) || !(v.reason === null || /^[a-z_]{2,40}$/.test(v.reason)) || !time(v.created_at) ||
       !(v.ended_at === null || time(v.ended_at)) || !whole(v.maximum_micro) || !v.settings || typeof v.settings !== 'object' || !Array.isArray(v.files) ||
       !v.files.every(f => text(f?.name) && whole(f.size_bytes))) refuse()
   return { id: v.version_id, video: v.quote_id, kind: v.kind, seconds: v.seconds, state: v.state, reason: v.reason, createdAt: v.created_at, endedAt: v.ended_at,
     maxMicro: v.maximum_micro, logo: v.settings.logo ?? null, voice: v.settings.voice ?? null, words: v.settings.words ?? null,
+    one: v.settings.one ? { from: v.settings.one.from, languages: v.settings.one.languages } : null,
     tooLong: Array.isArray(v.notes?.lines) ? v.notes.lines.filter(tooLongOk).map(readTooLong) : [], cuts: v.notes?.cuts ?? [], hardToSee: v.notes?.hard_to_see ?? [], files: v.files.map(f => f.name) }
 }
 
@@ -93,6 +99,22 @@ export function readOldPrompts(d, projectId, quoteId) {
 
 // ---- words for people
 const REASON_TEXT = Object.freeze({
+  // 5.5: only what an approval made there can have ended with
+  content_held: 'The content check holds this video back, so nothing can be made from it.',
+  content_not_checked: 'This video has not passed the content check yet. Open it on the Watch page to see where the check is.',
+  override_off: 'Releasing a held-back item is not turned on.',
+  override_not_allowed: 'This cannot be released. Give a reason of 3 to 300 characters. What is rated high, sexual content from medium, and what could not be checked can never be released.',
+  sign_in_again: 'Sign in again with your second factor, then press the button within five minutes.',
+  viewing_over: 'The private viewing is over. Start it again.',
+  one_file_too_large: 'One file with all these languages would be larger than 500 MB, so it could not be downloaded. Choose fewer languages.',
+  one_file_there: 'This voice-over already has its file with all languages.',
+  too_much_for_one_run: 'This is more than one run can finish. Nothing was made or charged. Choose fewer languages or shorten the script.',
+  version_missing: 'This voice-over was not found. Open the page again.',
+  file_missing: 'A file of this voice-over is missing, so nothing was made from it.',
+  content_refused: 'The content check did not allow the script after it was translated back into English. Nothing was spoken. Change the line, or leave out this language.',
+  content_unchecked: 'The script could not be checked, so nothing was spoken. Try again later.',
+  safety_unavailable: 'The content check is not available, so nothing was spoken. Try again later.',
+  safety_limit_reached: 'Today’s limit for content checks is used up. It starts again at midnight UTC.',
   services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',
   daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
@@ -153,6 +175,7 @@ export const showClock = (ms, seconds) => ms === seconds * 1000 ? 'End' : clock(
 
 const list = words => words.length < 2 ? words.join('') : words.slice(0, -1).join(', ') + ' and ' + words.at(-1)
 export function versionTitle(v) {
+  if (v.one) return 'One file with ' + list(v.one.languages.map(c => LANGUAGES[c]))
   const spoken = v.voice ? list(v.voice.languages.map(r => LANGUAGES[r.language])) + ' voice-over' : ''
   return 'With ' + list([spoken, v.logo ? 'logo' : ''].filter(Boolean))
 }

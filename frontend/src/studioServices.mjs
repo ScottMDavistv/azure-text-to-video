@@ -6,7 +6,7 @@ import { dayTime, reasonText } from './filmVersions.mjs'
 const dollars = micro => '$' + (micro / 1e6).toFixed(2)
 const count = (n, one, many) => n + ' ' + (n === 1 ? one : many)
 const UNFINISHED = ['prepared', 'unconfirmed', 'rendering', 'finishing']
-const KIND = { film: 'A logo', voice: 'A voice-over', stills: 'A test picture', words: 'A translation or suggestion' }
+const KIND = { film: 'A logo', voice: 'A voice-over', stills: 'A test picture', words: 'A translation or suggestion', one: 'A file with all languages' }
 
 export function readServices(d, money) {
   const whole = v => Number.isInteger(v) && v >= 0, time = v => typeof v === 'string' && Number.isFinite(Date.parse(v))

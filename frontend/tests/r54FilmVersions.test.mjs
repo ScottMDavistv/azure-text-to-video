@@ -376,3 +376,16 @@ test('Studio sends exactly the approved settings and reads a refusal’s line, n
   await assert.rejects(films.uploadLogo({ type: 'image/svg+xml', size: 5 }))
   assert.equal(sent.length, 3)
 })
+
+test('the way back from 5.5: every version that its real code wrote is read, and none of it is asked for again', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const all = JSON.parse(await readFile(new URL('../../gateway/tests/fixtures/r55-versions.json', import.meta.url), 'utf8'))
+  const as = name => { const { versions, money, as_of } = all[name][2]; return f.readVersionList({ versions, money, as_of }) }          // as this gateway gives it
+  assert.equal(as('old').versions.length, 1)
+  const list = as('mixed').versions, n = k => list.find(v => v.id.endsWith(String(k)))
+  assert.equal(list.length, 5)
+  assert.equal(f.versionTitle(n(2)), 'One file with English, French and Arabic')
+  assert.deepEqual([n(2).one.from, n(4).files.includes('voice-all.mp4')], [n(1).id, true])
+  assert.deepEqual([1, 3, 4].map(k => f.ownVoice(n(k))), [true, false, true])          // another voice or tone is not kept under a new logo by itself
+  assert.throws(() => f.readVersion({ ...all['version 1'][2], kind: 'one' }))
+})
