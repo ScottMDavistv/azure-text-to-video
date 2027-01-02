@@ -92,7 +92,7 @@ def test_the_approval_of_another_change_changes_nothing(v):
 def test_a_way_back_that_never_arrives_is_said_and_not_repeated(v):
     key = sha(v)
     v.fault("--method patch", "refuse", error="ERROR: (Conflict)")
-    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 2 and "it did not happen" in v.said and v.every() == 60 and sum("--method patch" in c[1] for c in v.load()["calls"]) == 1 and "another attempt needs a new approval" in v.said.lower()
+    assert v.go("-Back", "-Approved", key, "-NobodyElse") == 2 and "What counts is its own log" in v.said and v.every() == 60 and sum("--method patch" in c[1] for c in v.load()["calls"]) == 1 and "another attempt needs a new approval" in v.said.lower()
 
 
 # ------------------------------------------------------------------ review V12, round 3, HIGH 2: one approval, one attempt
