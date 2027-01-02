@@ -324,7 +324,10 @@ def verdict(looks, now):
                 early += [x] if _at(x["at"]) <= _at(x["seen"]) <= _at(x["proven"]) <= first else []
             except ODD:
                 continue
-        gone = {r.get("name") for x in early for r in _listed(x) if r.get("status") == "Failed" and r.get("over") is True}
+        gone = {n for n, (_, _, r) in _readable(early, []).items() if r.get("status") == "Failed" and r.get("over") is True}      # the newest word before that day
+        # the same for a failed run that the looks used above still show: that it was over before that day is there only a limit, so it needs the same proof
+        begun = _readable(used, [])
+        names -= {m["name"] for m in most if begun[m["name"]][1] is None and _at(m["end"]) <= first and m["name"] not in gone}
         names |= {n for n, (_, end, r) in _readable(mine, []).items() if (end <= first if end is not None else n in gone and r.get("status") == "Failed" and r.get("over") is True)}
         unseen = sorted({g for x in near for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
         if unseen:

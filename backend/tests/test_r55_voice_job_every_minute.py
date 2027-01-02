@@ -687,3 +687,30 @@ def test_the_proof_that_a_failed_run_is_over_must_also_come_before_the_judged_da
     assert got["verdict"] == ("OK" if good else "HOLD") and any("in the lasting log and in no list" in w for w in got["why"]) is not good, got
     del looks[0]["proven"]                                                                 # a look that does not say when its proof came
     assert vs.verdict(looks, END)["verdict"] == "HOLD"
+
+
+@pytest.mark.parametrize("proven,later,good", [(1, None, True), (0, None, True), (-5, None, False), (None, None, False), (-5, 10, False), (-5, 5, False)])
+def test_the_last_look_before_the_judged_day_needs_the_same_proof_as_an_older_one(proven, later, good):
+    """A fresh reviewer, round 8: with looks 30 minutes apart, the look that crosses the border is the last one before it, and the limit answered for it."""
+    first = END - vs.DAY
+    ago = lambda m: (first - timedelta(minutes=m)).isoformat()  # noqa: E731
+    failed = {"name": "failed", "status": "Failed", "start": ago(80), "end": None, "over": True}
+    looks = [look(first - timedelta(minutes=3), [failed, EARLY], logged=[], seen=ago(1), proven=None if proven is None else ago(proven))]
+    if proven is None:
+        del looks[0]["proven"]
+    if later:                                                                              # shown as over again, or still not over, inside the day
+        looks.append(look(first + timedelta(hours=later), [failed if later == 10 else {**failed, "over": False}, EARLY], logged=[]))
+    looks += [look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])]
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == ("OK" if good else "HOLD") and any("in the lasting log and in no list" in w for w in got["why"]) is not good, got
+
+
+def test_an_early_proof_ends_when_a_later_look_contradicts_it():
+    first = END - vs.DAY
+    ago = lambda m: (first - timedelta(minutes=m)).isoformat()  # noqa: E731
+    failed = {"name": "failed", "status": "Failed", "start": ago(300), "end": None, "over": True}
+    looks = [look(first - timedelta(minutes=200), [failed, EARLY], logged=[]), look(first - timedelta(minutes=100), [{**failed, "status": "Running", "over": False}, EARLY], logged=[]),
+             look(first - timedelta(minutes=4), [failed, EARLY], logged=[], seen=ago(3), proven=ago(-5)), look(first - timedelta(minutes=2), [EARLY], logged=[]),
+             look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])]
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == "HOLD" and any("in the lasting log and in no list" in w for w in got["why"]), got
