@@ -12,7 +12,8 @@ Release 5.5: the rollout. What it does is only in the sealed plan; how it does i
 -Settle before Resume: after every good end and after every stop (finds out what became of everything, waits until Azure's logs had their
 time, and finishes the evidence; changes nothing). Without it the next plan cannot be sealed:
       ... -Settle -Continue <hash of the last checkpoint> -NobodyElse
-After a good end it also works later, after a Resume. After a stop it does not: then everything must still be as the stop left it.
+After a good end it also works later, after a Resume. After a stop, run it before Resume, and start or change nothing in Azure before it. If Resume was
+pressed all the same, both Stops must be set again, and every part must be as the stop left it.
 -NobodyElse is ADMIN's word: while this runs he is the only operator. Nobody, he included, presses Resume, Start or Stop, starts another
 script or deployment, or changes anything in Azure. Two scripts of this release never run at once on this computer.
 A change that never arrived is never sent a second time. What is left then needs a new plan, sealed from a new look.

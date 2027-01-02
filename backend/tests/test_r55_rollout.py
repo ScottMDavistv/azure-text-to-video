@@ -1401,7 +1401,7 @@ def test_round_6_settle_after_a_stop_asks_for_both_stops_and_every_part_but_not_
     """ADMIN pressed Resume after the stop, and then both Stops again."""
     w.edit(lambda x: x.update(health="Unhealthy"))
     assert w.run() == 2 and w.receipt["counts"] is True, w.said
-    assert f"Do not press Resume yet. First:  -Settle -Continue {w.receipt['last_checkpoint']}" in w.said
+    assert f"Do not press Resume yet, and start or change nothing in Azure. First:  -Settle -Continue {w.receipt['last_checkpoint']}" in w.said
     w.edit(then)
     changes = w.changes
     if why:

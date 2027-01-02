@@ -197,6 +197,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
         job = start.get("voice")
     for name in values:
         _need(re.fullmatch(r"[A-Z0-9_]+", name) and not SECRET.search(name), f"{name} does not belong into a plan")
+    for q, check in plan["probes"].items():                     # the one number that the ledger raises by itself; anything else that moves is a change
+        _need(check.get("moves", []) in ([], ["collectorEpoch"] if q == plan["ledger_probe"] else []), f"the check {q} lets something move that must stay as it was")
     for name, form in plan.get("forms", {}).items():
         _need(re.fullmatch(form, str(values.get(name, ""))), f"{name} does not have its form")
     steps = {s["id"] for g in plan["stages"] for s in g["steps"]}

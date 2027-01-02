@@ -345,3 +345,16 @@ def test_only_the_ledgers_own_epoch_may_move_and_every_plan_says_so():
             seen += name == "ledger"
             assert name != "ledger" or {"collectorEpoch", "stopVersion", "postedNano"} <= set(q["keep"]), f.name
     assert seen >= 16
+
+
+@pytest.mark.parametrize("check,moves,good", [("ledger", ["collectorEpoch"], True), ("ledger", [], True), ("ledger", ["stopVersion"], False), ("ledger", ["collectorEpoch", "postedNano"], False), ("services", ["stops"], False),
+                                              ("services", ["collectorEpoch"], False)])
+def test_only_the_ledgers_own_epoch_may_move_in_a_sealed_plan(check, moves, good):
+    """A fresh reviewer, V14 round 6: nothing but ADMIN's eyes kept another number out of it."""
+    plan = json.loads((ROOT / "deploy/r55/plans/3-saved-clips.json").read_text())
+    plan["probes"][check]["moves"] = moves
+    if good:
+        assert sealed(plan, values(plan))["probes"][check]["moves"] == moves
+    else:
+        with pytest.raises(sp.NotWhole, match=f"the check {check} lets something move"):
+            sealed(plan, values(plan))
