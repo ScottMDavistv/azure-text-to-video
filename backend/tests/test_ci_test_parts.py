@@ -29,6 +29,13 @@ def test_a_new_file_finds_its_part_without_anybody_naming_it():
     assert sum(f.endswith("test_zz_new.py") for p in ci.whole(every) for f in p) == 1 and ci.by_test(every)[-1].endswith("deeper/test_new_rollout.py")
 
 
+def test_a_file_that_uses_the_rehearsals_is_divided_whatever_its_name_is():
+    """The plans of R246 came with long rehearsals in a file without "rollout" in its name; one part took nine minutes for it."""
+    for f in ci.files():
+        if re.search(r"^(from|import) test_r55_rollout\b", (ROOT / f).read_text(encoding="utf-8"), re.M):
+            assert f in ci.by_test(ci.files()), f
+
+
 def test_no_part_has_much_more_to_do_than_another():
     load = [sum(ci.SECONDS.get(Path(f).name, ci.UNKNOWN) for f in p) for p in ci.whole(ci.files())]
     assert max(load) <= 1.25 * sum(load) / len(load)
