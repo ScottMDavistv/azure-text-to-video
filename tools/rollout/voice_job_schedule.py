@@ -314,10 +314,17 @@ def verdict(looks, now):
         # only a run that was read whole and is counted above answers a name in the log: not one of an older look, or of a look at another job
         names = {n for n, (begin, end, r) in _readable([x for x in used if x["job"].lower() == newest["job"].lower()], []).items() if any(n == m["name"] for m in most)}
         # the log of a look reaches 26 hours back, so the oldest one names runs from before the 24 hours that are judged, and Azure's list no longer
-        # has them. An older look at this job answers such a name only if it read the whole run and proves that it was over before those 24 hours
+        # has them. An older look at this job answers such a name only if it read the whole run and proves that it was over before those 24 hours: by
+        # the run's own end; for a failed run, which has none, by a list read before those 24 hours that already showed it as over (never by a limit)
         mine = [x for x in looks if isinstance(x, dict) and not _ahead(x, now) and str(x.get("job")).lower() == newest["job"].lower()]
-        names |= {n for n, (begin, end, r) in _readable(mine, []).items()
-                  if (end if end is not None else begin + timedelta(seconds=RUN_SECONDS) if r.get("status") == "Failed" and r.get("over") is True else now) <= first}
+        early = []
+        for x in mine:
+            try:
+                early += [x] if _at(x["at"]) <= _at(x["seen"]) <= first else []
+            except ODD:
+                continue
+        gone = {r.get("name") for x in early for r in _listed(x) if r.get("status") == "Failed" and r.get("over") is True}
+        names |= {n for n, (_, end, r) in _readable(mine, []).items() if (end <= first if end is not None else n in gone and r.get("status") == "Failed" and r.get("over") is True)}
         unseen = sorted({g for x in near for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
         if unseen:
             hold.append(f"{len(unseen)} runs are in the lasting log and in no list, the first {unseen[0]}")
