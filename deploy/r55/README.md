@@ -19,6 +19,7 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | `back/r246-record.json` | The way back when only plan 6 is in effect |
 | `back/r246.json` | The way back from the lasting Fal record (R246), when it was switched on. Never automatic |
 | `back/studio.json` | Takes Studio back to the prepared 5.4.4 after the first one-file video or HD voice. Never automatic. Plan 1 has to be finished first. Meanwhile Studio has no page for saved clips, their bin and the Fal keys |
+| `back/build_studio.ps1` | Builds the image for `back/studio.json`, with its own approval; installs nothing |
 | `voice_job.ps1` | Watches what the voice job really costs; the way back to every five minutes |
 | `checks/*.py` | Eight programs that only read. They run inside existing jobs and print one line |
 | `keys/` | Lane 3: the Fal keys |
@@ -26,7 +27,7 @@ Nothing here runs by itself. Every run needs ADMIN's approval of exactly the pla
 | `../../tools/rollout/rehearsal/` | The stand-in for Azure, and the comparison of old and new programs (`wire_compat.py`) |
 
 ## Before the first run
-1. Images are built, tested and imported; their receipt is reviewed.
+1. Images are built, tested and imported; their receipt is reviewed. Studio's way back is built on its own before plan 1: `back/build_studio.ps1`, with its own approval. Its receipt goes into the sealing of plan 1 and of `back/studio.json`: `--way-back <receipt>`. The first half of plan 1 alone (`--leave-out` for every step of the second) needs none.
 2. What makes something new or gives a right has its own script and approval. It is not part of a plan.
 3. Read, with approval: `read_start.ps1 -Plan plans\1-mp4.json -Subscription <id> -Out start-1.json`. It holds every part whole: settings, identity, profile, network, start rule, active revisions, visitors. Put images, addresses and the log workspace's ID into `values.json`, one file for each plan. No secret belongs there.
 4. `python tools/rollout/seal_plan.py deploy/r55/plans/1-mp4.json values.json 1-mp4.sealed.json --start start-1.json --receipts <receipt of 5.4.4-I1> [folder of every rollout of 5.5 so far, oldest first]`. Parts that stay off: `--leave-out <step>`. Sealing refuses if a new switch is already there, or if a step that is needed is not proven by its own receipt.
