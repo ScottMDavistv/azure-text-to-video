@@ -1272,7 +1272,7 @@ def test_h2_one_bad_row_counts_only_for_the_time_that_it_belongs_to(w):
         assert judged(w, "req", piece, [good(now - 3 * HOUR), row], begins) == ([("unusable", *piece)] if blocks else []), (piece, row)
 
 
-@pytest.mark.parametrize("hours", [100, 5])
+@pytest.mark.parametrize("hours", [80, 5])
 def test_h2_a_bad_row_of_the_last_day_does_not_open_an_old_piece(w, monkeypatch, hours):
     """The reviewer's case, with the whole run. The ordinary read of the last hours is open, as it has to be."""
     started(w)
