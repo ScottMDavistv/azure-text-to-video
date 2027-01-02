@@ -16,16 +16,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Every test file of backend/tests, in twelve parts side by side: in one run they no longer fit into an hour (release 5.5).
-  # No test is left out. The job below fails unless all twelve passed.
+  # Every test of backend/tests, in sixteen parts side by side: in one run they no longer fit into an hour (release 5.5).
+  # tools/ci/ci_test_parts.py divides them. Each part writes down what it ran; the job below fails unless all parts passed and
+  # every test ran exactly once.
   regression:
-    name: Backend regression, part ${{ matrix.part }} of 12
+    name: Backend regression, part ${{ matrix.part }} of 16
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
       PYTHONPATH: backend
       VIDEO_PROVIDER: disabled
@@ -92,18 +93,16 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           python -c "import jsonschema"
-          mapfile -t all < <(find backend/tests -name 'test_*.py' | LC_ALL=C sort)
-          mine=()
-          for i in "${!all[@]}"; do (( i % 12 == PART - 1 )) && mine+=("${all[$i]}"); done
-          echo "${#mine[@]} of ${#all[@]} test files"
-          test "${#mine[@]}" -gt 0
-          # The rollout rehearsals mostly wait for the stand-in of Azure, each in a folder of its own: four at a time.
-          slow=(); rest=()
-          for f in "${mine[@]}"; do case "$f" in *rollout*.py|*old_entries_script.py) slow+=("$f");; *) rest+=("$f");; esac; done
-          failed=0
-          if (( ${#rest[@]} )); then python -m pytest -q --durations=15 "${rest[@]}" || failed=1; fi
-          if (( ${#slow[@]} )); then python -m pytest -q --durations=15 -n 4 "${slow[@]}" || failed=1; fi
-          exit "$failed"
+          python tools/ci/ci_test_parts.py run "$PART" "$RUNNER_TEMP/ran-$PART.txt"
+
+      - name: Keep the list of what this part ran
+        uses: actions/upload-artifact@v4
+        with:
+          name: ran-${{ matrix.part }}
+          path: ${{ runner.temp }}/ran-${{ matrix.part }}.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
 
   backend-tests:
     name: Backend tests (Python 3.12)
@@ -125,7 +124,7 @@ jobs:
       AZURE_TENANT_ID: ''
       AZURE_SUBSCRIPTION_ID: ''
     steps:
-      - name: All twelve parts of the regression tests passed
+      - name: All parts of the regression tests passed
         env:
           RESULT: ${{ needs.regression.result }}
         run: test "$RESULT" = success
@@ -147,6 +146,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt
           python -m pip install jsonschema==4.26.0
+
+      - name: Fetch what each part ran
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ran-*
+          path: ${{ runner.temp }}/ran
+
+      - name: Every test ran exactly once
+        run: python tools/ci/ci_test_parts.py check "$RUNNER_TEMP/ran"
 
       - name: Test Design Management audit (offline, no API calls)
         run: python -m unittest discover -s tests/design_management -p 'test_*.py' -v
