@@ -139,6 +139,8 @@ def test_h2_a_failed_piece_of_history_blocks_at_once_although_the_ordinary_reads
                 break
         assert [r for r in got["coverage"]["reads"] if r[1:] == ["recent", "complete"]] and got["coverage"]["complete"] is False
         (hole,) = w.ledger._holes(w.acct())
+        if error is les.NoAnswer and w.run.source._coverage_held(feed, L._fact_at(hole["since"]), L._fact_at(hole["to"])):
+            word = "answer_not_usable"                                      # an ordinary list of that run came and holds this time: so it is not true that nothing came
         assert hole["problem"] == word and hole["RowKey"].split(":")[1] == feed and w.problem() == word and usable(w) == (False, False)
         rid = own(w, w.fal.request(w.clock()))
         w.fal.bill(rid, w.clock() + timedelta(seconds=5), nano=7000)
