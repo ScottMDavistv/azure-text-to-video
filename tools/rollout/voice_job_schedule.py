@@ -172,6 +172,16 @@ def joined(looks):
 ODD = (ValueError, KeyError, TypeError, AttributeError)
 
 
+def _ahead(look, now):
+    for word in ("at", "seen"):
+        try:
+            if _at(look[word]) > now:
+                return True
+        except ODD:
+            continue
+    return False
+
+
 def _window(looks, hold):
     """(used, near, until): the looks of the last 24 hours, and with them the one right before. What lies further back decides nothing
     any more. ``until``: when the newest list had been read."""
@@ -255,7 +265,9 @@ def _spans(runs, used, until, hold):
                         failed.append(_at(x["seen"]))
                     except ODD:
                         hold.append("a look does not say when its list had been read")
-            least, end = begin, max(begin, min([begin + timedelta(seconds=RUN_SECONDS), *failed]))
+            # a look that still showed it at work proves that it was there until then
+            least = max([begin, *(_at(x["at"]) for x in used if any(q.get("name") == n and q.get("status") in AT_WORK for q in _listed(x)))])
+            end = max(least, min([begin + timedelta(seconds=RUN_SECONDS), *failed]))
         elif end is None:
             hold.append("a run has no proven end")
             continue
@@ -268,7 +280,11 @@ def verdict(looks, now):
     """{"verdict", "why", "last24h", "days"}; amounts in cents, None: not known whole. First what can be read is judged, because a proven
     fault stays one whatever else is unknown; then everything that is missing is a HOLD."""
     hold, back, out = [], [], {"last24h": None, "days": {}, "missed": []}
-    used, near, until = _window(looks, hold)
+    # a look from the future (the PC's clock was wrong once) may not push the last 24 hours away from what the others prove
+    ahead = [x for x in looks if _ahead(x, now)]
+    if ahead:
+        hold.append(f"{len(ahead)} looks are dated in the future")
+    used, near, until = _window([x for x in looks if not _ahead(x, now)], hold)
     if until is None:
         return {"verdict": "HOLD", "why": [*hold, "there is no look at the runs"], **out}
     since, sure, most, first = None, [], [], until - DAY

@@ -530,6 +530,26 @@ def test_3_one_failed_run_without_an_end_is_no_reason_to_go_back():
     assert beside["verdict"] == "BACK"                                                                    # it began while another one was there: that is proven
 
 
+@pytest.mark.parametrize("second", [16, 5])
+def test_3_a_failed_run_that_a_look_saw_at_work_beside_another_stays_a_reason_to_go_back(second):
+    """One look shows both at work. Later the first one is shown as failed, without an end: what was seen stays seen."""
+    at = DAY + timedelta(hours=3)
+    b = at + timedelta(minutes=second)
+    both = look(b + timedelta(minutes=1), [EARLY, r("a", at, None), r("b", b, None)])
+    later = look(END, [EARLY, failed("a", at), r("b", b, 4)])
+    assert vs.verdict([both], b + timedelta(minutes=2))["verdict"] == "BACK"
+    got = vs.verdict([both, later], END)
+    assert got["verdict"] == "BACK" and "a and b ran at the same time" in got["why"]
+
+
+def test_6_a_look_from_the_future_hides_no_proven_fault():
+    two = [EARLY, r("a", DAY + timedelta(hours=1), 30), r("b", DAY + timedelta(hours=1, minutes=5))]
+    got = vs.verdict([look(END, two), look(END + timedelta(days=3), two)], END)
+    assert got["verdict"] == "BACK" and "1 looks are dated in the future" in got["why"]
+    assert vs.verdict([look(END, [EARLY]), look(END + timedelta(days=3), [EARLY])], END)["verdict"] == "HOLD"
+    assert vs.verdict([look(END, [EARLY], seen=(END + timedelta(seconds=1)).isoformat())], END)["verdict"] == "HOLD"
+
+
 def test_3_only_what_touches_the_last_day_is_judged():
     """Two at once, three days ago: BACK then, and nothing of it today."""
     old, two = DAY - timedelta(days=2), [r("a", DAY - timedelta(days=2, hours=1), 30), r("b", DAY - timedelta(days=2, minutes=50), 5)]
