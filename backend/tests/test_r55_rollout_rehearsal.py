@@ -58,7 +58,7 @@ class Real(World):
             p["start"] = base.as_it_is(doc, p, self.plan["subscription"])
         reports = {"'check': 'starts'": {"pass": True}}
         for name, q in self.plan["probes"].items():
-            said = {**nested(q["equals"]), **{k: 5 for k in q["keep"]}}
+            said = {**{k: 5 for k in q["keep"]}, **nested(q["equals"])}                # a field that is asked for and kept has the asked value
             reports[q["command"][3] if name.startswith("api") else f"rehearsal-{name}"] = said
             if not name.startswith("api"):
                 q["command"].append(f"rehearsal-{name}")                       # so that the stand-in knows which check it is asked for

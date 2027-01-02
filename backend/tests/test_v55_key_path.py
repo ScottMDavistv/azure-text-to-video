@@ -78,7 +78,7 @@ class Path:
                             token=lambda: signed({"roles": [role], "oid": str(uuid.UUID(int=WHO.get(role, 99)))}))
 
     def owner(self, command, objects, values, **claims):
-        sign_in = {"auth_time": int(time.time()), "amr": ["pwd", "mfa"], **claims}
+        sign_in = {"auth_time": int(time.time()), "amr": ["fido", "mfa"], **claims}
         text = signed({"oid": OWNER, "scp": "Ledger.Owner", "azp": STUDIO, "uti": uuid.uuid4().hex[:22],
                        **{k: v for k, v in sign_in.items() if v is not None}})
         return {"X-Ledger-Owner-Token": text, "X-Ledger-Confirm": confirm_hash(command, base.ACCOUNT, base.ENV, objects, values)}

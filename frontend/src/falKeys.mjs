@@ -54,11 +54,12 @@ export const WORDS = {
   second_factor_not_reported: 'Microsoft did not say whether you used your second factor, so nothing was saved.',
   second_factor_unreadable: 'Your second factor could not be confirmed, so nothing was saved.',
   second_factor_missing: 'This change needs your second factor. Sign in again and confirm with it.',
+  passkey_missing: 'This change needs your passkey or security key. Sign in again and choose it instead of the password.',
   not_idle: 'Stop the ledger first, and wait until no video is being built.',
   confirm_mismatch: 'The details changed since they were shown. Nothing was saved. Paste the key again.',
   invalid_request: 'The details were not accepted. Nothing was saved.',
 }
-const SAME_CHECK = new Set(['sign_in_used', 'sign_in_wrong_account', 'sign_in_unreadable', 'sign_in_not_new', 'sign_in_too_old', 'second_factor_missing'])
+const SAME_CHECK = new Set(['sign_in_used', 'sign_in_wrong_account', 'sign_in_unreadable', 'sign_in_not_new', 'sign_in_too_old', 'second_factor_missing', 'passkey_missing'])
 /** After these the same checked key can be tried again with one more sign-in; after anything else it is pasted again. */
 export const mayTryAgain = code => SAME_CHECK.has(code)
 
