@@ -196,6 +196,7 @@ function Read-Runs([string]$Part) {
     $p = $script:S.plan.parts[$Part]
     for ($n = 0; $n -lt 5; $n++) {
         $l = (Read-Azure ([ordered]@{ "runs of $Part" = @('containerapp', 'job', 'execution', 'list', '-g', $p.group, '-n', $p.name, '--subscription', $script:S.plan.subscription) })).PSBase.Values | Select-Object -First 1
+        if ($l -isnot [array]) { if ($n -ge 4) { Stop-Rollout "Azure gave no list of the runs of $Part" }; Wait-Step 5 'retry' "a list of the runs of $Part"; continue }          # no answer is no list; only an empty list says that there is none
         $seen = @{}; $twice = $false; $out = [ordered]@{}
         foreach ($x in @($l)) {
             $r = [ordered]@{ name = [string](Get-Field $x 'name'); status = [string](Get-Field $x 'properties.status'); start = (Get-Field $x 'properties.startTime'); end = (Get-Field $x 'properties.endTime') }
@@ -284,7 +285,7 @@ function Confirm-OldRuns([string]$Part, [datetime]$Since) {
             # Azure gives a failed run no end time. It has ended when it is older than twice its limit and nothing of it is left.
             if ($x.status -cne 'Failed' -or ((Now) - $at).TotalSeconds -lt [math]::Max(900, 2 * [int]$p.limit_seconds)) { $open += $x; continue }
             $r = (Read-Azure ([ordered]@{ "copies of $($x.name)" = @('containerapp', 'job', 'replica', 'list', '-g', $p.group, '-n', $p.name, '--execution', $x.name, '--subscription', $script:S.plan.subscription) })).PSBase.Values | Select-Object -First 1
-            if (@($r | Where-Object { $_ }).Count) { $open += $x; continue }
+            if ($r -isnot [array] -or $r.Count) { $open += $x; continue }          # only an empty list says that no copy is left; no answer, or nothing in it, does not
         }
         $kept[$x.name] = [ordered]@{ run = $x; shape = (Get-Shape $y.properties.template); proven = (Stamp (Now)) }; $fresh++
     }

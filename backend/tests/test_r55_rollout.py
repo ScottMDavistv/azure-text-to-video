@@ -1555,3 +1555,29 @@ def test_round_5_two_approvals_arrive_through_the_script_that_admin_starts(w):
     done = subprocess.run(["pwsh", "-NoProfile", "-NoLogo", "-File", str(ROOT / "deploy/r55/rollout.ps1"), "-Plan", str(plan_file), "-PlanSha256", sha(plan_file.read_text()), "-EngineSha256", sha256(ENGINE.read_bytes()).hexdigest(), "-CheckOnly", "-Evidence", "0" * 64 + "," + found],
                           capture_output=True, text=True, timeout=300, env={"PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(w.tmp), "ROLLOUT_WORLD": str(w.file), "ROLLOUT_DEBUG": "1"})
     assert "closed by ADMIN's evidence" in done.stdout and "the check quiet: stopped is not what the plan says" in done.stdout, done.stdout + done.stderr
+
+
+def answers(w, monkeypatch, command, reply):
+    """Azure's command line answers this one question with exactly these words, and with code 0."""
+    bin_ = w.tmp / "reply-bin"
+    bin_.mkdir()
+    (w.tmp / "reply").write_text(reply)
+    az = bin_ / "az"
+    az.write_text(f'#!/bin/bash\ncase " $* " in *" {command} "*) cat {w.tmp}/reply; exit 0;; esac\nexec {BIN}/az "$@"\n')
+    az.chmod(0o755)
+    monkeypatch.setitem(globals(), "BIN", f"{bin_}:{BIN}")
+
+
+@pytest.mark.parametrize("reply,over", [("[]", True), ("", False), ("null", False), ("[null]", False), ('[{"name": "r"}]', False)])
+def test_round_5_only_an_empty_list_says_that_no_copy_of_a_failed_run_is_left(w, monkeypatch, reply, over):
+    w.edit(lambda x: x["parts"]["job-voice"]["runs"].append(a_run("job-voice", 9, "Failed")))
+    answers(w, monkeypatch, "job replica list", reply)
+    w.pace = 0.0005
+    assert w.run("-CheckOnly") == (0 if over else 2), w.said
+    assert over or "job-voice-00000009 is not over, or its end is not proven" in w.receipt["why"], w.receipt["why"]
+
+
+@pytest.mark.parametrize("reply", ["", "null", "{}"])
+def test_round_5_no_answer_is_no_empty_list_of_runs(w, monkeypatch, reply):
+    answers(w, monkeypatch, "job execution list", reply)
+    assert w.run() == 2 and "Azure gave no list of the runs of" in w.receipt["why"] and w.changes == [], w.receipt["why"]
