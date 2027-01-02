@@ -111,6 +111,7 @@ $code = & $engine {
         Say "  the change: every 300 s instead of every 60, and nothing else. Attempt $($tries.Count + 1). SHA-256 $sha"
         if (-not $Approved) { return 0 }
         if ($Approved -cne $sha) { Stop-Rollout 'this is not the approved change, or its one attempt was used; the job or the number of attempts is not as it was then' }
+        $next = Join-Path $script:S.notes ('ask-{0:d4}.json' -f (1 + @(Get-ChildItem -LiteralPath $script:S.notes -Filter 'ask-*.json').Count)); if (Test-Path -LiteralPath $next) { Stop-Rollout $lost }       # a gap in the notes: seen before anything is written
         $number = [guid]::NewGuid().ToString(); $ask = [ordered]@{ asked = (Stamp (Now)); plan = $sha; step = 'voice-job-back'; part = 'voice'; number = $number; path = $path; does = 'microsoft.app/jobs/write'; from = $now; after = $after }
         $h = [IO.File]::Open((Join-Path $chain ('attempt-{0:d4}.json' -f ($n + 1))), 'CreateNew', 'Write', 'None')         # the chain first: cut off in between, nothing is ever sent again on this approval
         try { $b = [Text.Encoding]::UTF8.GetBytes((Canon ([ordered]@{ attempt = ($n + 1); number = $number; ask = (Get-Sha (Canon $ask)); before = $before }))); $h.Write($b, 0, $b.Length); $h.Flush($true) } finally { $h.Dispose() }

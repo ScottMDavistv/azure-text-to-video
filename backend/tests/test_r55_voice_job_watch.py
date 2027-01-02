@@ -296,3 +296,10 @@ def test_a_damaged_closure_counts_as_open_and_sends_nothing(v, damage):
     v.edit(lambda x: [x.pop(k, None) for k in ("activity",)])
     assert v.look("-Approved", key) == 2 and "HOLD" in v.said
     assert again(v, "-Approved", key) == 2 and patches(v) == 1 and v.every() == 60, v.said
+
+
+def test_a_gap_in_the_notes_is_seen_before_anything_is_written(v):
+    key = sha(v)
+    notes = v.tmp / ".r55-rollout/notes"
+    (notes / "ask-0002.json").write_text(json.dumps({"step": "another", "number": "n", "asked": iso(hours=1)}))
+    assert again(v, "-Approved", key) == 2 and "not whole" in v.said and patches(v) == 0 and not list((v.tmp / ".r55-voice-back").glob("*")), v.said

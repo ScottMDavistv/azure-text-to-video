@@ -625,3 +625,23 @@ def test_only_a_counted_run_of_this_job_answers_a_name_in_the_lasting_log():
         got = judge(*older)
         assert got["verdict"] == "HOLD" and (any("in the lasting log and in no list" in w for w in got["why"]) or older[-1:] and older[-1]["job"] != "/the/job"), got
     assert judge(run=[{**hidden, "start": "yesterday"}])["verdict"] == "HOLD"                      # listed, but nobody knows when it ran
+
+
+@pytest.mark.parametrize("an_hour", [1, 3, 4, 10])
+def test_a_busy_healthy_job_is_ok_although_azures_list_ends_after_a_hundred_runs(an_hour):
+    """Four days of looks. The oldest judged look names runs in its log that only looks from before the chain have seen."""
+    runs = [r(f"n{i:05d}", END - timedelta(hours=96) + timedelta(minutes=60 / an_hour) * i) for i in range(96 * an_hour)]
+    runs = [x for x in runs if x["end"] <= END.isoformat()]
+    looks = []
+    for h in range(0, 193):
+        at = END - timedelta(minutes=30 * (192 - h))
+        there = [x for x in runs if x["end"] <= at.isoformat()][-100:]
+        if there:
+            looks.append(look(at, there, logged=[x["name"] + "-x1" for x in runs if (at - timedelta(hours=26)).isoformat() <= x["start"] <= at.isoformat() and x["end"] <= at.isoformat()]))
+    got = vs.verdict(looks, END)
+    assert got["verdict"] == "OK", got["why"]
+    if an_hour == 10:                                                                    # the same older look no longer counts if the run reached into the judged day, or is about another job
+        name = next(n for n in looks[-48]["logged"] if all(n[:-3] != x["name"] for y in looks[-49:] for x in y["runs"]))
+        for y in looks:
+            y["runs"] = [x for x in y["runs"] if x["name"] != name[:-3]]
+        assert vs.verdict(looks, END)["verdict"] == "HOLD"
