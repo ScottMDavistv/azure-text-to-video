@@ -14,7 +14,8 @@ A price card is ADMIN's own reading of Fal's published price for one kind of sho
    | `CARDS_DAY` | Year, month, day and a counter from 1 to 9 for that day. It names the plan and the writer's new revision, so it must never be used twice | `20270125-1` |
 
 3. ADMIN presses both Stops and waits until no video is being made. Read the start, seal `price-cards.json` and run it, as every plan (`../README.md`). It is one step of the ledger's writer.
-4. ADMIN's own Resume.
+4. **`-Settle` before Resume** (`../README.md`, "Before the next plan is sealed"). It changes nothing and can take 20 minutes or more.
+5. ADMIN's own Resume.
 
 ## One card
 ```json

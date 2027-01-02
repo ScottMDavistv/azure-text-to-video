@@ -9,9 +9,10 @@ Release 5.5: the rollout. What it does is only in the sealed plan; how it does i
       pwsh -File .\rollout.ps1 -Plan 1-mp4.sealed.json -PlanSha256 <hash> -EngineSha256 <hash> -Stage 1 -NobodyElse
   Going on after a stage or a stop, after ADMIN approved exactly the last checkpoint that was shown:
       ... -Stage 2 -Continue <hash of the last checkpoint> -NobodyElse
-Before the next plan is sealed: after a stop, and after a PASS or a stage that says that its evidence is still open, also if -CheckOnly
-was run since (finds out what became of everything and finishes the evidence; changes nothing):
+-Settle before Resume: after every good end and after every stop (finds out what became of everything, waits until Azure's logs had their
+time, and finishes the evidence; changes nothing). Without it the next plan cannot be sealed:
       ... -Settle -Continue <hash of the last checkpoint> -NobodyElse
+After a good end it also works later, after a Resume. After a stop it does not: then everything must still be as the stop left it.
 -NobodyElse is ADMIN's word: while this runs he is the only operator. Nobody, he included, presses Resume, Start or Stop, starts another
 script or deployment, or changes anything in Azure. Two scripts of this release never run at once on this computer.
 A change that never arrived is never sent a second time. What is left then needs a new plan, sealed from a new look.
@@ -23,7 +24,7 @@ What it writes is in the folder "rollout-<plan>" next to the plan, which the nex
 #>
 param([Parameter(Mandatory)][string]$Plan, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$PlanSha256, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$EngineSha256,
     [switch]$CheckOnly, [switch]$Settle, [ValidateRange(1, 9)][int]$Stage = 1, [string]$Continue = '',
-    [switch]$NobodyElse, [ValidatePattern('^[0-9a-f]{64}$')][string[]]$Evidence = @())
+    [switch]$NobodyElse, [ValidatePattern('^[0-9a-f]{64}(,[0-9a-f]{64})*$')][string[]]$Evidence = @())
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 is needed (pwsh)' }
@@ -31,4 +32,4 @@ $engine = Join-Path $PSScriptRoot 'Rollout.psm1'; $hash = (Get-FileHash -Literal
 if ($hash -cne $EngineSha256) { Write-Host 'STOP: Rollout.psm1 is not the approved file'; exit 2 }
 $file = (Resolve-Path -LiteralPath $Plan).Path
 Import-Module $engine -Force
-exit (Invoke-Rollout -PlanFile $file -PlanSha256 $PlanSha256 -ScriptSha $hash -Folder (Join-Path (Split-Path $file) "rollout-$([IO.Path]::GetFileNameWithoutExtension($file))") -CheckOnly:$CheckOnly -Settle:$Settle -Stage $Stage -Continue $Continue -NobodyElse:$NobodyElse -Evidence $Evidence)
+exit (Invoke-Rollout -PlanFile $file -PlanSha256 $PlanSha256 -ScriptSha $hash -Folder (Join-Path (Split-Path $file) "rollout-$([IO.Path]::GetFileNameWithoutExtension($file))") -CheckOnly:$CheckOnly -Settle:$Settle -Stage $Stage -Continue $Continue -NobodyElse:$NobodyElse -Evidence @($Evidence | ForEach-Object { $_.Split(',') }))          # "pwsh -File" hands over "a,b" as one text
