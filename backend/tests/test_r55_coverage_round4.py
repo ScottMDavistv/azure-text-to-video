@@ -972,7 +972,163 @@ def test_h2_when_no_list_was_asked_for_nothing_is_open_and_when_only_a_shared_on
     with monkeypatch.context() as m:                                        # the writer does not say how the baseline is: the run reads only the shared lists
         m.setattr(ledger_client.LedgerClient, "read", lambda self, name, *a, **k: Outcome("unavailable") if name == "freeze" else real(self, name, *a, **k))
         w.minutes(ok=False)
-    assert {(x[0], x[1]) for x in jobs._unread_items(w.run.state.store["row"]["unread"])} == {("bill", "unusable"), ("tag", "unusable"), ("req", "unusable")}
+    assert not w.run.state.store["row"].get("unread") and {k[1].split(":")[1] for k in rows(w, "covhole:") if w.table.rows[k]["state"] == "open"} == {"bill", "tag", "req"}
+    assert w.problem() == "answer_not_usable" and usable(w)[0] is False      # the writer was told by that very run
     w.caught_up(20)
     w.minutes(2)
     assert usable(w) == (True, True) and not gaps(w)
+
+
+# ================================================================== the fresh look at round 5 (January 2, 2027): a list that came only in part, and a piece of history that it holds
+def wanted_inside(w, feed):
+    """The writer asks for a piece of this list from five to four hours ago, which the run's own shared list holds too."""
+    now = w.clock() + timedelta(minutes=1)
+    return now - 5 * HOUR, now - 4 * HOUR
+
+
+def history_want(w, m, feed, calls=9):
+    """The next run is asked for exactly one old piece; the rest of the writer's answer is its own."""
+    lo, hi = wanted_inside(w, feed)
+    real = ledger_client.LedgerClient.read
+    want = {"feed": feed, "kind": "check", "from": lo.isoformat(), "to": hi.isoformat()}
+
+    def read_(self, name, *a, **k):
+        got = real(self, name, *a, **k)
+        return Outcome(got.kind, result={**got.result, "next": [*extra, want], "oldList": False}) if name == "coverage" and got.result else got
+    extra = [] if calls else [{"feed": "req" if feed != "req" else "bill", "kind": "check", "from": (lo - 20 * HOUR).isoformat(), "to": (lo - 19 * HOUR).isoformat()}]
+    m.setattr(ledger_client.LedgerClient, "read", read_)
+    m.setattr(les, "CALLS_A_RUN", calls)
+    return lo, hi
+
+
+def shared_list_breaks(w, m, feed, own=None, shared="in part"):
+    """The run's own shared list of this feed comes in part (page 1, then a 500), or brings nothing, or comes whole. ``own``: what the piece's own read gets."""
+    from urllib.parse import parse_qsl, urlsplit
+    real, seen = type(w.fal).__call__, []
+
+    def call(self, method, url, headers, body, timeout):
+        parts = urlsplit(url)
+        q = dict(parse_qsl(parts.query))
+        mine = "by-endpoint" in parts.path if feed == "req" else q.get("source") == {"bill": "billed", "tag": "tagged-billed"}[feed]
+        if not mine or "end" not in q:
+            return real(self, method, url, headers, body, timeout)
+        whole = L._utc(q["end"].replace("Z", "+00:00")) >= w.clock() - timedelta(seconds=30)
+        seen.append("shared" if whole else "own")
+        if whole and shared == "in part":
+            key = "items" if feed == "req" else "billing_events"
+            return (500, b"{}") if "cursor" in q else (200, json.dumps({key: [], "next_cursor": "c", "has_more": True}).encode())
+        if whole and shared == "nothing" or not whole and own == "nothing":
+            return 500, b"{}"
+        return real(self, method, url, headers, body, timeout)
+    m.setattr(type(w.fal), "__call__", call)
+    return seen
+
+
+def recent_from(w, feed):
+    """From where the run's ordinary read of this list wanted it."""
+    return min([s for f, s, e in w.run.source.coverage_tried if f == feed and e == w.run.source._tick_now])
+
+
+def holes_of(w, feed, lo, hi):
+    return {r["problem"] for r in w.ledger._rows(f"covhole:{feed}:") if r["state"] == "open" and r["since"] <= L._fact_time(lo) and L._fact_time(hi) <= r["to"]}
+
+
+@pytest.mark.parametrize("feed", ["bill", "tag", "req"])
+@pytest.mark.parametrize("shared,word", [("in part", "answer_not_usable"), ("nothing", "read_failed"), ("whole", "read_failed")])
+def test_h2_a_shared_list_that_came_in_part_counts_for_the_history_that_it_holds(w, monkeypatch, feed, shared, word):
+    started(w)
+    with monkeypatch.context() as m:
+        lo, hi = history_want(w, m, feed)
+        seen = shared_list_breaks(w, m, feed, own="nothing", shared=shared)
+        w.minutes(ok=False)
+    if shared == "whole" and recent_from(w, feed) <= lo:
+        word = None                                                         # the run's ordinary read of this list holds that time whole, and closes it at once
+    assert {"shared", "own"} <= set(seen) and holes_of(w, feed, lo, hi) == ({word} if word else set()) and usable(w)[0] is (word is None)
+    w.caught_up(20)
+    w.minutes()
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+@pytest.mark.parametrize("feed", ["bill", "tag", "req"])
+@pytest.mark.parametrize("shared", ["in part", "nothing", "whole"])
+def test_h2_a_piece_without_a_read_of_its_own_does_not_vanish_when_the_shared_list_came_in_part(w, monkeypatch, feed, shared):
+    started(w)
+    with monkeypatch.context() as m:
+        lo, hi = history_want(w, m, feed, calls=0)
+        seen = shared_list_breaks(w, m, feed, shared=shared)
+        w.minutes(ok=False)
+    assert "shared" in seen and "own" not in seen
+    held = {"in part": "answer_not_usable", "nothing": "read_failed"}.get(shared) if recent_from(w, feed) <= lo or shared == "in part" else None
+    assert holes_of(w, feed, lo, hi) == ({held} if held else set())          # "nothing": only if the ordinary read wanted that time too
+    w.caught_up(20)
+    w.minutes()
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+@pytest.mark.parametrize("own", ["nothing", None])
+def test_h2_what_a_broken_shared_list_held_never_ages_into_a_residual(w, monkeypatch, often, own):
+    """The same at the edge: the shared list is made to reach back to it."""
+    w.accept()
+    w.minutes(2)
+    w.days(91, every=24)
+    w.minutes(2)
+    w.caught_up()
+    for _ in range(600):
+        if len(rows(w, "covround:req:")) >= 4:
+            break
+        w.minutes()
+    with monkeypatch.context() as m:
+        since = next_round(w)
+        lo, hi = L._fact_at(since), L._fact_at(since) + 2 * HOUR
+        real, plan = ledger_client.LedgerClient.read, les.FalEvidenceSource._plan_tick
+        first = {"feed": "bill", "kind": "check", "from": (w.clock() - 40 * HOUR).isoformat(), "to": (w.clock() - 39 * HOUR).isoformat()}
+        want = {"feed": "req", "kind": "sweep", "from": lo.isoformat(), "to": hi.isoformat()}
+
+        def read_(self, name, *a, **k):
+            got = real(self, name, *a, **k)
+            return Outcome(got.kind, result={**got.result, "next": [want] if own else [first, want], "problem": "not_read_again"}) if name == "coverage" and got.result else got
+        m.setattr(ledger_client.LedgerClient, "read", read_)
+        m.setattr(les, "CALLS_A_RUN", 9 if own else 0)
+        m.setattr(les.FalEvidenceSource, "_plan_tick", lambda self, now, g: (plan(self, now, g), setattr(self, "_req_start", lo))[0])
+        seen = shared_list_breaks(w, m, "req", own=own)
+        w.minutes(ok=False)
+    assert ("own" in seen) is bool(own) and holes_of(w, "req", lo, hi) == {"answer_not_usable"}
+    w.clock.step(hours=26)
+    w.minutes(40)
+    w.accept()
+    w.minutes()
+    assert not [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"] and w.problem() == "answer_not_usable" and usable(w) == (False, False)
+
+
+@pytest.mark.parametrize("how", ["hangs", "breaks", "is killed"])
+@pytest.mark.parametrize("where", ["_balance", "_prices"])
+def test_a_run_that_is_cut_off_before_the_first_list_brought_nothing_and_says_so(w, monkeypatch, where, how):
+    """Only a killed one cannot say it. Its note stays as it was."""
+    from ledger_worker_main import PreflightTimeout
+    started(w)
+
+    def cut(*a):
+        raise {"hangs": PreflightTimeout, "breaks": RuntimeError, "is killed": SystemExit}[how]()
+    with monkeypatch.context() as m:
+        m.setattr(w.run.source, where, cut)
+        one_run(w)
+    assert bool(w.run.state.store["row"].get("unread")) is (how == "is killed")
+    w.minutes()
+    told = [k for k in rows(w, "covhole:") if ":answer_not_usable:" in k[1]]
+    assert bool(told) is (how == "is killed")
+    w.caught_up(40)
+    w.minutes()
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+def test_a_run_whose_time_is_over_begins_no_list_any_more(w):
+    """Its thread may still go on. What the runner noted stays true: after that, no list is asked for."""
+    started(w)
+    source = w.run.source
+    source.coverage_plan(1)
+    assert source.coverage_open() == [] and source.coverage_reads == []
+    with pytest.raises(les.ReadFailed):
+        source._coverage_begins("bill", w.clock())
+    source.coverage_plan(1)
+    source._coverage_begins("bill", w.clock())                              # the other order: then it is seen
+    assert {x[0] for x in source.coverage_open()} == {"bill", "tag", "req"}

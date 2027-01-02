@@ -31,6 +31,7 @@ Rules (step 3i2 review):
 - Amounts: bounded inputs; scaling to nano is exact (no intermediate rounding); the balance rounds
   DOWN and the estimate rounds UP.
 """
+import contextlib
 import copy
 import hashlib
 import json
@@ -383,6 +384,9 @@ def _wanted(want):
     return want["feed"], want["kind"], want["from"], want["to"]
 
 
+BILLING_FEED = {"billed": "bill", "tagged-billed": "tag"}          # Fal's two billing lists, by the name that the record gives them
+
+
 class FalEvidenceSource:
     """``shapes``: the writer's LEDGER_SHAPES ({shape: {endpoint, units, unit, billing, ...}})."""
 
@@ -398,28 +402,28 @@ class FalEvidenceSource:
         self.coverage_reads = []     # what this tick read for it: [(feed, kind, start, end, facts)]
         self.coverage_tried = []     # every list and time this tick began to read for it, whatever became of it: [(feed, start, end)]
         self._coverage_wanted = {}   # what the runner noted before the first call and this tick has not begun to read by name: {name: (feed, start, end)}
-        self._coverage_ended = False     # the tick came to its own end, so what is still in there was never asked for
+        self._coverage_ended = False     # the tick came to its own end, and said what became of each of them
+        self._coverage_asked = False     # the first of Fal's three lists was asked for
+        self._coverage_closed = False    # the runner has asked what is open; from then on this tick begins no list any more
+        self._coverage_cut = []          # lists of this tick that came only in part or cannot be used, whoever asked for them: [(feed, start, end, too long)]
         self.tag_floor = None        # 5.3: the writer's ``tag_floor`` read, set by the runner per tick
 
     # ------------------------------------------------------------------ one tick
     def rows(self, epoch, next_generation, deadline=None):
         now = self.clock()
-        self.diagnostics, self.coverage_reads, self.coverage_tried, self._coverage_ended = {}, [], [], False
+        self.diagnostics, self.coverage_reads, self.coverage_tried, self._coverage_ended, self._coverage_cut = {}, [], [], False, []
         self._plan_tick(now, next_generation)
         try:
             self.reader.begin(deadline)
         except ReadFailed:
-            self._coverage_ended = True                              # none of Fal's lists was asked for
             return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
         try:
             try:
                 billing = self.reader.get("account/billing", [("expand", "credits")])
                 fp, balance_nano, currency = self._balance(billing)
             except ReadFailed:
-                self._coverage_ended = True
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             if fp != self.account:                                   # D1: another account's key
-                self._coverage_ended = True
                 return [self._obs(epoch, next_generation, now, ok=False, fp=fp)]
             prices = self._prices()
             out = [self._obs(epoch, next_generation, now, ok=currency == "USD" and balance_nano is not None,
@@ -440,7 +444,7 @@ class FalEvidenceSource:
                             "tagsRead": "tagged-billed" not in self.diagnostics.get("unread", []),
                             "tagWindowStart": _iso(now - window), "tagWindowEnd": _iso(now),
                             "accountFp": self.account, "env": self.env})
-            self._coverage_ended = True
+            self._coverage_end()
             self.diagnostics["falCalls"] = getattr(self.reader, "calls", None)
             self.diagnostics["fal429Retries"] = getattr(self.reader, "diagnostics_429", 0)
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
@@ -536,13 +540,18 @@ class FalEvidenceSource:
         """What nobody will take from this tick: [(feed, kind, start, end)]. Only what is proven to have brought nothing is noted as
         ``failed``. What Fal did answer, usable or not, and what was still going on and nobody knows, is ``unusable``.
         Until the tick came to its own end, every time that the runner noted before the first call is in here, also one that no read has named yet: a
-        list that several questions share may have brought a part of it. After that end, what was never begun was never asked for; the
-        writer simply wants it again."""
+        list that several questions share may have brought a part of it. Only before the first list was asked for it is known that nothing came."""
+        self._coverage_closed = True                                 # first: a tick that still goes on either is seen here, or sees this
+        if not self._coverage_asked and not self.coverage_tried:
+            return []
         left = [] if self._coverage_ended else [(feed, "unusable", start, end) for feed, start, end in list(self._coverage_wanted.values())]      # first: its names move to ``coverage_tried``
         known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads) if kind in ("dense", "failed")}
         return left + [(x[0], known.get(x, "unusable"), x[1], x[2]) for x in list(self.coverage_tried)]
 
     def _coverage_begins(self, feed, now):
+        self._coverage_asked = True
+        if self._coverage_closed:
+            raise ReadFailed("this tick is over")
         for start in self._coverage_from(feed, now):
             self._coverage_try(feed, start, now, (feed, "recent"))
 
@@ -551,11 +560,37 @@ class FalEvidenceSource:
             self.coverage_tried.append((feed, start, end))
         self._coverage_wanted.pop(name, None)                        # only now: at no moment is it in neither of them
 
+    def _coverage_end(self):
+        """The tick's own end. A time that it began and nobody judged, and one that no read has named although a list that holds it came
+        only in part, is told to the writer as not usable. Any other time that no read has named blocks nothing; the writer wants it again. A list
+        that was merely too long is no part: Fal did answer all of it, in a busy hour every run meets one, and it is read again in pieces."""
+        for name, (feed, start, end) in list(self._coverage_wanted.items()):
+            if start < end and self._coverage_part(feed, start, end, too_long=False):
+                self._coverage_try(feed, start, end, name)
+        said = {(feed, start, end) for feed, _, start, end, _ in self.coverage_reads}
+        self.coverage_reads += [(feed, "unusable", start, end, []) for feed, start, end in self.coverage_tried if (feed, start, end) not in said]
+        self._coverage_ended = True
+
+    def _coverage_part(self, feed, start, end, too_long=True):
+        """Whether any list of this tick that holds some of this time came only in part, or cannot be used."""
+        return any(f == feed and a < end and start < b and (too_long or not long) for f, a, b, long in self._coverage_cut)
+
+    @contextlib.contextmanager
+    def _coverage_list(self, feed, start, end):
+        try:
+            yield
+        except NoAnswer:
+            raise
+        except ReadFailed as exc:
+            self._coverage_cut.append((feed, start, end, isinstance(exc, TooMuch)))
+            raise
+
     def coverage_plan(self, generation):
         """Every list and time that a run of this generation may read for the writer, from the writer's answer alone. The runner
         notes it before the first call: whatever then happens to the run, the next one can say what was not read. What became of it is
         not known then, so it is noted as ``unusable``: a run that dies can never turn an answer into no answer."""
         self.coverage_reads, self.coverage_tried, self._coverage_wanted, self._coverage_ended = [], [], {}, False
+        self._coverage_asked, self._coverage_closed, self._coverage_cut = False, False, []
         if not self.coverage:
             return []
         now = self.clock()
@@ -566,7 +601,7 @@ class FalEvidenceSource:
             for w in self.coverage.get("next") or []:
                 if w["kind"] != "sweep" or self._again(generation):
                     self._coverage_wanted[_wanted(w)] = (w["feed"], _utc(w["from"]), _utc(w["to"]))
-        return self.coverage_open()
+        return [(feed, "unusable", start, end) for feed, start, end in self._coverage_wanted.values()]
 
     def _again(self, generation):
         """Whether this run also reads old pieces again: every few runs, or every run once that is overdue."""
@@ -603,7 +638,7 @@ class FalEvidenceSource:
                 self.coverage_reads.append((feed, "unusable", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:dense")
         except (ReadFailed, KeyError, TypeError, ValueError) as exc:          # the writer keeps it: this list and this time are open
-            self.coverage_reads.append((feed, "failed" if isinstance(exc, NoAnswer) and not part else "unusable", start, end, []))
+            self.coverage_reads.append((feed, "failed" if isinstance(exc, NoAnswer) and not part and not self._coverage_part(feed, start, end) else "unusable", start, end, []))
             self.diagnostics.setdefault("uncovered", []).append(f"{feed}:{kind}")
         return None
 
@@ -815,10 +850,13 @@ class FalEvidenceSource:
                 params = [("source", source), ("start", _iso(first)), ("end", _iso(end)), ("limit", str(PAGE_LIMIT))]
                 events = self.reader.pages("models/billing-events", params, "billing_events")
                 return [(e, _event(e, first, end), _ts(e.get("timestamp"))[0]) for e in events]
-            return [(e, ident) for e, ident, ts in self._feed("events:" + source, fetch) if start <= ts < end]
+            with self._coverage_list(BILLING_FEED[source], first, end):
+                shared = self._feed("events:" + source, fetch)
+            return [(e, ident) for e, ident, ts in shared if start <= ts < end]
         params = [("source", source), ("start", _iso(start)), ("end", _iso(end)), ("limit", str(PAGE_LIMIT))]
-        events = self.reader.pages("models/billing-events", params, "billing_events", limit=limit)
-        return [(e, _event(e, start, end)) for e in events]          # all validated before any use
+        with self._coverage_list(BILLING_FEED[source], start, end):
+            events = self.reader.pages("models/billing-events", params, "billing_events", limit=limit)
+            return [(e, _event(e, start, end)) for e in events]      # all validated before any use
 
     def _bills(self, start, end):
         try:
@@ -935,7 +973,8 @@ class FalEvidenceSource:
             params = [("start", _iso(start)), ("end", _iso(now)), ("limit", str(REQUESTS_PAGE_LIMIT))] + \
                      [("endpoint_id", ep) for ep in endpoints]
             most = min(limit, LIVE_PAGES) if name and self.coverage else limit
-            return self.reader.pages("models/requests/by-endpoint", params, "items", key="requests", limit=most)
+            with self._coverage_list("req", start, now):
+                return self.reader.pages("models/requests/by-endpoint", params, "items", key="requests", limit=most)
         if not name:
             return fetch()
         # Fal does not document which timestamp its start/end filter uses. From the wider shared list keep
@@ -982,15 +1021,16 @@ class FalEvidenceSource:
             raise NoAnswer("requests key not bound to this account")
         endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
         items = self._request_list(start, now, exact=exact, limit=limit)
-        out = []
-        for r in items:
-            if type(r) is not dict or type(r.get("request_id")) is not str or not UUID.fullmatch(r["request_id"]) \
-                    or r.get("endpoint_id") not in endpoints:
-                raise ReadFailed("request identity")
-            ended = r.get("ended_at")
-            if ended is not None and _utc(ended) is None:
-                raise ReadFailed("request identity")
-            out.append(r)
+        first, out = getattr(self, "_req_start", None), []
+        with self._coverage_list("req", first if not exact and self._shared(start, now, first) else start, now):
+            for r in items:
+                if type(r) is not dict or type(r.get("request_id")) is not str or not UUID.fullmatch(r["request_id"]) \
+                        or r.get("endpoint_id") not in endpoints:
+                    raise ReadFailed("request identity")
+                ended = r.get("ended_at")
+                if ended is not None and _utc(ended) is None:
+                    raise ReadFailed("request identity")
+                out.append(r)
         return out
 
     def _billed_ids(self, start, now):

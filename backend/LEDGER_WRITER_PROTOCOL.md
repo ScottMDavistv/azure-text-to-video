@@ -755,9 +755,12 @@ list is settled, or earlier. A list is settled two hours after its time. Otherwi
 again. Without facts: `failed`, it is proven that nothing came: the list was never asked for, the transport itself
 says that it ran out of time while connecting, or Fal itself answered with an error; `unusable`, everything else: an answer that could
 not be read or taken, a part of one, one that came too late, any other fault of the connection (also a refused one or an unknown name),
-or a run that stopped before anybody knew. The reader notes every wanted time before its first call; when a run is cut off, each of them
-stays `unusable` unless its own outcome is known, also while a list is read that several questions share; `dense`, a piece
+or a run that stopped before anybody knew; `dense`, a piece
 holds more than a run can carry, so the next one is half as long.
+- The reader notes every wanted time before its first call. When a run is cut off, each of them stays `unusable` unless its own outcome
+is known. Only a run that ends before it asked for the first list can still say that nothing came; a killed one cannot.
+- A list that several questions share counts for every wanted time that it holds. If it came only in part, or could not be used, none of
+these times can be `failed`, and one that no read of its own has named is `unusable`.
 
 ### A contradiction
 Something shown before is missing (`contradicted`), or is different now (`conflict`): also an ended request that is open again, a
