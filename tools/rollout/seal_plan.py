@@ -97,6 +97,10 @@ def link(folder, before, *, pace=1):
     _need([(b["name"], b["receipt"]) for b in plan["built_on"]] == [(b["name"], b["receipt"]) for b in before], f"{said} was built on other receipts than these")
     open_ = sorted(f.name[6:-5] for f in folder.glob("twice-*.json"))
     _need(not open_ and not receipt["last_look"] and not list(folder.glob("activity-open.json")), f"{said} has not finished its evidence; run it once more with -Settle")
+    # that no file is open proves nothing: only a receipt of -Settle does, for exactly the last checkpoint, and every checkpoint lies in a window that such a receipt names
+    _need(receipt["result"] == "SETTLED" and receipt["activity_confirmed"] is True, f"{said} has not finished its evidence: no receipt of -Settle for its last checkpoint; run it once more with -Settle")
+    windows = [(_when(r["window"]["since"]), _when(r["window"]["until"])) for _, r in receipts if r["result"] == "SETTLED" and r["activity_confirmed"] is True and r["plan"] == plan_sha and r["window"]]
+    _need(all(any(a <= _when(cp["at"]) <= b for a, b in windows) for cp in cps), f"{said}: no receipt of -Settle covers every checkpoint")
     who = {n: {k: p[k] for k in ("kind", "group", "name")} for n, p in plan["parts"].items()}
     end = {n: {"who": who[n], "face": face, "revisions": cps[0]["revisions"].get(n)} for n, face in cps[0]["base"].items()}
     _need(set(end) == set(who), f"{said}: its first checkpoint does not name every part")
@@ -133,8 +137,6 @@ def link(folder, before, *, pace=1):
             _need(s["stop_revision"] in proven, f"{said}: {s['stop_revision']} is not proven stopped twice")
         elif "revision" in s and plan["parts"][s["part"]]["start"]["properties"]["configuration"]["activeRevisionsMode"] == "Single":
             _need(drained, f"{said}: step {name} did not prove twice that the old program is stopped")
-    if receipt["result"] == "PASS":
-        _need(set(done) == set(steps) and not begun and receipt["activity_confirmed"] is True, f"{said} says PASS, but not every step is done")
     return {"name": plan["name"], "plan": plan_sha, "receipt": sha256(file.read_bytes()).hexdigest(), "result": receipt["result"], "last": last, "not_good": sorted(begun), "done": done, "end": end}
 
 
