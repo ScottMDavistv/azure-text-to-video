@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.5
 <#
 R258: take the four Fal entries out of use that today's app does not need. One program, three changes, each on its own day and
 each with ADMIN's own approval of exactly this file, its plan file and their hashes.
@@ -41,8 +41,10 @@ Limits, said plainly:
     the second question, also for lack of a licence, it is not known, and this program stops. Any access delegated to another tenant stops it.
     Who belongs to a group it cannot see, so any group that can read a value stops it. Who may GIVE rights is listed.
     What runs as an old reader comes from Azure's own list for that identity (a preview of Microsoft's), compared with the list of all
-    resources and with each program's own definition; if they differ or one is not whole, it stops. Every resource that shows no identity
-    stands in the plan. Microsoft says that kinds which are themselves a preview can be missing there; the three it names stop this program.
+    resources and with each program's own definition; if they differ or one is not whole, it stops. A resource that shows no identity stops
+    it too, unless its kind is on a short list in this file, with its source; each one that is passed over is printed and stands in the plan
+    (the entries of our own vault are not; they run as nobody).
+    It cannot see the assignments of Azure Blueprints: they lie at the subscription, not in the list of resources.
     So "no reader is left" means: no right of any of these kinds. It is not a promise about what somebody may be given tomorrow.
   - From outside the vault's network only the present version of an entry can be switched off. Step 3 needs the vault's own address,
     lists every version with its state, and stops if it is not reachable or if any older version is still on. ADMIN switches such a
@@ -191,8 +193,31 @@ function Read-Holders([string]$IdentityId) {
     if ($script:Total -isnot [long] -or $script:Total -ne $l.Count -or @($l | Where-Object { -not (Has $_ 'id') -or -not (Has $_ 'type') }).Count) { throw "the list of what runs as $(($IdentityId -split '/')[-1]) is not whole; stop and report" }
     return , $l
 }
-# Microsoft names these kinds as ones that the list above may leave out
+# Microsoft names these kinds as ones that the list above may leave out. What lies inside them can run as somebody without showing it: always a stop
 $Unlisted = @('microsoft.servicefabric/', 'microsoft.blueprint/', 'microsoft.machinelearningservices/')
+# A resource that shows no identity is passed over only if its kind stands in one of these three lists. Any other kind stops the script.
+# Sources, both read on January 1, 2027: (a) Microsoft, "Managed identities support", the table of resource types,
+# learn.microsoft.com/entra/identity/managed-identities-azure-resources/managed-identities-status; (b) Microsoft's own definitions of every
+# version of every kind, github.com/Azure/bicep-types-az, generated/index.json.
+# 1. An identity stands in a version of (b) that is not a preview. All but the two alert rules stand in (a) too
+$Settled = @('Microsoft.App/containerApps', 'Microsoft.App/jobs', 'Microsoft.App/managedEnvironments', 'Microsoft.CognitiveServices/accounts', 'Microsoft.ContainerRegistry/registries', 'Microsoft.Insights/metricAlerts',
+             'Microsoft.Insights/scheduledQueryRules', 'Microsoft.OperationalInsights/workspaces', 'Microsoft.Storage/storageAccounts')
+# 2. No version of (b), previews included, knows an identity for it
+$Never = @('Microsoft.AlertsManagement/smartDetectorAlertRules', 'Microsoft.Insights/activityLogAlerts', 'Microsoft.Insights/components', 'Microsoft.KeyVault/vaults/secrets', 'Microsoft.ManagedIdentity/userAssignedIdentities', 'Microsoft.Network/loadBalancers',
+           'Microsoft.Network/natGateways', 'Microsoft.Network/networkInterfaces', 'Microsoft.Network/networkSecurityGroups', 'Microsoft.Network/networkWatchers', 'Microsoft.Network/privateDnsZones',
+           'Microsoft.Network/privateDnsZones/virtualNetworkLinks', 'Microsoft.Network/privateEndpoints', 'Microsoft.Network/publicIPAddresses', 'Microsoft.Network/routeTables', 'Microsoft.Network/virtualNetworks',
+           'Microsoft.OperationsManagement/solutions', 'Microsoft.Portal/dashboards')
+# 3. Only a preview of (b) knows one, so Azure's list may leave it out: each such resource is asked itself, in exactly that version
+$AskItself = @{ 'Microsoft.KeyVault/vaults' = '2026-10-01-preview'; 'Microsoft.Insights/actionGroups' = '2024-10-01-preview' }
+# the user-assigned identities that a resource shows. An identity that is shown only in part is not passed over
+function Users-Of($Doc, [string]$Name) {
+    if (-not (Has $Doc 'identity')) { return , @() }
+    $i = $Doc['identity']; $map = $(if ($i -is [System.Collections.IDictionary]) { $i['userAssignedIdentities'] }); $type = $(if ((Has $i 'type')) { ([string]$i['type']) -replace ' ', '' })
+    $u = @($(if ($map -is [System.Collections.IDictionary]) { $map.Keys | ForEach-Object { Norm $_ } | Sort-Object }))
+    # one of Azure's four words, and with it exactly the map that belongs to it
+    if ($type -inotin @('None', 'SystemAssigned', 'UserAssigned', 'SystemAssigned,UserAssigned') -or ($null -ne $map -and $map -isnot [System.Collections.IDictionary]) -or ($type -like '*UserAssigned') -ne [bool]$u.Count) { throw "$Name does not show its identity whole; stop and report" }
+    return , $u
+}
 # every attribute of a right as Azure shows it. One that is missing, or one that this program does not know, is not passed over
 $Kept = @('condition', 'conditionVersion', 'delegatedManagedIdentityResourceId', 'description', 'id', 'name', 'principalId', 'principalType', 'roleDefinitionId', 'scope', 'type')
 $Server = @('createdBy', 'createdOn', 'updatedBy', 'updatedOn')     # Azure writes these four itself
@@ -270,7 +295,7 @@ function Read-Facts {
     }
 
     # every resource of the subscription that runs as one of the old readers must be a program that is looked at below
-    $holders = @{}; foreach ($w in @($Old.Values | Sort-Object -Unique)) { $holders[$readers[$w]['id']] = $w }; $seenHere = @{}; $silent = @()
+    $holders = @{}; foreach ($w in @($Old.Values | Sort-Object -Unique)) { $holders[$readers[$w]['id']] = $w }; $seenHere = @{}; $silent = @(); $unknown = @()
     foreach ($h in @($holders.Keys | Sort-Object)) {
         foreach ($x in (Read-Holders $h)) {
             if ($x['type'] -inotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw "$(($x['id'] -split '/')[-1]), a $($x['type']), runs as an old reader; stop and report" }
@@ -279,19 +304,26 @@ function Read-Facts {
     }
     foreach ($r in (List @('resource', 'list', '--subscription', $SubId))) {
         if (-not (Has $r 'id') -or -not (Has $r 'type')) { throw 'an incomplete resource' }
+        $kind = [string]$r['type']; $called = ([string]$r['id'] -split '/')[-1]
+        if (@($Unlisted | Where-Object { $kind.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $unknown += "$called, a ${kind}: Microsoft says that Azure's list may leave this kind out"; continue }
+        $users = Users-Of $r $called
         if (-not (Has $r 'identity')) {
-            # no word about an identity is not "none": what runs as an old reader is known from Azure's list above, and each such resource stands in the plan
-            if (@($Unlisted | Where-Object { ([string]$r['type']).StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { throw "$($r['name']), a $($r['type']), does not show under which identity it runs, and Azure's list may leave this kind out; stop and report" }
-            if (-not (Norm $r['id']).StartsWith((Norm $VaultId) + '/')) { $silent += Norm $r['id'] }; continue      # an entry of the vault runs as nobody
+            # no word about an identity is not "none". Its kind decides whether the lists above are enough, and each such resource stands in the plan
+            if ((Norm $r['id']).StartsWith((Norm "$VaultId/secrets") + '/')) { continue }               # an entry of the vault runs as nobody
+            if ($AskItself.ContainsKey($kind)) { $users = Users-Of (Get-Arm $r['id'] $AskItself[$kind]) $called }
+            elseif ($kind -inotin ($Settled + $Never)) { $unknown += "$called, a ${kind}: this kind is not on the script's list"; continue }
+            $silent += [ordered]@{ id = (Norm $r['id']); kind = $kind }
         }
-        if (-not (Has $r['identity'] 'type') -or ([string]$r['identity']['type'] -like '*UserAssigned*' -and -not (Has $r['identity'] 'userAssignedIdentities'))) { throw "$($r['name']) does not show its identity whole; stop and report" }
-        if (-not (Has $r['identity'] 'userAssignedIdentities')) { continue }
-        foreach ($k in $r['identity']['userAssignedIdentities'].Keys) {
-            if ($holders.ContainsKey((Norm $k))) {
-                if ($r['type'] -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw "$($r['name']), a $($r['type']), runs as an old reader; stop and report" }
-                if (@($seenHere[(Norm $r['id'])]) -cnotcontains (Norm $k)) { throw "Azure's two lists do not agree about $($r['name']); stop and report" }
+        foreach ($k in $users) {
+            if ($holders.ContainsKey($k)) {
+                if ($kind -inotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw "$called, a $kind, runs as an old reader; stop and report" }
+                if (@($seenHere[(Norm $r['id'])]) -cnotcontains $k) { throw "Azure's two lists do not agree about $called; stop and report" }
             }
         }
+    }
+    if ($unknown.Count) {
+        foreach ($x in $unknown) { Write-Host "  STOP, not known under which identity it runs: $x" }
+        throw "it is not known under which identity $($unknown.Count) resource(s) run; they are named above. Stop and report"
     }
     $programs = [ordered]@{}; $found = @{}; $exact = [ordered]@{}; $oldRuns = [ordered]@{}; $looked = @{}
     foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
@@ -299,7 +331,7 @@ function Read-Facts {
             $name = [string]$r['name']
             $whole = Get-Arm $r['id'] '2024-03-01'; $p = $whole['properties']
             # the program's own definition says it too
-            $own = @($(if ((Has $whole 'identity') -and (Has $whole['identity'] 'userAssignedIdentities')) { $whole['identity']['userAssignedIdentities'].Keys | ForEach-Object { Norm $_ } | Where-Object { $holders.ContainsKey($_) } | Sort-Object }))
+            $own = Users-Of $whole $name; $own = @($own | Where-Object { $holders.ContainsKey($_) })
             if (($own -join ',') -cne (@($seenHere[(Norm $r['id'])] | Where-Object { $_ } | Sort-Object) -join ',')) { throw "$name runs under another identity than Azure's list says; stop and report" }
             if ($script:JobIds.ContainsKey($name)) { throw "two programs are named $name; stop and report" }
             $script:JobIds[$name] = [string]$r['id']
@@ -350,7 +382,7 @@ function Read-Facts {
     }
     foreach ($id in $seenHere.Keys) { if (-not $looked.ContainsKey($id)) { throw 'a program that runs as an old reader was not looked at; stop and report' } }
     foreach ($n in $InUse.Keys) { if (-not @($programs.Values | Where-Object { $_ -ccontains $n }).Count) { throw "no program names $n; stop and report" } }
-    return [ordered]@{ entries = $entries; rights = $rights; readers = $readers; eligible = $could; oldRuns = $oldRuns; programs = $programs; exact = $exact; withoutIdentity = @($silent | Sort-Object); oldJobsThatExist = @($found.Keys | Sort-Object); wider = $wider; keptDaysAfterDeletion = [int]$days }
+    return [ordered]@{ entries = $entries; rights = $rights; readers = $readers; eligible = $could; oldRuns = $oldRuns; programs = $programs; exact = $exact; withoutIdentity = @($silent | Sort-Object { $_['id'] }); oldJobsThatExist = @($found.Keys | Sort-Object); wider = $wider; keptDaysAfterDeletion = [int]$days }
 }
 # a right is given back only while its role still means what it meant when the right was taken
 function Same-Meaning($Right) {
@@ -556,6 +588,7 @@ if ($Step -ceq 'delete' -and -not $Undo) {
     foreach ($t in $todo) { foreach ($v in $t['versions']) { if ($v['enabled']) { throw "$($t['entry']) has an older version that is still on ($($v['version'])); it must be switched off first" } } }
 }
 foreach ($n in $facts['programs'].Keys) { Write-Host "  uses: $n -> $($facts['programs'][$n] -join ', ')" }
+if (-not $Apply) { foreach ($x in $facts['withoutIdentity']) { Write-Host "  shows no identity: $(($x['id'] -split '/')[-1]), a $($x['kind'])" } }
 foreach ($x in $script:People) { Write-Host "  PERSON who can read values, named by ADMIN: $x" }
 foreach ($x in $facts['wider']) { Write-Host "  wider right: $($x['roleName']) for $($x['principalType']) $($x['principalId']) at $($x['scope']); reads values: $($x['reads']); may give rights: $($x['gives'])" }
 if (-not $Apply) {
