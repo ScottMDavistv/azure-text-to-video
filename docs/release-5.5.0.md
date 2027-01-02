@@ -86,5 +86,16 @@ Players differ. What each one can do is filled in after the test: VLC, Windows M
 ## 8. Proof
 Open: full test run, GitHub's checks, reviews by WorkSpace, rehearsal, install and live tests.
 
-## 9. Way back
+## 9. Folders to keep on ADMIN's PC
+The install scripts and the voice job's way back remember what they did on ADMIN's own PC. **Never delete, move or change these folders:**
+
+| Folder | Where | What is in it |
+|---|---|---|
+| `.r55-rollout` | ADMIN's user folder | Every question and change that was sent to Azure, and what became of it |
+| `.r55-voice-back` | ADMIN's user folder | A numbered chain of every attempt to set the voice job back to five minutes |
+| `rollout-…` | Beside each sealed plan | One for each part of the install: its plan, checkpoints and receipts. The next part cannot be prepared without them |
+
+They appear when the scripts first run. If one is missing or changed, the scripts stop and change nothing. Programs that are running and videos are not touched. Studio names the first two on the page "Money and key". ADMIN, January 1, 2027: in release 6.1 these records move to Azure Storage.
+
+## 10. Way back
 Close the switch first, as the table in section 6 says; then the earlier program. After the first one-file video or HD voice, Studio's gateway goes back only to a prepared 5.4.4 build that can read them. It is coded and tested offline (branch `claude/v5.4.4-gateway-way-back`). *Open: its image has to be built and written down before the second half of plan 1.*
