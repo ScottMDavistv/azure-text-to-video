@@ -14,6 +14,13 @@ from test_r55_rollout_rehearsal import Real
 R55 = ROOT / "deploy/r55"
 PLAN, MP4 = R55 / "back/studio.json", R55 / "plans/1-mp4.json"
 read = lambda p: json.loads(p.read_text())  # noqa: E731
+
+
+def open_plan():
+    """The plan without what only waits for the real build; ``test_r55_way_back_build`` is about that."""
+    return {k: v for k, v in read(PLAN).items() if k not in ("held_for", "forms")}
+
+
 steps = lambda p: {s["id"]: s for g in read(p)["stages"] for s in g["steps"]}  # noqa: E731
 
 
@@ -36,7 +43,7 @@ def test_it_stands_on_the_same_proofs_as_plan_1():
 
 
 def test_it_needs_plan_1_and_an_image_with_its_digest():
-    plan = read(PLAN)
+    plan = open_plan()
     v = values(plan)
     assert sealed(plan, v)["built_on"][-1]["name"] == "1-mp4"
     for wrong in ("registry.example/studio:5.4.4", "none"):
@@ -49,7 +56,8 @@ def test_it_needs_plan_1_and_an_image_with_its_digest():
 
 def stood(tmp_path, page):  # noqa: F811
     """As plan 1 leaves it: the one file is on in the API and in the voice job."""
-    w = Real(tmp_path, PLAN, page)
+    (tmp_path / "studio.json").write_text(json.dumps(open_plan()))
+    w = Real(tmp_path, tmp_path / "studio.json", page)
     world = w.load()
     for part in ("api", "voice"):
         p = w.plan["parts"][part]
