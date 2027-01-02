@@ -39,7 +39,7 @@ REASONS = frozenset({
     "keys_not_started", "keys_started", "keys_not_adopted", "keys_not_handed_over", "keys_handed_over", "key_job_unknown", "key_run_record", "key_run_other", "key_run_not_over", "key_check_stale", "key_checks_itself", "key_permit_stale", "key_change_unfinished", "key_version_changed", "key_version_missing", "key_in_use", "key_save_open",
     "key_unreadable", "key_not_the_checked_one", "vault_refused", "key_service_unavailable", "key_outcome_unknown",
     "sign_in_used", "sign_in_wrong_account", "sign_in_unreadable", "sign_in_start_expired", "sign_in_time_missing", "sign_in_time_unreadable",
-    "sign_in_not_new", "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing"})
+    "sign_in_not_new", "sign_in_too_old", "second_factor_not_reported", "second_factor_unreadable", "second_factor_missing", "passkey_missing"})
 STATES = ("in_use", "not_confirmed", "activated", "can_return", "recorded", "ended", "wrong_key", "proving", "waiting_for_activation", "waiting_for_first_run")
 _KEY = {"purpose", "version", "program", "expiresAt", "usableUntil", "daysLeft", "warn", "state", "failedRuns", "oldStillOn", "heldBy", "candidateVersion", "endOldInFalSince",
         "replacedAt", "savedBy", "seenAt", "checkedAt", "checksItself", "refusedWhy"}

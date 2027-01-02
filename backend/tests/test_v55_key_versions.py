@@ -100,7 +100,7 @@ class World(V3World):
 
     def sign_in(self, **over):
         self.clock.step(seconds=20)
-        out = {"oid": OWNER, "tid": TENANT, "auth_time": int(self.clock().timestamp()), "amr": ["pwd", "mfa"]}
+        out = {"oid": OWNER, "tid": TENANT, "auth_time": int(self.clock().timestamp()), "amr": ["fido", "mfa"]}
         self.clock.step(seconds=5)
         return {**out, **over}
 
@@ -250,6 +250,7 @@ def test_the_sign_in_must_be_new_have_a_second_factor_and_is_used_once(w):
     before = int(w.clock().timestamp()) - 60
     refused("sign_in_not_new", w.permit, cid, w.sign_in(auth_time=before))
     refused("second_factor_missing", w.permit, cid, w.sign_in(amr=["pwd"]))
+    refused("passkey_missing", w.permit, cid, w.sign_in(amr=["pwd", "mfa"]))
     refused("sign_in_time_missing", w.permit, cid, {k: v for k, v in w.sign_in().items() if k != "auth_time"})
     refused("sign_in_wrong_account", w.permit, cid, w.sign_in(oid=TENANT))
     once = w.sign_in()
@@ -710,6 +711,7 @@ def test_a_shot_from_before_the_new_key_proves_nothing():
 def test_a_saved_render_key_can_be_discarded_before_it_is_activated(w):
     w.saved("render", H("r2"))
     refused("second_factor_missing", w.discard, "render", amr=["pwd"])
+    refused("passkey_missing", w.discard, "render", amr=["pwd", "mfa"])
     refused("owner_required", w.k.discard, w.api, w.token("keyDiscard", ["keyslot:render"], {"purpose": "render", "version": NEW}, oid="00000000-0000-4000-8000-0000000000ee"),
             purpose="render", version=NEW, sign_in=w.sign_in())
     assert w.slot("render")["candidate"]["version"] == NEW

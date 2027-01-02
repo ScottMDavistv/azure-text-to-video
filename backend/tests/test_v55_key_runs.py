@@ -255,6 +255,7 @@ def test_admin_ends_a_dead_run_with_azures_own_record_and_a_new_sign_in(w):  # n
     w.clock.step(hours=2)
     rec = record(**times(w, 130, 60))
     refused("second_factor_missing", end, w, rec, amr=["pwd"])
+    refused("passkey_missing", end, w, rec, amr=["pwd", "mfa"])
     assert w.k.read_switch_off(w.keys) == {"versions": []}
     assert end(w, rec) == {"state": "over"}
     kept, run = w.row("keyrunend:" + RUN["clip"] + ":000000"), w.row("keyrun:" + dead)
@@ -363,6 +364,7 @@ def test_no_key_is_replaced_before_admin_has_confirmed_the_installs_receipt():
     cid = w.check("billing")
     refused("keys_not_handed_over", w.permit, cid)
     refused("second_factor_missing", w.hand_over, amr=["pwd"])
+    refused("passkey_missing", w.hand_over, amr=["pwd", "mfa"])
     assert w.hand_over() == {"done": True} and w.k.read_status(w.api)["handedOver"] is True
     kept = w.row("keyhandover")
     assert kept["receipt"] == H("receipt") and json.loads(kept["jobs"]) == JOBS and all(w.row("keyrun:" + u) for u in json.loads(kept["loaded"]).values())
