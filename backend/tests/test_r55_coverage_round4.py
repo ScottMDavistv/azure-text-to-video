@@ -1,0 +1,573 @@
+"""Release 5.5, R246: the six points of the fresh look at round 3 (January 1, 2027). The reviewer's own cases, now with their answers."""
+import json
+import uuid
+from datetime import timedelta
+
+import pytest
+
+import fal_capacity_ledger as L
+import ledger_client
+import ledger_evidence_source as les
+import ledger_jobs_main as jobs
+import test_r184_capacity_ledger as base
+from azure.core.exceptions import HttpResponseError
+from ledger_client import Outcome
+from test_r55_coverage import DAY, HOUR, another_run, issues, made, often, own, send, usable, w  # noqa: F401
+from test_r55_coverage_round3 import PK, moment, open_facts, read, rows, started, two_disputes
+
+
+def old(source, start, end):
+    return end != source._tick_now
+
+
+def gaps(w):
+    return [(r["problem"], r["since"], r["to"]) for r in w.ledger._holes(w.acct())]
+
+
+# ================================================================== 1: a piece that used up the run's time is open
+def too_late(w, monkeypatch, times=1):
+    """The next ``times`` pieces of history take all the time the run has."""
+    real, hit = w.run.source._facts, []
+
+    def facts(feed, start, end, **kw):
+        if old(w.run.source, start, end) and len(hit) < times:
+            hit.append((feed, L._fact_time(start), L._fact_time(end)))
+            w.run.source.reader.deadline = float("-inf")
+            raise les.NoAnswer("finished after the tick deadline")
+        return real(feed, start, end, **kw)
+    monkeypatch.setattr(w.run.source, "_facts", facts)
+    return hit
+
+
+def test_1_a_piece_that_used_up_the_runs_time_is_open_from_that_run_on(w, monkeypatch):
+    started(w)
+    assert usable(w) == (True, True)
+    hit = too_late(w, monkeypatch)
+    for _ in range(30):
+        w.minutes(ok=False)
+        if hit:
+            break
+    (feed, lo, hi), = hit
+    assert [k for k in rows(w, f"covhole:{feed}:read_failed:")] and any(p == "read_failed" and a <= lo and hi <= b for p, a, b in gaps(w))
+    assert w.problem() == "read_failed" and usable(w) == (False, False)
+    w.caught_up(20)                                                    # and it is closed by reading exactly that time
+    w.minutes()
+    assert usable(w) == (True, True) and not gaps(w)
+
+
+def test_1_a_later_ordinary_run_does_not_count_while_such_pieces_go_on_failing(w, monkeypatch):
+    started(w)
+    hit, log = too_late(w, monkeypatch, times=10 ** 6), []
+    for _ in range(15):
+        n = len(hit)
+        w.minutes(ok=False)
+        log.append((len(hit) > n, usable(w)[0]))
+    first = [late for late, _ in log].index(True)
+    assert len(hit) > 1 and not any(good for late, good in log[first:] if late) and not log[first + 1][1]
+
+
+def test_1_at_the_real_speed_a_slow_piece_is_on_record(monkeypatch):
+    """The real reader with its 60 seconds and its clock; Fal is slow only for old pieces."""
+    from urllib.parse import parse_qsl, urlsplit
+    from test_r55_coverage_rate import RealTime
+    w = RealTime(monkeypatch)
+    for n in range(3):
+        own(w, w.fal.request(w.clock() + n * DAY + timedelta(seconds=10)))
+    w.clock.step(days=4)
+    w.caught_up()
+    w.minutes(2)
+    assert usable(w) == (True, True)
+    real, slow = type(w.fal).__call__, []
+
+    def call(self, method, url, headers, body, timeout):
+        q = dict(parse_qsl(urlsplit(url).query))
+        if "end" in q and w.clock() - L._utc(q["end"].replace("Z", "+00:00")) > HOUR:
+            slow.append(q["end"])
+            w.clock.step(seconds=60)
+        return real(self, method, url, headers, body, timeout)
+    with monkeypatch.context() as m:
+        m.setattr(type(w.fal), "__call__", call)
+        seen = []
+        for _ in range(12):
+            n = len(slow)
+            w.minutes(ok=False)
+            seen.append((len(slow) > n, w.problem()))
+        assert slow and rows(w, "covhole:") and all(p == "read_failed" for late, p in seen if late)      # until an ordinary read that holds its time too, or its own
+    w.caught_up()
+    w.minutes()
+    assert usable(w) == (True, True)
+
+
+@pytest.mark.parametrize("how", ["hangs", "breaks", "is killed", "is killed and nothing is noted at its end"])
+def test_1_a_run_that_cannot_say_it_leaves_it_to_the_next_one(w, monkeypatch, how):
+    from ledger_worker_main import PreflightTimeout
+    started(w)
+    real, hit = w.run.source._facts, []
+
+    def facts(feed, start, end, **kw):
+        if old(w.run.source, start, end) and not hit:
+            hit.append((feed, L._fact_time(start), L._fact_time(end)))
+            raise {"hangs": PreflightTimeout, "breaks": RuntimeError}.get(how, SystemExit)()
+        return real(feed, start, end, **kw)
+    monkeypatch.setattr(w.run.source, "_facts", facts)
+    for _ in range(30):
+        try:
+            w.minutes(ok=False)
+        except SystemExit:
+            pass
+        if hit:
+            break
+    (feed, lo, hi), = hit
+    assert json.loads(w.run.state.store["row"]["unread"])
+    w.run.state.store["row"].update(owner="", claimUntil=0.0)           # a killed run's claim ends by itself after four minutes
+    w.minutes(ok=False)
+    assert [r for r in w.ledger._rows(f"covhole:{feed}:" + ("answer_not_usable:" if how == "breaks" else "read_failed:")) if r["since"] <= lo and hi <= r["to"] or r["before"] and r["before"] <= lo and hi <= r["beforeTo"]]
+    assert "unread" not in w.run.state.store["row"]
+    w.caught_up(20)
+    w.minutes()
+    assert usable(w) == (True, True)
+
+
+def test_1_until_it_is_written_no_later_run_counts_as_good(w, monkeypatch):
+    started(w)
+    hit = too_late(w, monkeypatch)
+    real = ledger_client.LedgerClient.command
+    monkeypatch.setattr(ledger_client.LedgerClient, "command", lambda self, name, args=None, **kw: Outcome("unknown") if name == "record_coverage" and args["read"]["kind"] == "failed" else real(self, name, args, **kw))
+    for _ in range(30):
+        w.minutes(ok=False)
+        if hit:
+            break
+    for _ in range(5):
+        got = w.minutes(ok=False)
+        assert got["halted"] == "coverage failure not recorded" and w.problem() is not None and usable(w)[0] is False
+    monkeypatch.setattr(ledger_client.LedgerClient, "command", real)
+    w.minutes()
+    assert rows(w, f"covhole:{hit[0][0]}:read_failed:")
+
+
+def test_1_the_state_row_is_as_before_while_it_is_off(w):
+    w.minutes()
+    assert set(w.run.state.store["row"]) == {"epoch", "nextGen", "inFlight", "owner", "claimUntil"}
+    w.run.mode = None
+    w.minutes()
+    assert set(w.run.state.store["row"]) == {"epoch", "nextGen", "inFlight", "owner", "claimUntil"}
+
+
+def test_1_the_note_survives_the_real_state_row():
+    from hosted_lv_fakes import MemTable
+    at = L._utc("2027-01-01T00:00:00+00:00")
+    text = jobs._unread_text([("req", "failed", at, at + HOUR), ("req", "failed", at, at + DAY), ("req", "unusable", at, at + HOUR), ("bill", "failed", at, at + HOUR), ("tag", "failed", at, at)])
+    assert jobs._unread_items(text) == [("bill", "failed", at, at + HOUR), ("req", "failed", at, at + DAY), ("req", "unusable", at, at + HOUR)]
+    many = jobs._unread_text([("req", "failed", at + n * HOUR, at + (n + 1) * HOUR) for n in range(400)])
+    assert jobs._unread_items(many) == [("req", "failed", at, at + 400 * HOUR)]
+
+    class Table(MemTable):
+        def create_entity(self, entity=None, **kw):
+            super().create_entity(entity, **kw)
+            return {"etag": 'W/"1"'}
+
+        def update_entity(self, entity, **kw):
+            super().update_entity(entity, **kw)
+            return {"etag": 'W/"%d"' % self.versions[(entity["PartitionKey"], entity["RowKey"])]}
+    state = jobs.TableCollectorState(Table(), "a", "prod")
+    plain = {"epoch": 1, "nextGen": 2, "inFlight": False, "owner": "", "claimUntil": 0.0}
+    etag = state.save(plain, None)
+    assert state.load()[0] == plain and "unread" not in state.table.rows[("collector", "a|prod")]
+    state.save({**plain, "unread": text}, etag)
+    assert state.load()[0] == {**plain, "unread": text}
+
+
+# ================================================================== 2: a piece at the edge of what Fal can be asked
+def edge(w, monkeypatch, feed="bill", rounds=0):
+    w.accept()
+    w.minutes(2)
+    w.days(91, every=24)
+    w.minutes(2)
+    w.caught_up()
+    assert usable(w) == (True, True)
+    for _ in range(600):
+        if len(rows(w, f"covround:{feed}:")) >= 2 + rounds:             # the two of the start, and so many since
+            break
+        w.minutes()
+    real, hit = w.run.source._facts, []
+
+    def facts(f, start, end, **kw):
+        if f == feed and old(w.run.source, start, end) and not hit and start <= w.run.source._tick_now - 89 * DAY + timedelta(minutes=2):
+            hit.append(L._fact_time(start))
+            raise les.NoAnswer("one 500 of Fal")
+        return real(f, start, end, **kw)
+    monkeypatch.setattr(w.run.source, "_facts", facts)
+    begin = w.ledger._askable_from(w.acct(), w.clock())
+    w.table.rows[(PK, "cov:" + feed)].update(sweepTo=begin, roundFrom=begin, roundAt="", sweptAt=(w.clock() - 2 * DAY).isoformat())      # its next round begins now
+    for _ in range(10):
+        w.minutes()
+        if hit:
+            return hit[0]
+    raise AssertionError("no round began at the edge")
+
+
+@pytest.mark.parametrize("feed", ["bill", "req", "tag"])
+def test_2_one_error_at_the_edge_is_read_again_and_closed(w, monkeypatch, often, feed):
+    since = edge(w, monkeypatch, feed)
+    assert w.problem() == "read_failed" and min(a for _, a, _ in gaps(w)) == since and usable(w)[0] is False
+    w.minutes(6)
+    assert not gaps(w) and w.problem() is None and usable(w) == (True, True)
+
+
+def test_2_it_is_asked_for_as_long_as_fal_answers_and_then_it_stays_open(w, monkeypatch, often):
+    since = edge(w, monkeypatch)
+    w.fal.broken.add("bill")
+    w.clock.step(hours=20)
+    w.minutes()
+    w.fal.broken.clear()
+    assert w.ledger.read_coverage(w.collector)["next"][0]["from"] == since       # nearly a day later: still the first thing wanted
+    w.caught_up(20)
+    assert not gaps(w)
+
+
+@pytest.mark.parametrize("longer", [False, True])
+def test_2_after_that_a_piece_read_whole_twice_is_a_residual_that_admin_has_to_accept(w, monkeypatch, often, longer):
+    """WorkSpace's rule (January 1, 2027). ``longer``: the gap goes on into a time that Fal still shows; that rest is read."""
+    since = edge(w, monkeypatch, rounds=2)
+    w.clock.step(hours=23)
+    accepted = w.ledger.residual_accepted
+    if longer:
+        assert max(b for _, a, b in gaps(w) if a == since) > w.ledger._again_from(w.acct(), w.clock())
+    else:
+        for r in w.ledger._rows("covhole:bill:read_failed:"):
+            w.table.rows[(PK, r["RowKey"])]["to"] = L._fact_time(L._fact_at(since) + timedelta(minutes=5))
+    w.minutes(40)
+    (row,) = [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    assert row["since"] == since and row["why"] == "read_twice_not_again" and not gaps(w)
+    assert w.problem() == "residual_undecided" and usable(w) == (False, False)
+    assert w.ledger.read_coverage(w.collector)["residual"] != accepted                     # what ADMIN accepted before does not cover it
+    w.accept()
+    w.minutes()
+    assert w.problem() is None and usable(w) == (True, True) and w.ledger._rows("covaged:")      # accepted, and still on record
+
+
+@pytest.mark.parametrize("how", ["one round", "no claim of its own", "a changed receipt"])
+def test_2_a_piece_that_was_not_read_whole_twice_blocks_for_good(w, monkeypatch, often, how):
+    since = edge(w, monkeypatch, rounds=2)
+    at = L._fact_time(L._fact_at(since) + timedelta(minutes=1))
+    there = [k for k in rows(w, "covpiece:bill:r") if w.table.rows[k]["since"] <= at < w.table.rows[k]["to"]]
+    assert len(there) > 1
+    monkeypatch.setattr(w.ledger, "_start_proven", lambda *a, **k: True)                  # only this one question is asked here
+    for k in there[1:] if how != "no claim of its own" else ():
+        if how == "one round":
+            del w.table.rows[k]
+        else:
+            w.table.rows[k]["count"] += 1
+    if how == "no claim of its own":
+        real = w.ledger._read_twice
+        monkeypatch.setattr(w.ledger, "_piece_good", lambda acct, r: r.update(run="2-1-1") or True)
+        assert real(w.acct(), "bill", since, at) == []
+        return
+    w.clock.step(hours=23)
+    w.minutes(30)
+    w.accept()
+    assert since in [a for _, a, _ in gaps(w)] and w.problem() == "read_failed" and usable(w) == (False, False)
+    assert not [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+
+
+# ================================================================== 3: the proof of a dispute after its final look
+def final(w):
+    one, two = two_disputes(w)
+    for f in (one, two):
+        read(w, [f], **moment(f)), read(w, [f], **moment(f))
+    for _ in range(3):
+        read(w, [one, two])
+    (row,) = issues(w, "resolved")
+    assert row["final"] is True and row["proof"] and not issues(w)
+    return one, two
+
+
+@pytest.mark.parametrize("how", ["gone", "changed"])
+@pytest.mark.parametrize("prefix", ["covsight:", "covfact:", "covpiece:"])
+def test_3_after_the_final_look_too_every_part_of_the_proof_has_to_be_there(w, prefix, how):
+    final(w)
+    for key in rows(w, prefix):
+        with_it = dict(w.table.rows[key])
+        if prefix == "covpiece:" and not any(key[1] in json.loads(r["runs"]) for r in w.ledger._rows("covissue:")):
+            continue
+        if how == "gone":
+            del w.table.rows[key]
+        else:
+            w.table.rows[key]["added"] = "x"
+        assert len(issues(w)) == 1 and w.problem() == "contradicted" and usable(w) == (False, False), key
+        w.table.rows[key] = with_it
+        assert not issues(w)
+
+
+def test_3_a_lost_proof_is_made_again_by_two_new_reads_and_lost_facts_never(w):
+    one, two = final(w)
+    for key in rows(w, "covsight:"):
+        del w.table.rows[key]
+    assert open_facts(w) == sorted([one[2], two[2]])
+    for f in (one, two):
+        read(w, [f], **moment(f)), read(w, [f], **moment(f))
+    assert not issues(w)
+    for _ in range(3):
+        read(w, [one, two])
+    assert issues(w, "resolved")[0]["final"] is True
+    for key in rows(w, "covfact:"):
+        del w.table.rows[key]
+    for _ in range(4):
+        read(w, [one, two])
+    assert len(issues(w)) == 1 and w.ledger.read_coverage(w.collector)["problem"] == "contradicted"       # open for good, and everything still answers
+
+
+# ================================================================== 4: recorded before the baseline, as the real writer writes it
+def older_rows(w, at):
+    acct, rid = w.acct(), str(uuid.uuid4())
+    who = dict(request_id=rid, accountFp=base.ACCOUNT, env=base.ENV, endpoint_id=base.ENDPOINT, readComplete=True)
+    w.ledger.publish_evidence(w.collector, epoch=int(acct["collectorEpoch"]), claim=int(acct["collectorClaim"]), rows=[
+        dict(kind="tag", key="vr-x:" + rid, token="vr-x", timestamp=at.isoformat(), **who),
+        dict(kind="reqterm", key="t-" + rid, ended_at=at.isoformat(), status_code=200, **who)])
+    return rid
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_4_a_tag_and_an_end_are_excused_by_the_storages_own_time(w, before):
+    """The writer puts no time of its own on them, also not on those that 5.4.4 wrote: Azure's time of the row decides."""
+    at = L._utc(w.acct()["baselineAt"])
+    if before:
+        rid = older_rows(w, at - HOUR)
+        w.clock.step(minutes=10)
+        w.table.rows[(PK, "account")]["baselineAt"] = w.clock().isoformat()
+        w.clock.step(minutes=10)
+    else:
+        w.clock.step(minutes=10)
+        rid = older_rows(w, at - HOUR)                                  # Fal's time is from before; our record of it is not
+    assert all("committedAt" not in w.table.rows[k] for k in rows(w, "ev:tag:") + rows(w, "ev:reqterm:"))
+    w.minutes(30)
+    if before:
+        assert w.ledger._history_lost(w.acct()) == [] and w.problem() is None
+    else:
+        assert w.ledger._history_lost(w.acct()) == ["ended:" + rid, "tag:" + rid + ":vr-x"] and w.problem() == "history_missing"
+
+
+def test_4_only_a_row_that_was_never_changed_and_is_strictly_older(w):
+    baseline = L._utc(w.acct()["baselineAt"])
+    rid = older_rows(w, baseline - HOUR)
+    (key,) = rows(w, "ev:tag:")
+
+    def old_enough(at, kind="tag", **over):
+        row = w.ledger._get(key[1])
+        row.update(over)
+        row.metadata["timestamp"] = at
+        return w.ledger._recorded_by(row, baseline, kind)
+    good = baseline - timedelta(seconds=6)
+    assert rid in key[1] and old_enough(good) is True
+    for at in (None, good.replace(tzinfo=None), baseline, baseline - L.COMMIT_CLOCK_SKEW, baseline + HOUR):
+        assert old_enough(at) is False
+    assert old_enough(good, "") is False                                   # a kind that the writer may change, or that has its own time
+    assert old_enough(good, token="vr-y") is False and old_enough(good, key="vr-y:" + rid) is False and old_enough(good, endpoint_id="x/y") is False
+    assert old_enough(good, committedAt=(baseline + HOUR).isoformat()) is False      # the writer's own time comes first
+
+
+# ================================================================== 5: a known send in all three lists, and a second request of one attempt
+def sent(w, second=None):
+    w.minutes()
+    at = w.clock() + timedelta(seconds=5)
+    rid = own(w, w.fal.request(at))
+    w.table.create_entity({"PartitionKey": PK, "RowKey": "attempt:old:000:01", "item": "item:old:000", "requestId": rid, "tagToken": "vr-mine", "sendingAt": at.isoformat(),
+                           "state": "submitted", "accountFp": "other", "env": "other"})
+    w.clock.step(hours=1)
+    return rid, at, lambda feed, r, model=base.ENDPOINT, value="", n="a": (feed, [L._fact_time(at), r if feed == "req" else f"{feed}-" + n * 40, r, model, value, ""])
+
+
+@pytest.mark.parametrize("feed, value", [("bill", "5"), ("tag", "vr-mine")])
+def test_5_a_bill_or_a_tag_of_our_request_for_another_model_is_a_difference(w, feed, value):
+    rid, _, f = sent(w)
+    lost = lambda *more: w.ledger._history_lost(w.acct(), [f("req", rid), *more])      # noqa: E731
+    assert lost() == [] and lost(f(feed, rid, value=value)) == []
+    assert lost(f(feed, rid, "x/y", value)) == ["send:" + rid]
+    assert lost(f(feed, rid, value=value), f(feed, rid, "x/y", value, "b")) == ["send:" + rid]
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_5_a_second_request_of_one_attempt_holds_whatever_fal_shows(w, known):
+    """WorkSpace's rule (January 1, 2027): only ADMIN's own resolution of what it cost clears it. Both requests stay on record."""
+    rid, at, f = sent(w)
+    two = own(w, w.fal.request(at))
+    if not known:                                                          # the ledger has not noted which of them was the answer
+        w.table.rows[(PK, "attempt:old:000:01")]["requestId"] = ""
+    both, want = [f("req", rid), f("req", two)], ["second:" + x for x in sorted([two] if known else [rid, two])]
+    lost = lambda *more: w.ledger._history_lost(w.acct(), [*both, *more])      # noqa: E731
+    assert lost() == want
+    assert lost(f("tag", two, value="vr-mine"), f("tag", rid, value="vr-mine", n="b"), f("bill", two, value="5"), f("bill", rid, value="5", n="b")) == want
+    w.table.rows.pop((PK, "covhistory"))                                   # as at the start: the older record is compared for the first time
+    w.minutes(30)
+    assert w.problem() == "history_missing" and usable(w) == (False, False)
+    assert {r["rid"] for r in w.facts("req")} == {rid, two} and w.row("attempt:old:000:01")
+
+
+# ================================================================== 6: Azure's limit for one text
+def azure_limit(w):
+    """A text property holds at most 32,768 characters."""
+    real, refused = w.table.submit_transaction, []
+
+    def submit(ops, **kw):
+        for o in ops:
+            for k, v in o[1].items():
+                if isinstance(v, str) and len(v) > 32768:
+                    refused.append((o[1]["RowKey"], k, len(v)))
+                    e = HttpResponseError("PropertyValueTooLarge")
+                    e.status_code = 400
+                    raise e
+        return real(ops, **kw)
+    w.table.submit_transaction = submit
+    return refused
+
+
+def test_6_many_disputes_settled_by_one_read_fit_into_azures_limit(w):
+    refused = azure_limit(w)
+    w.minutes(2)
+    w.clock.step(minutes=30)
+    facts, longest = made(w, 380), 0
+
+    def whole():
+        w.clock.step(minutes=1)
+        another_run(w)
+        n = (len(facts) + 41) // 42
+        for i in range(n):
+            send(w, facts[i * 42:(i + 1) * 42], part=i + 1, parts=n, digest=L.coverage_digest(facts), end=w.clock())
+            yield len(w.row("covread:req")["shown"])
+    list(whole())
+    read(w, [])
+    assert len(open_facts(w)) == 380
+    for _ in range(8):
+        longest = max(longest, *whole())
+        if not issues(w):
+            break
+    assert not issues(w) and not refused and 30000 < longest <= 32768
+
+
+def test_6_the_whole_way_with_380_bills_that_vanish_and_come_back(w):
+    refused, t, ids = azure_limit(w), w.clock() + timedelta(seconds=10), []
+    for i in range(380):
+        if i < 90:
+            ids.append(own(w, w.fal.request(t + i * timedelta(seconds=3))))
+        w.fal.bill(ids[i % 90], t + i * timedelta(seconds=3), nano=5)
+    w.clock.step(minutes=25)
+    w.caught_up(60)
+    w.minutes(2)
+    assert usable(w) == (True, True)
+    w.fal.hidden |= set(ids)
+    w.minutes()
+    assert w.problem() == "contradicted"
+    w.fal.hidden.clear()
+    w.caught_up(60)
+    assert not refused and not issues(w)
+
+
+# ================================================================== the second fresh look (round 4): A, B and the addition
+def residual(w, monkeypatch):
+    """A piece at the edge that failed and is out of reach now, after two whole rounds; ADMIN has accepted it."""
+    since = edge(w, monkeypatch, rounds=2)
+    w.clock.step(hours=23)
+    w.minutes(40)
+    (row,) = [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    w.accept()
+    w.minutes()
+    assert row["since"] == since and w.problem() is None and usable(w) == (True, True)
+    return row
+
+
+def test_a_the_two_reads_behind_a_residual_are_named_and_looked_at_each_time(w, monkeypatch, often):
+    row = residual(w, monkeypatch)
+    names, accepted = json.loads(row["receipts"]), w.ledger.residual_accepted
+    assert row["proof"] and len({x.split(":")[2] for x in names}) == 2 and all(w.ledger._get(x) for x in names)      # of two rounds
+    for name in names:
+        for how in ("gone", "changed"):
+            kept = dict(w.table.rows[(PK, name)])
+            if how == "gone":
+                del w.table.rows[(PK, name)]
+            else:
+                w.table.rows[(PK, name)]["count"] += 1
+            assert w.problem() == "aged_out" and usable(w) == (False, False) and w.ledger.read_coverage(w.collector)["residual"] != accepted
+            w.accept()                                                     # nor does a new acceptance help: there is nothing to accept
+            assert w.problem() == "aged_out" and any(r["RowKey"] == row["RowKey"] for r, _ in w.ledger._held(w.acct()))
+            w.table.rows[(PK, name)], w.ledger.residual_accepted = kept, accepted
+            assert w.problem() is None
+    w.table.rows[(PK, row["RowKey"])]["receipts"] = json.dumps(names[:1])       # the row itself was changed
+    assert w.problem() == "aged_out"
+
+
+@pytest.mark.parametrize("what", ["too many", "an unusable entry", "both, one after the other", "no answer"])
+def test_b_an_answer_that_cannot_be_used_never_becomes_a_residual(w, monkeypatch, often, what):
+    """250 late bills in one second, or one whose ID nobody can use: Fal did answer, so this is not "could not be read"."""
+    since = edge(w, monkeypatch, rounds=2)
+    at = L._fact_at(since) + timedelta(seconds=30)
+    if what == "no answer":
+        w.fal.broken.add("bill")
+    elif what == "an unusable entry":
+        w.fal.bills[("not-an-id", 0)] = dict(request_id="not-an-id", endpoint_id=base.ENDPOINT, at=at, nano=5, tag=None, seen_from=at)
+    else:
+        for i in range(250):
+            w.fal.bill(str(uuid.uuid4()), at, nano=5)
+    w.minutes(8)
+    word = "read_failed" if what == "no answer" else "answer_not_usable"
+    assert word in [p for p, a, b in gaps(w) if a <= L._fact_time(at) < b] and w.problem() is not None
+    if what.startswith("both"):                                            # and then Fal does not answer at all any more
+        w.fal.broken.add("bill")
+        w.minutes(3)
+        assert {"read_failed", "answer_not_usable"} <= {p for p, _, _ in gaps(w)}
+    w.clock.step(hours=23)
+    w.fal.broken.clear()
+    w.minutes(40)
+    w.accept()
+    w.minutes()
+    if what == "no answer":
+        assert w.problem() is None and usable(w) == (True, True) and [r for r in w.ledger._rows("covaged:") if r["state"] == "residual"]
+    else:
+        assert "answer_not_usable" in [p for p, _, _ in gaps(w)] and w.problem() is not None and usable(w) == (False, False)
+
+
+def test_b_a_read_in_parts_keeps_what_was_wrong_in_it(w):
+    w.minutes(2)
+    w.clock.step(minutes=10)
+    at = w.clock() - timedelta(minutes=5)
+    facts = [[L._fact_time(at), "bill-" + "a" * 40, str(uuid.uuid4()), base.ENDPOINT, "5", ""]]
+    another_run(w)
+    assert send(w, facts, feed="bill", part=1, parts=2, digest="0" * 64)["state"] == "partial"
+    assert {p for p, _, _ in gaps(w)} == {"unfinished", "bill_not_recorded"}       # the second part never comes
+    w.clock.step(minutes=2)
+    another_run(w)
+    assert w.problem() in ("unfinished", "bill_not_recorded") and usable(w)[0] is False
+
+
+def test_b_what_the_reader_says_about_an_answer(w):
+    """No answer, an answer it cannot use, and the same again from what this run remembers of it."""
+    w.minutes(2)
+    source, now = w.run.source, w.clock()
+    source.reader.begin(None)
+    source._tick_now, source._feeds = now, {}
+    said = lambda: (source._read_facts("bill", "check", now - HOUR, now - HOUR / 2, 1), source.coverage_reads[-1][1])[1]       # noqa: E731
+    w.fal.broken.add("bill")
+    assert said() == "failed" and said() == "failed"
+    w.fal.broken.clear()
+    source.reader.begin(None)
+    source.coverage_reads, source.coverage_tried = [], []
+    w.fal.bills[("x", 0)] = dict(request_id="x", endpoint_id=base.ENDPOINT, at=now - 0.9 * HOUR, nano=5, tag=None, seen_from=now - HOUR)
+    assert said() == "unusable" and said() == "unusable"
+    source.reader.begin(None)
+    source.reader.send = lambda *a, **k: (200, b"{not json")
+    assert said() == "unusable" and said() == "unusable"
+    assert {k for _, k, _, _ in source.coverage_open()} == {"unusable"}
+
+
+def test_two_looks_at_the_last_minutes_are_not_read_twice(w):
+    """Both rounds of the start ran while the time was minutes old; a bill that came half an hour later was in neither."""
+    w.minutes(6)
+    acct = w.acct()
+    lo, hi = acct["baselineAt"], w.cov("bill")["settledTo"]
+    lo = L._fact_time(L._utc(lo))
+    hi = max(hi, L._fact_time(L._fact_at(lo) + timedelta(minutes=1)))
+    assert w.ledger._start_proven(acct, "bill", w.cov("bill")) and w.ledger._read_twice(acct, "bill", lo, hi) == []
+    for k in rows(w, "covpiece:bill:r"):                                    # the same two, had they been made two hours after it
+        r = w.table.rows[k]
+        r["at"] = (L._fact_at(hi) + L.COVERAGE_OVERLAP).isoformat()
+        r["receipt"] = w.ledger._hash(r["RowKey"], {a: b for a, b in r.items() if a not in ("PartitionKey", "RowKey", "receipt")})
+    assert len({x.split(":")[2] for x in w.ledger._read_twice(acct, "bill", lo, hi)}) == 2
