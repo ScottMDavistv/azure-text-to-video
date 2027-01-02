@@ -10,13 +10,14 @@ type Stills = { pictures: { name: string; src: string }[]; cuts: Version['cuts']
 const NAMES = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth', 'Ninth', 'Tenth', 'Eleventh', 'Twelfth'].map(n => n + ' appearance')
 
 // Release 5.4: a logo on a finished video. The description only fills in the form; the form is what is approved.
-export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, money, waiting, onSend, onSent }: {
+export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, voiceLeftOut, money, waiting, onSend, onSent }: {
   films: FilmsApi
   project: string
   video: string
   seconds: number
   shots: number[]                    // the length of every shot of the finished video, in order
   voiceFrom: Version | null         // the newest voice-over of this video: it can be kept
+  voiceLeftOut: boolean             // the newest one has a voice or a tone of 5.5, which this Studio cannot ask for
   money: VersionMoney | null
   waiting: boolean                   // an approval for this video is still being confirmed
   onSend: (seen: Prepared) => Promise<unknown>
@@ -153,6 +154,7 @@ export function StudioLogo({ films, project, video, seconds, shots, voiceFrom, m
       <StudioWaiting waiting={line} stay />
       {voiceFrom?.voice && <label><input type="checkbox" checked={keepVoice} disabled={!!busy} onChange={event => change(() => setKeepVoice(event.target.checked))} />{' '}
         Keep the voice-over from your last version ({voiceFrom.voice.languages.map(x => LANGUAGES[x.language]).join(', ')})</label>}
+      {voiceLeftOut && <p role="status">Your last voice-over uses a voice that this Studio cannot make again. The new version will have the logo only.</p>}
       {seen && <div className="studio-cost" aria-label="Logo price"><span>Most this can cost</span><strong>{smallUsd(seen.preview.maxMicro)}</strong><span className="muted">No text to video charge.</span></div>}
       {seen ? <button type="button" className="primary" disabled={!!busy || waiting || !!seen.same || !!seen.preview.tooLong.length} onClick={() => void make()}>Make the new video</button>
         : <button type="button" className="primary" disabled={!!busy || !logo} onClick={() => void check()}>Check the price</button>}

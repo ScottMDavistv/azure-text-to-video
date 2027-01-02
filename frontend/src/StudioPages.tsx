@@ -269,7 +269,7 @@ export function StudioPages(parts: StudioExtras & {
     else {
     const common = { films: films!, owner, saveFile, shots: picked.build?.film.map(p => p.seconds) ?? [], project: projectId, video: picked.id, seconds, money: versions.money, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
     body = <>{picker}{!seconds || !films ? <section className="studio-card"><p>Reading this video…</p></section>
-      : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} />}</>
+      : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} voiceLeftOut={!!lastVoice && !newestVoice} />}</>
     }
   }
   const intro = page === 'voice' || page === 'logo' ? 'The picture stays the same. No shot is rendered again.' : ''

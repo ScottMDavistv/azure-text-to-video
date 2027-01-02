@@ -24,6 +24,7 @@ spec = importlib.util.spec_from_file_location("base", Path(__file__).with_name("
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 ANSWERS = json.loads((FILES / "r55-versions.json").read_text(encoding="utf-8"))
+ANSWERS["hd last"] = [ANSWERS["mixed"][0], "", {**ANSWERS["mixed"][2], "versions": [v for v in ANSWERS["mixed"][2]["versions"] if v["version_id"][-1] in "123"]}]
 
 
 def main():
@@ -117,6 +118,18 @@ def main():
             rows.filter(has_text="logo").get_by_role("button").first.click()
             playing(3, "en")
             base.picture(page, "31-way-back-playing")
+            assert not page.problems, page.problems
+            said = page.get_by_text("Your last voice-over uses a voice that this Studio cannot make again. The new version will have the logo only.")
+            keep = page.get_by_text("Keep the voice-over from your last version")
+            base.go(page, "Add a logo")                                                            # the newest has eleven ordinary voices
+            expect(keep).to_be_visible()
+            expect(said).to_have_count(0)
+            shown[0] = "hd last"
+            watch()
+            base.go(page, "Add a logo")                                                            # the newest has HD voices and a tone
+            expect(said).to_be_visible()
+            expect(keep).to_have_count(0)
+            base.picture(page, "32-way-back-logo")
             assert not page.problems, page.problems
             for name in ("Add a voice-over", "Add a logo"):
                 base.go(page, name)
