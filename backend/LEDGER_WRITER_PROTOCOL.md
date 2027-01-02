@@ -752,9 +752,10 @@ fact known from its time unchanged, every bill and every tag is in the ledger wi
 list is settled, or earlier. A list is settled two hours after its time. Otherwise `problem` is `gap`, `contradicted`,
 `conflict`, `bill_not_recorded`, `tag_not_recorded` or `scope_changed`.
 - kinds: `recent` goes on from what is covered; `sweep` reads an old piece again; `check` reads the place of a contradiction
-again. Without facts: `failed`, it is proven that nothing came: the list was never asked for, no connection was made, or Fal
-itself answered with an error; `unusable`, everything else: an answer that could not be read or taken, a part of one, one that came too
-late, or a run that stopped before anybody knew; `dense`, a piece
+again. Without facts: `failed`, it is proven that nothing came: the list was never asked for, the transport itself
+says that it ran out of time while connecting, or Fal itself answered with an error; `unusable`, everything else: an answer that could
+not be read or taken, a part of one, one that came too late, any other fault of the connection (also a refused one or an unknown name),
+or a run that stopped before anybody knew; `dense`, a piece
 holds more than a run can carry, so the next one is half as long.
 
 ### A contradiction

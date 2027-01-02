@@ -84,8 +84,9 @@ class ReadFailed(Exception):
 
 
 class NoAnswer(ReadFailed):
-    """Proven: nothing of the list came. It was never asked for, no connection was made, or Fal itself answered with an error. Every
-    other ``ReadFailed`` is an answer that this reader cannot use, a part of one, one that came too late, or not known."""
+    """Proven: nothing of the list came. It was never asked for, the transport itself says that it ran out of time while connecting, or
+    Fal itself answered with an error. Every other ``ReadFailed`` is an answer that this reader cannot use, a part of one, one that came
+    too late, or not known: also a refused connection."""
 
 
 class TooMuch(ReadFailed):
