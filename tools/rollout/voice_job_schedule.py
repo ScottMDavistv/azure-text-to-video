@@ -325,7 +325,9 @@ def verdict(looks, now):
             except ODD:
                 continue
         gone = {n for n, (_, _, r) in _readable(early, []).items() if r.get("status") == "Failed" and r.get("over") is True}      # the newest word before that day
-        # the same for a failed run that the looks used above still show: that it was over before that day is there only a limit, so it needs the same proof
+        # and no look inside that day may contradict it
+        gone -= {r.get("name") for x in near for r in _listed(x) if r.get("end") is None and r.get("over") is not True}
+        # the looks used above can still show a failed run that ended before that day only by its limit. A limit is no proof, so it needs the same proof
         begun = _readable(used, [])
         names -= {m["name"] for m in most if begun[m["name"]][1] is None and _at(m["end"]) <= first and m["name"] not in gone}
         names |= {n for n, (_, end, r) in _readable(mine, []).items() if (end <= first if end is not None else n in gone and r.get("status") == "Failed" and r.get("over") is True)}

@@ -705,6 +705,15 @@ def test_the_last_look_before_the_judged_day_needs_the_same_proof_as_an_older_on
     assert got["verdict"] == ("OK" if good else "HOLD") and any("in the lasting log and in no list" in w for w in got["why"]) is not good, got
 
 
+def test_a_look_inside_the_judged_day_that_still_shows_a_copy_ends_an_early_proof():
+    first = END - vs.DAY
+    failed = {"name": "failed", "status": "Failed", "start": (first - timedelta(minutes=80)).isoformat(), "end": None, "over": True}
+    def judged(word):
+        return vs.verdict([look(first - timedelta(minutes=30), [failed, EARLY], logged=[]), look(first + timedelta(hours=5), [{**failed, "over": word}, EARLY], logged=[]),
+                           look(first + timedelta(hours=10), [failed, EARLY], logged=[]), look(END - timedelta(minutes=5), [EARLY], logged=["failed-x1"]), look(END, [EARLY], logged=[])], END)
+    assert judged(True)["verdict"] == "OK" and judged(False)["verdict"] == "HOLD" and any("in the lasting log and in no list" in w for w in judged(False)["why"])
+
+
 def test_an_early_proof_ends_when_a_later_look_contradicts_it():
     first = END - vs.DAY
     ago = lambda m: (first - timedelta(minutes=m)).isoformat()  # noqa: E731
