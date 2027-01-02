@@ -98,7 +98,7 @@ def plan(**over):
 class World:
     def __init__(self, tmp):
         self.tmp, self.file, self.folder = tmp, tmp / "world.json", tmp / "run"
-        self.plan, self.pace = plan(), 0.001
+        self.plan, self.pace = plan(), 0.003
         reader = job("job-reader", every=25, report={"pass": True, "epoch": 9, "generation": 0})
         self.again = 0
         self.save({"parts": {"job-voice": job("job-voice"), "job-reader": reader, "ca-api": app("ca-api")}, "logs": {}, "reports": {"read-ledger": FACTS, "read-services": {"stopped": True, "waiting": 0, "stops": 4}, "ask-api": {"pass": True}, "'check': 'starts'": {"pass": True}},
