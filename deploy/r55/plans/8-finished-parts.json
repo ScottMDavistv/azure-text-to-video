@@ -189,7 +189,9 @@
     "pass": true,
     "readable": true,
     "happywan": "covered",
-    "current": true
+    "current": true,
+    "prices": "as published",
+    "exact": true
    },
    "keep": [
     "ends",

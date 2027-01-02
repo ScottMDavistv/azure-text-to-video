@@ -14,14 +14,14 @@ from test_r55_rollout_rehearsal import Real
 
 R55 = ROOT / "deploy/r55"
 SIX, SEVEN, HOME = R55 / "r246/6-fal-record.json", R55 / "r246/7-fal-record-decides.json", R55 / "back/r246-record.json"
-EIGHT = R55 / "r246/8-late-bills.json"
+NINE = R55 / "r246/9-late-bills.json"
 TWO = R55 / "plans/2-ledger-and-jobs.json"
 read = lambda p: json.loads(p.read_text())  # noqa: E731
 steps = lambda p: {s["id"]: s for g in read(p)["stages"] for s in g["steps"]}  # noqa: E731
-BEFORE = {SIX: {}, SEVEN: {"writer": "record", "reader": "both"}, HOME: {"writer": "record", "reader": "both"}, EIGHT: {"writer": "enforce", "reader": "only"}}        # how LEDGER_COVERAGE is when each begins
+BEFORE = {SIX: {}, SEVEN: {"writer": "record", "reader": "both"}, HOME: {"writer": "record", "reader": "both"}, NINE: {"writer": "enforce", "reader": "only"}}        # how LEDGER_COVERAGE is when each begins
 
 
-@pytest.mark.parametrize("path", [SIX, SEVEN, EIGHT], ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", [SIX, SEVEN, NINE], ids=lambda p: p.stem)
 def test_neither_plan_can_be_sealed_before_r246_has_passed(path, tmp_path, capsys):
     for n in ("v.json", "s.json"):
         (tmp_path / n).write_text("{}")
@@ -56,7 +56,7 @@ def test_first_it_records_then_it_decides_and_each_word_is_the_right_one():
 
 
 def test_each_stands_on_the_receipts_of_what_it_needs():
-    for path, name in ((SIX, "2-ledger-and-jobs"), (SEVEN, "6-fal-record"), (HOME, "6-fal-record"), (BACK, "7-fal-record-decides"), (EIGHT, "7-fal-record-decides")):
+    for path, name in ((SIX, "2-ledger-and-jobs"), (SEVEN, "6-fal-record"), (HOME, "6-fal-record"), (BACK, "7-fal-record-decides"), (NINE, "7-fal-record-decides")):
         plan = read(path)
         v = values(plan)
         assert sealed(plan, v)["built_on"][-1]["name"] == name
@@ -95,10 +95,10 @@ def test_the_way_back_from_deciding_needs_plan_7_and_works_also_when_it_stopped_
 
 
 def test_the_late_bills_are_one_step_with_exactly_the_value_that_admin_accepted():
-    plan, seven = read(EIGHT), read(SEVEN)
+    plan, seven = read(NINE), read(SEVEN)
     for k in ("parts", "guards", "gates", "ledger_probe", "ledger_fresh_seconds"):
         assert plan[k] == seven[k], k
-    (step,) = steps(EIGHT).values()
+    (step,) = steps(NINE).values()
     assert step["part"] == "writer" and step["env"] == {"LEDGER_COVERAGE_RESIDUAL": "@@RESIDUAL@@"} and "image" not in step and step["quiet_seconds"] == 300
     before, after = plan["probes"][step["before"][0]], plan["probes"][step["probes"][0]]
     assert before["command"] == after["command"] and before["command"][-1] == "deciding"
@@ -116,7 +116,7 @@ def test_the_late_bills_are_one_step_with_exactly_the_value_that_admin_accepted(
 
 def test_the_page_names_every_plan_the_order_and_what_a_doubt_means_while_only_recording():
     text = (R55 / "r246/README.md").read_text()
-    for p in (SIX, SEVEN, EIGHT, HOME, BACK):
+    for p in (SIX, SEVEN, NINE, HOME, BACK):
         assert f"{p.name}`" in text, p.name
     assert "the Fal keys, **6, 7**" in text and "both Stops of the ledger stay set" in text and "does not clear a known doubt" in text and "decides-writer" in text
 
@@ -248,7 +248,7 @@ pwsh = pytest.mark.skipif(not shutil.which("pwsh"), reason="needs PowerShell 7")
 
 
 @pwsh
-@pytest.mark.parametrize("path,after", [(SIX, ("record", "both")), (SEVEN, ("enforce", "only")), (HOME, None), (EIGHT, ("enforce", "only"))], ids=lambda x: getattr(x, "stem", ""))
+@pytest.mark.parametrize("path,after", [(SIX, ("record", "both")), (SEVEN, ("enforce", "only")), (HOME, None), (NINE, ("enforce", "only"))], ids=lambda x: getattr(x, "stem", ""))
 def test_each_runs_from_the_first_read_to_the_receipt(tmp_path, page, path, after):  # noqa: F811
     w = stood(tmp_path, page, path)
     assert w.run("-CheckOnly") == 0 and w.changes == [], w.said[-3000:]
