@@ -10,5 +10,6 @@
  "lists_sha256": "f04453c109aba88ffa3782678c1d778f8f39837aa0cbd00a2ee49483b0b4781d",
  "reads_sha256": "a0686204f2d92b1a7c71eb5153d85e1358fc57f41c6b0fa2480baf2d3e9bbe18",
  "repository": "v43/bc54864a6f2a/studio",
- "registry": "acrv437adb5497afca.azurecr.io"
+ "registry": "acrv437adb5497afca.azurecr.io",
+ "engine_sha256": "27176b8a4fa065b30b583a707f91aecc8a1149390ff5c1e24536a02adb2244e9"
 }

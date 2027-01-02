@@ -171,6 +171,7 @@ def needs_way_back(plan, leave_out=()):
 
 def prepared(plan, values, receipt, root):
     """The image and the page in ``values`` are exactly those of the receipt, and the receipt is about the reviewed program."""
+    _need(receipt.get("settled") is True, "the receipt of Studio's way back does not say that every opening of the registry is settled")
     way = plan["way_back"]
     build = json.loads((root / way["build"]).read_text(encoding="utf-8"))
     _need(receipt.get("step") == "studio-back-build" and receipt.get("result") == "PASS", "the build of Studio's way back has no PASS")
@@ -181,7 +182,7 @@ def prepared(plan, values, receipt, root):
     _need("STUDIO_IMAGE" not in values or values["STUDIO_IMAGE"] != image, "Studio's new image and its way back are the same")
 
 
-def seal(plan, values, *, root, job=None, leave_out=()):
+def seal(plan, values, *, root, job=None, leave_out=(), built=None):
     """``values["START"]``: how every part is now (``--start``). ``job``: the voice job, if it is not to come from there."""
     values = dict(values)
     start, built_on = values.pop("START", None), values.pop("BUILT_ON", None)
@@ -219,6 +220,8 @@ def seal(plan, values, *, root, job=None, leave_out=()):
     _need(bool(plan["stages"]) is not (plan.get("look_only") is True), "nothing is left to do" if not plan.get("look_only") else "a plan that only looks changes nothing")
     if not needs_way_back(plan):
         plan.pop("way_back", None)
+    elif built:                                                  # the sealed plan, and so its own hash, names the one receipt that it rests on
+        plan["way_back"]["receipt"] = built
     if job is not None and "@@VOICE_EVENT@@" in json.dumps(plan):
         values["VOICE_EVENT"] = voice_event(job)
     used = set()
@@ -291,23 +294,27 @@ def main(argv=None):
     p.add_argument("--receipts", nargs="+", required=True)
     p.add_argument("--looks", type=Path, help="plan 4 only: the folder of the looks at the voice job; a whole day must be OK")
     p.add_argument("--way-back", type=Path, help="the receipt of the build of Studio's way back (back/build_studio.ps1)")
+    p.add_argument("--way-back-sha256", default="", help="the SHA-256 of exactly that receipt, as ADMIN approved it")
     p.add_argument("--leave-out", nargs="*", default=[])
     a = p.parse_args(argv)
     try:
         _need(not a.out.exists(), f"{a.out} is there already")
         held = json.loads(a.plan.read_text(encoding="utf-8")).get("held_for")
         _need(not held, f"this plan is not for this release; it waits for {held}")
-        raw = json.loads(a.plan.read_text(encoding="utf-8"))
+        raw, built = json.loads(a.plan.read_text(encoding="utf-8")), None
         if needs_way_back(raw, a.leave_out):
             _need(a.way_back, "after this Studio cannot go back to plain 5.4.4; the receipt of its prepared way back is missing (--way-back)")
-            prepared(raw, json.loads(a.values.read_text(encoding="utf-8-sig")), json.loads(a.way_back.read_text(encoding="utf-8-sig")), a.plan.resolve().parents[1])
+            kept = a.way_back.read_bytes()
+            built = sha256(kept).hexdigest()
+            _need(a.way_back_sha256 == built, "the receipt of Studio's way back is not the approved one (--way-back-sha256)")
+            prepared(raw, json.loads(a.values.read_text(encoding="utf-8-sig")), json.loads(kept.decode("utf-8-sig")), a.plan.resolve().parents[1])
         if "@@VOICE_EVENT@@" in a.plan.read_text(encoding="utf-8"):
             _need(a.looks, "the voice job may look every minute only after a day of watching (--looks)")
             part = next(s["part"] for g in json.loads(a.plan.read_text(encoding="utf-8"))["stages"] for s in g["steps"] if "@@VOICE_EVENT@@" in json.dumps(s))
             bad = schedule.ready(schedule.read_looks(a.looks), datetime.now(timezone.utc), json.loads(a.start.read_text(encoding="utf-8-sig")).get(part))
             _need(not bad, "the watching is not good enough yet: " + "; ".join(bad))
         text = seal(json.loads(a.plan.read_text(encoding="utf-8")), {**json.loads(a.values.read_text(encoding="utf-8-sig")), "START": json.loads(a.start.read_text(encoding="utf-8-sig")), "BUILT_ON": chain(a.receipts)},
-                    root=a.plan.resolve().parents[1], leave_out=a.leave_out)
+                    root=a.plan.resolve().parents[1], leave_out=a.leave_out, built=built)
     except (NotWhole, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
         print(f"NOT SEALED: {exc if not isinstance(exc, KeyError) else 'missing ' + str(exc)}")
         return 2

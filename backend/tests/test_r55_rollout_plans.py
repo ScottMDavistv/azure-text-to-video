@@ -139,7 +139,7 @@ def test_a_part_that_stays_off_is_left_out_and_a_wrong_name_is_refused(tmp_path,
     monkeypatch.setattr(sp, "chain", lambda paths: built(plan))
     args = [str(MP4), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "start.json"), "--receipts", "receipt.json"]
     assert sp.main(args) == 2 and "--way-back" in capsys.readouterr().out                # its second half needs Studio's prepared way back; what the receipt must say: test_r55_way_back_build.py
-    args += ["--way-back", str(tmp_path / "v.json")]
+    args += ["--way-back", str(tmp_path / "v.json"), "--way-back-sha256", sha256((tmp_path / "v.json").read_bytes()).hexdigest()]
     monkeypatch.setattr(sp, "prepared", lambda *a: None)
     assert sp.main(args) == 0 and sha256((tmp_path / "out.json").read_bytes()).hexdigest() in capsys.readouterr().out
     assert sp.main(args) == 2 and "there already" in capsys.readouterr().out               # a sealed plan is never written over

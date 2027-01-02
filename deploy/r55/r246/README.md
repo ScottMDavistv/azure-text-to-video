@@ -18,7 +18,7 @@ The keys come first, because no Fal key should be replaced while the whole histo
 
 **Plan 7 has two limits, and the earlier one counts:**
 1. About **March 20, 2027,** when the baseline is 89 days old.
-2. **200 requests to Fal** in the ledger. Above that, the ledger no longer compares the record with the old list (`fits`), so the check `coverage` says no for good: plan 6 cannot end and plan 7 cannot begin. **Each shot that is sent uses one, and so does each repeat:** a shot that is sent again, a redo, and a shot that fails. A video of 12 shots uses at least 12. Voice-overs, logos, translations and saved clips use none.
+2. **200 requests to Fal** in the ledger. **ADMIN's rule (January 2, 2027): plan 6 starts only if the live number, read before with his approval, is 150 or less. Above 150 it does not start, and ADMIN gets a new question first. Between plans 6 and 7: one day and one video, not more.** Above that, the ledger no longer compares the record with the old list (`fits`), so the check `coverage` says no for good: plan 6 cannot end and plan 7 cannot begin. **Each shot that is sent uses one, and so does each repeat:** a shot that is sent again, a redo, and a shot that fails. A video of 12 shots uses at least 12. Voice-overs, logos, translations and saved clips use none.
 
 **Condition: the present number is read, with ADMIN's approval, before plan 6 is planned.** There has to be room for everything that is made until plan 7 is done, also for the video between the two.
 
