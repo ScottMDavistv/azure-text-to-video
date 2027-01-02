@@ -311,7 +311,8 @@ def verdict(looks, now):
         if newest["every"] not in (BEFORE, AFTER) or newest["every"] == AFTER and not (newest["back"]["approved"] is True and newest["back"]["open"] is False):
             hold.append("the way back is not approved for the job as it is, or an earlier attempt is open")
         out["missed"] = missed(near, now)
-        names = {r["name"] for x in looks if isinstance(x, dict) for r in _listed(x) if isinstance(r.get("name"), str)}
+        # only a run that was read whole and is counted above answers a name in the log: not one of an older look, or of a look at another job
+        names = {n for n, (begin, end, r) in _readable([x for x in used if x["job"].lower() == newest["job"].lower()], []).items() if any(n == m["name"] for m in most)}
         unseen = sorted({g for x in near for g in x["logged"] if not any(g == n or g.startswith(n + "-") for n in names)})
         if unseen:
             hold.append(f"{len(unseen)} runs are in the lasting log and in no list, the first {unseen[0]}")

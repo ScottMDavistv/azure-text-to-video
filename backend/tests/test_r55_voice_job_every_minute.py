@@ -613,3 +613,15 @@ def test_6_a_broken_look_in_between_hides_no_proven_fault(broken):
         next(x for x in looks if x["at"] == over.isoformat()).update(broken)
         got = vs.verdict(looks, END)
         assert got["verdict"] == "BACK" and "a and b ran at the same time" in got["why"], (over, got)
+
+
+def test_only_a_counted_run_of_this_job_answers_a_name_in_the_lasting_log():
+    """WorkSpace, V12b round 5, HIGH 1: a look from before the chain, or at another job, says nothing about a run that the log names."""
+    def judge(*older, run=()):
+        return vs.verdict([*older, look(END, [EARLY, *run], logged=["hidden-x1"])], END)
+    hidden = r("hidden", END - timedelta(hours=3))
+    assert judge(run=[hidden])["verdict"] == "OK"
+    for older in ([look(END - timedelta(days=5), [EARLY, hidden], logged=[])] + [look(END - timedelta(days=2), [EARLY], logged=[])], [look(END - timedelta(hours=1), [EARLY, hidden], logged=[], job="/another/job")], []):
+        got = judge(*older)
+        assert got["verdict"] == "HOLD" and (any("in the lasting log and in no list" in w for w in got["why"]) or older[-1:] and older[-1]["job"] != "/the/job"), got
+    assert judge(run=[{**hidden, "start": "yesterday"}])["verdict"] == "HOLD"                      # listed, but nobody knows when it ran
