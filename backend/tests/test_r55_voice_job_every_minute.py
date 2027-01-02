@@ -319,7 +319,7 @@ def r(name, start, minutes=1.0):
 
 
 def look(at, runs, logged=None, **over):
-    return {"job": "/the/job", "every": 60, "rest": "r" * 64, "size": dict(vs.SIZE), "back": {"sha256": "b" * 64, "approved": True, "open": False}, **over, "at": at.isoformat(), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
+    return {"job": "/the/job", "every": 60, "rest": "r" * 64, "size": dict(vs.SIZE), "back": {"sha256": "b" * 64, "approved": True, "open": False}, **over, "at": at.isoformat(), "seen": over.get("seen", at.isoformat()), "face": over.get("face", "f" * 64), "runs": runs, "logged": [x["name"] + "-abc12" for x in runs] if logged is None else logged}
 
 
 DAY = datetime(2027, 1, 13, tzinfo=timezone.utc)
@@ -329,7 +329,7 @@ EARLY, END = r("early", DAY - timedelta(hours=1)), DAY + timedelta(days=1, minut
 def test_one_run_at_a_time_known_whole_and_within_the_limit_is_ok(tmp_path, capsys):
     busy = [r(f"r{n:02d}", DAY + timedelta(minutes=15 * n), 14.9) for n in range(96)]
     got = vs.verdict([look(END, [EARLY, *busy])], END)
-    assert got["verdict"] == "OK" and 510 < got["last24h"] < 519 and 510 < got["days"]["2027-01-13"] < 519 and got["days"]["2027-01-12"] is None
+    assert got["verdict"] == "OK" and 510 < got["last24h"] < 519 and 510 < got["days"]["2027-01-13"] < 519 and "2027-01-12" not in got["days"] and got["days"]["2027-01-14"] is None
     (tmp_path / "look-1.json").write_text(json.dumps(look(END, [EARLY, *busy])))
     assert vs.main(["watch", str(tmp_path)], END) == 0 and json.loads(capsys.readouterr().out)["verdict"] == "OK"
     for name, doc, code in (("plan", live(), 0), ("check", live(), 2), ("back", live(), 2)):
@@ -459,13 +459,21 @@ def test_each_look_holds_on_to_the_one_right_before_it():
     assert gone["verdict"] == "HOLD" and "gone from the list" in " ".join(gone["why"])
 
 
+START = {"id": "/THE/job", "face": "f" * 64}
+
+
+def day(**over):
+    """Looks of a whole day, newest first, at the job that still looks every five minutes."""
+    return [look(END - timedelta(minutes=30 * n), [EARLY], **{"every": 300, **over}) for n in range(48)]
+
+
 def test_a_missed_look_is_named_and_a_whole_day_is_needed_before_every_minute(tmp_path):
-    every = [look(END - timedelta(minutes=30 * n), [EARLY]) for n in range(48)]
-    assert vs.verdict(every, END)["missed"] == [] and vs.ready(every, END) == []
+    every = day()
+    assert vs.verdict(every, END)["missed"] == [] and vs.ready(every, END, START) == []
     hole = [x for n, x in enumerate(every) if n not in (10, 11)]
     got = vs.verdict(hole, END)
-    assert got["verdict"] == "OK" and len(got["missed"]) == 1 and vs.ready(hole, END) == got["missed"]
-    assert "only 5 looks" in vs.ready(every[:5], END)[0] and vs.ready([], END)
+    assert got["verdict"] == "OK" and len(got["missed"]) == 1 and vs.ready(hole, END, START) == got["missed"]
+    assert "only 5 looks" in vs.ready(every[:5], END, START)[0] and vs.ready([], END, START)
     assert vs.main(["late", str(tmp_path)], END) == 2
     (tmp_path / "look-1.json").write_text(json.dumps(every[1]))
     assert vs.main(["late", str(tmp_path)], END) == 0 and vs.main(["late", str(tmp_path)], END + timedelta(minutes=31)) == 2
@@ -479,3 +487,109 @@ def test_every_minute_cannot_be_sealed_without_the_watching(tmp_path, capsys):
     args = [str(root / "deploy/r55/plans/4-voice-every-minute.json"), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "s.json"), "--receipts", "r"]
     assert sp.main(args) == 2 and "only after a day of watching" in capsys.readouterr().out
     assert sp.main([*args, "--looks", str(tmp_path)]) == 2 and "not good enough yet" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ the fresh look at V12b, January 1, 2027
+def test_1_the_looks_are_about_the_job_in_the_sealed_start_and_its_way_back_is_approved():
+    assert vs.ready(day(), END, START) == []
+    for start in ({**START, "id": "/another"}, {**START, "face": "e" * 64}, {}, None, {"id": "/the/job"}):
+        assert "sealed start" in vs.ready(day(), END, start)[0], start
+    for over in ({"back": {"approved": False, "open": False}}, {"back": {"approved": True, "open": True}}, {"back": {}}):
+        looks = day()
+        looks[0].update(over)
+        assert vs.verdict(looks, END)["verdict"] == "OK" and vs.ready(looks, END, START), over              # also while it looks every 300 s
+    assert "every 300 seconds" in vs.ready(day(every=60), END, START)[0]
+    assert "one job" in vs.ready([*day()[:-1], {**day()[-1], "job": "/another"}], END, START)[0]
+
+
+def test_1_a_whole_day_is_a_day_and_not_a_number_of_looks():
+    short = [look(END - timedelta(minutes=n), [EARLY], every=300) for n in range(41)]
+    assert "whole day" in " ".join(vs.ready(short, END, START))
+    half = [look(END - timedelta(minutes=30 * n), [EARLY], every=300) for n in range(40)]                  # 19.5 hours
+    assert "whole day" in " ".join(vs.ready(half, END, START))
+    same = [look(END - timedelta(minutes=55 * n), [EARLY], every=300) for n in range(26)] * 2              # one look twice is one look
+    assert "only 2" in vs.ready(same, END, START)[0]
+
+
+def failed(name, start, **over):
+    return {**r(name, start), "status": "Failed", "end": None, "over": True, **over}
+
+
+def test_3_one_failed_run_without_an_end_is_no_reason_to_go_back():
+    at = DAY + timedelta(hours=3)
+    later = [r("b", at + timedelta(hours=1)), r("c", at + timedelta(hours=2))]
+    got = vs.verdict([look(END, [EARLY, failed("a", at), *later])], END)
+    assert got["verdict"] == "OK" and got["last24h"] == pytest.approx((900 + 120) * vs.second() / 10_000)       # counted with the most that it can have been
+    unproven = vs.verdict([look(END, [EARLY, failed("a", at, over=False), *later])], END)
+    assert unproven["verdict"] == "HOLD" and "a run has no proven end" in unproven["why"]
+    soon = vs.verdict([look(END, [EARLY, failed("a", at), r("b", at + timedelta(minutes=2))])], END)
+    assert soon["verdict"] == "HOLD" and "whether b ran beside it is not known" in " ".join(soon["why"])
+    seen = [look(at + timedelta(minutes=1), [EARLY, failed("a", at, over=False)]), look(END, [EARLY, failed("a", at), r("b", at + timedelta(minutes=2))])]
+    assert vs.verdict(seen, END)["verdict"] == "OK"                                                        # a list showed it failed before b began
+    beside = vs.verdict([look(END, [EARLY, r("long", at - timedelta(minutes=5), 10), failed("a", at)])], END)
+    assert beside["verdict"] == "BACK"                                                                    # it began while another one was there: that is proven
+
+
+def test_3_only_what_touches_the_last_day_is_judged():
+    """Two at once, three days ago: BACK then, and nothing of it today."""
+    old, two = DAY - timedelta(days=2), [r("a", DAY - timedelta(days=2, hours=1), 30), r("b", DAY - timedelta(days=2, minutes=50), 5)]
+    then = [look(old, [r("first", old - timedelta(days=2)), *two])]
+    assert vs.verdict(then, old)["verdict"] == "BACK"
+    today = [look(END - timedelta(minutes=30 * n), [*two, EARLY]) for n in range(48)]
+    assert vs.verdict([*then, *today], END)["verdict"] == "OK"
+    assert vs.verdict([{"at": old.isoformat()}, {**then[0], "job": "/another"}, *today], END)["verdict"] == "OK"     # nor an old look that is broken or about something else
+
+
+def test_4_a_second_run_that_began_while_the_list_was_read_counts():
+    at, seen = END - timedelta(seconds=20), END
+    a, b = r("a", at - timedelta(minutes=3), None), r("b", at + timedelta(seconds=5), None)
+    assert vs.verdict([look(at, [EARLY, a, b], seen=seen.isoformat())], END)["verdict"] == "BACK"
+    assert vs.verdict([look(at, [EARLY, a, {**b, "status": "Succeeded", "end": (at + timedelta(seconds=9)).isoformat()}], seen=seen.isoformat())], END)["verdict"] == "BACK"
+    assert vs.verdict([look(at, [EARLY, a, r("b", END + timedelta(seconds=30), None)], seen=seen.isoformat())], END)["verdict"] == "BACK"      # Azure's clock is ahead of the PC's
+    for wrong in (None, "x", (at - timedelta(seconds=1)).isoformat()):
+        assert vs.verdict([look(at, [EARLY], seen=wrong)], END)["verdict"] == "HOLD"
+
+
+@pytest.mark.parametrize("odd", [{"start": "yesterday"}, {"end": "2027-01-13T05:00:00"}, {"end": "2020-01-01T00:00:00Z"}, {"start": None}, {"name": None}])
+def test_6_one_time_that_cannot_be_read_hides_no_proven_fault(odd):
+    two = [r("a", DAY + timedelta(hours=1), 30), r("b", DAY + timedelta(hours=1, minutes=5))]
+    wrong = {**r("c", DAY + timedelta(hours=5)), **odd}
+    got = vs.verdict([look(END, [EARLY, *two, wrong], logged=[])], END)
+    assert got["verdict"] == "BACK" and "a and b ran at the same time" in got["why"] and len(got["why"]) > 1 and got["last24h"] is None
+    assert vs.verdict([look(END, [EARLY, two[0], wrong], logged=[])], END)["verdict"] == "HOLD"
+
+
+def test_6_a_broken_file_hides_no_proven_fault_and_is_hold_only_for_its_day(tmp_path, capsys):
+    two = [EARLY, r("a", DAY + timedelta(hours=1), 30), r("b", DAY + timedelta(hours=1, minutes=5))]
+    name = lambda t: tmp_path / f"look-{t:%Y%m%dT%H%M%S}000Z.json"  # noqa: E731
+    name(END).write_text(json.dumps(look(END, two)))
+    name(END - timedelta(hours=2)).write_text("{")
+    assert vs.main(["watch", str(tmp_path)], END) == 3
+    name(END).write_text(json.dumps(look(END, [EARLY])))
+    assert vs.main(["watch", str(tmp_path)], END) == 2
+    name(END - timedelta(hours=2)).rename(name(END - timedelta(days=3)))
+    name(END - timedelta(hours=25)).write_text(json.dumps(look(END - timedelta(hours=25), [EARLY])))
+    assert vs.main(["watch", str(tmp_path)], END) == 0
+
+
+def test_1_sealing_reads_the_start_of_the_voice_job(tmp_path, capsys, monkeypatch):
+    import seal_plan as sp
+    if "schedule.ready(schedule.read_looks(a.looks), datetime.now(timezone.utc))" in Path(sp.__file__).read_text():
+        assert vs.ready(day(), END)                                   # seal_plan.py does not hand over the start yet: so it always refuses
+        pytest.skip("waits for the line in seal_plan.py")
+    root, asked = Path(vs.__file__).resolve().parents[2], []
+    (tmp_path / "v.json").write_text("{}")
+    (tmp_path / "s.json").write_text(json.dumps({"voice": START}))
+    monkeypatch.setattr(vs, "ready", lambda looks, now, start: asked.append(start) or ["stopped here"])
+    assert sp.main([str(root / "deploy/r55/plans/4-voice-every-minute.json"), str(tmp_path / "v.json"), str(tmp_path / "out.json"), "--start", str(tmp_path / "s.json"), "--receipts", "r", "--looks", str(tmp_path)]) == 2
+    assert "stopped here" in capsys.readouterr().out and asked == [START]
+
+
+@pytest.mark.parametrize("broken", [{"runs": None}, {"runs": ["x"]}, {"seen": None}, {"job": None}, {"logged": None}, {"size": 5}, {"back": None}])
+def test_6_a_broken_look_in_between_hides_no_proven_fault(broken):
+    one, two = failed("f", DAY + timedelta(hours=9)), [r("a", DAY + timedelta(hours=1), 30), r("b", DAY + timedelta(hours=1, minutes=5))]
+    for over in (END - timedelta(hours=3), END):                                                          # one in between, and the newest itself
+        looks = [look(t, [EARLY, *two, one]) for t in (END - timedelta(hours=3), END - timedelta(hours=1), END)]
+        next(x for x in looks if x["at"] == over.isoformat()).update(broken)
+        got = vs.verdict(looks, END)
+        assert got["verdict"] == "BACK" and "a and b ran at the same time" in got["why"], (over, got)
