@@ -512,9 +512,9 @@ class FalEvidenceSource:
         return rows
 
     def coverage_open(self, broke=False):
-        """What this tick began to read and nobody will take from it: [(feed, kind, start, end)]. An answer that could not be used stays
-        just that; ``broke``: the tick stopped with an error of its own, which the last answer may have caused."""
-        known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads) if kind in ("dense", "unusable")}
+        """What this tick began to read and nobody will take from it: [(feed, kind, start, end)]. What Fal did answer,
+        usable or not, is never noted as if there had been no answer; ``broke``: the tick stopped with an error of its own, which the last answer may have caused."""
+        known = {(feed, start, end): kind if kind == "dense" else "unusable" for feed, kind, start, end, _ in list(self.coverage_reads) if kind != "failed"}
         tried = list(self.coverage_tried)
         return [(x[0], known.get(x, "unusable" if broke and x == tried[-1] else "failed"), x[1], x[2]) for x in tried]
 

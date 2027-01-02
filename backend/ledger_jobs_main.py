@@ -225,7 +225,9 @@ def _unread_text(items):
 
 
 def _unread_items(text):
-    return [(feed, kind, datetime.fromisoformat(start), datetime.fromisoformat(end)) for feed, kind, start, end in json.loads(text or "[]")]
+    """The note of an earlier run. One without a kind is of an earlier build of R246: nothing says that Fal had answered."""
+    each = [x if len(x) == 4 else [x[0], "failed", *x[1:]] for x in json.loads(text or "[]")]
+    return [(feed, kind, datetime.fromisoformat(start), datetime.fromisoformat(end)) for feed, kind, start, end in each]
 
 
 class _Claim:
@@ -436,6 +438,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         except Exception:
             unread(broke=True)
             return 2, {"halted": "evidence source failed", "epoch_rolled": rolled}
+        unread()                                                 # what Fal did answer, before the first publish: should this run stop there, the next one knows it
         if _check_generations(rows, epoch, next_gen) is None:
             return 2, {"halted": "source rows are not this epoch's next generations", "epoch_rolled": rolled}
         reads, covered = getattr(source, "coverage_reads", None) or [], None

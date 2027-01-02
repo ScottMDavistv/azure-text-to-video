@@ -49,7 +49,8 @@ def test_1_a_piece_that_used_up_the_runs_time_is_open_from_that_run_on(w, monkey
             break
     (feed, lo, hi), = hit
     assert [k for k in rows(w, f"covhole:{feed}:read_failed:")] and any(p == "read_failed" and a <= lo and hi <= b for p, a, b in gaps(w))
-    assert w.problem() == "read_failed" and usable(w) == (False, False)
+    assert w.problem() == "answer_not_usable" and usable(w) == (False, False)      # the lists that Fal did answer in this run were thrown away with it
+    assert {k for k, _, _ in gaps(w)} == {"read_failed", "answer_not_usable"}
     w.caught_up(20)                                                    # and it is closed by reading exactly that time
     w.minutes()
     assert usable(w) == (True, True) and not gaps(w)
@@ -92,7 +93,7 @@ def test_1_at_the_real_speed_a_slow_piece_is_on_record(monkeypatch):
             n = len(slow)
             w.minutes(ok=False)
             seen.append((len(slow) > n, w.problem()))
-        assert slow and rows(w, "covhole:") and all(p == "read_failed" for late, p in seen if late)      # until an ordinary read that holds its time too, or its own
+        assert slow and rows(w, "covhole:") and all(p == "answer_not_usable" for late, p in seen if late) and any("read_failed" in k[1] for k in rows(w, "covhole:"))      # until an ordinary read that holds its time too, or its own
     w.caught_up()
     w.minutes()
     assert usable(w) == (True, True)
@@ -571,3 +572,51 @@ def test_two_looks_at_the_last_minutes_are_not_read_twice(w):
         r["at"] = (L._fact_at(hi) + L.COVERAGE_OVERLAP).isoformat()
         r["receipt"] = w.ledger._hash(r["RowKey"], {a: b for a, b in r.items() if a not in ("PartitionKey", "RowKey", "receipt")})
     assert len({x.split(":")[2] for x in w.ledger._read_twice(acct, "bill", lo, hi)}) == 2
+
+
+# ================================================================== the third fresh look (round 5)
+@pytest.mark.parametrize("stops_at", ["publish_evidence", "record_coverage"])
+def test_an_unusable_answer_is_not_forgotten_when_the_run_stops_before_the_writer_knows_it(w, monkeypatch, often, stops_at):
+    """Then Fal does not answer for 23 hours. It did answer once, so this can never become a residual."""
+    since = edge(w, monkeypatch, rounds=2)
+    at, real, stopped = L._fact_at(since) + timedelta(seconds=30), ledger_client.LedgerClient.command, []
+    w.fal.bills[("not-an-id", 0)] = dict(request_id="not-an-id", endpoint_id=base.ENDPOINT, at=at, nano=5, tag=None, seen_from=at)
+
+    def command(self, name, args=None, **kw):
+        if name == stops_at and any(k == "unusable" for _, k, *_ in w.run.source.coverage_reads):
+            stopped.append(name)
+            return Outcome("unknown")
+        return real(self, name, args, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(ledger_client.LedgerClient, "command", command)
+        for _ in range(6):
+            w.minutes(ok=False)
+            if stopped:
+                break
+    assert stopped and ["bill", "unusable"] in [x[:2] for x in json.loads(w.run.state.store["row"]["unread"])]
+    w.fal.broken.add("bill")
+    w.minutes(3, ok=False)
+    w.clock.step(hours=23)
+    w.minutes(3, ok=False)
+    w.fal.broken.clear()
+    w.minutes(40)
+    w.accept()
+    w.minutes()
+    assert "answer_not_usable" in [p for p, _, _ in gaps(w)] and w.problem() is not None and usable(w) == (False, False)
+
+
+def test_what_fal_answered_is_never_noted_as_not_answered(w):
+    source, at = w.run.source, w.clock()
+    times = [(at + n * HOUR, at + (n + 1) * HOUR) for n in range(5)]
+    source.coverage_tried = [("bill", *t) for t in times]
+    source.coverage_reads = [("bill", kind, *t, []) for kind, t in zip(("recent", "dense", "unusable", "failed"), times)]
+    assert [k for _, k, _, _ in source.coverage_open()] == ["unusable", "dense", "unusable", "failed", "failed"]      # the last one: still going on
+    assert [k for _, k, _, _ in source.coverage_open(broke=True)][-1] == "unusable"
+
+
+def test_a_residual_without_its_digest_blocks_and_an_older_note_is_read(w, monkeypatch, often):
+    row = residual(w, monkeypatch)
+    del w.table.rows[(PK, row["RowKey"])]["proof"]
+    assert w.problem() == "aged_out" and usable(w) == (False, False) and w.ledger.read_coverage(w.collector)["problem"] == "aged_out"
+    at = w.clock()
+    assert jobs._unread_items(json.dumps([["req", at.isoformat(), (at + HOUR).isoformat()]])) == [("req", "failed", at, at + HOUR)]

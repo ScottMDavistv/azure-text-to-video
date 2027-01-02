@@ -3377,7 +3377,7 @@ class Ledger:
         return [r for r in self._rows("covaged:") if r["baselineAt"] == acct.get("baselineAt") and (r["state"] == "open" or r["state"] == "residual" and not self._twice_whole(acct, r))]
 
     def _twice_whole(self, acct, row):
-        return bool(row["proof"]) and row["proof"] == self._twice_proof(acct, json.loads(row["receipts"]))
+        return bool(row.get("proof")) and row["proof"] == self._twice_proof(acct, json.loads(row["receipts"]))
 
     def _coverage_mark(self, acct, feed, lo, hi, lines, just_now, epoch, gen, claim, scope, read_id):
         """The receipt of one run that read a list up to its own time: bound to that run's observation, claim and scope, and to
