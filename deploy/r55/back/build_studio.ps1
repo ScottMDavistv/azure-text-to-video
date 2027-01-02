@@ -62,9 +62,9 @@ function Set-Gate([string]$Bypass) {
 # What became of every opening and closing that was ever asked for: Azure's own log says for each number that it was done or refused. Only after
 # that the registry is read, and it has to be private. What only came late and opened it again is closed again.
 function Confirm-Settled {
-    $ends = (Get-Date).AddSeconds(2400 * $Pace + 20); $closed = 0; $again = $false
+    $ends = (Get-Date).AddSeconds(2400 * $Pace + 20); $closed = 0; $again = $false; $extra = $false          # ``extra``: the one closing after a failed opening was sent; its entry can be late too
     while ($true) {
-        $now = Registry; if ($now.properties.provisioningState -ceq 'Succeeded' -and ($again -or -not (Test-Private $now))) { if (++$closed -gt 5) { throw 'the Production registry does not stay private' }; Say $(if ($again) { 'An opening failed, and no closing came after it; closing once more' } else { 'The registry is open; closing it' }); $r = Set-Gate 'None'; if ($r.failed) { Say "Azure's answer to the closing: $($r.error)" }; if ($r.lost) { throw 'a closing could not be written down, so nothing is proven by it' } }
+        $now = Registry; if ($now.properties.provisioningState -ceq 'Succeeded' -and (($again -and -not $extra) -or -not (Test-Private $now))) { if (++$closed -gt 5) { throw 'the Production registry does not stay private' }; Say $(if ($again) { 'An opening failed, and no closing came after it; closing once more' } else { 'The registry is open; closing it' }); if ($again) { $extra = $true }; $r = Set-Gate 'None'; if ($r.failed) { Say "Azure's answer to the closing: $($r.error)" }; if ($r.lost) { if (Test-Path -LiteralPath $Pending) { $w = Read-Json ([IO.File]::ReadAllText($Pending)); $w.copied = $false; Keep $w }; throw 'a closing could not be written down, so nothing is proven by it' } }
         $left = & $engine { param($Evidence)
             $script:S.asked = [ordered]@{}; $open = 0; $again = $false; $shut = @{}
             $mine = @(foreach ($f in @(Get-ChildItem -LiteralPath $script:S.notes -Filter 'ask-*.json' | Sort-Object Name)) { $a = Read-Kept $f.FullName; if ([string](Get-Field $a 'step') -clike 'studio-back-*') { if ($a.step -ceq 'studio-back-close') { $shut[$a.number] = 1 }; , @($f, $a) } })

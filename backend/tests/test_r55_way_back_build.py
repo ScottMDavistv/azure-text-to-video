@@ -272,7 +272,7 @@ def test_what_azure_ended_as_failed_is_over(kit, to):
     if to == "None":
         assert code == 0 and "failed, says Azure's log" in kit.said and len(kit.world()["sent"]) == before, kit.said
     else:
-        assert code == 2 and kit.receipt["image"] is None and len(kit.world()["sent"]) > before and "closing once more" in kit.said, kit.said
+        assert code == 2 and kit.receipt["image"] is None and len(kit.world()["sent"]) == before + 1 and "closing once more" in kit.said and "NOT SETTLED" in kit.said, kit.said       # one, and then it waits
         kit.world(log=[{**e, "eventTimestamp": log[0]["eventTimestamp"]} if e["eventTimestamp"] == later else {**e, "eventTimestamp": "2099-01-01T00:00:00Z"} for e in kit.world()["log"]])
         assert kit.run(*SETTLE) == 0 and kit.receipt["result"] == "SETTLED" and not kit.open_notes(), kit.said
 
@@ -294,6 +294,18 @@ def test_a_closing_that_could_not_be_written_down_goes_out_and_is_no_pass(kit):
     kit.world(slow=10 ** 6)
     assert kit.run(*GO_ON) == 2 and kit.world()["bypass"] == "None" and kit.receipt["image"] is None, kit.said
     kit.world(log=[{**e, "from": 0} for e in kit.world()["log"]])
+    assert kit.run(*SETTLE) == 0 and kit.receipt["result"] == "SETTLED" and kit.receipt["image"] is None, kit.said
+
+
+@pwsh
+def test_a_closing_of_settle_that_could_not_be_written_down_is_remembered(kit):
+    kit.world(slow=10 ** 6)
+    assert kit.run(*GO_ON) == 2, kit.said
+    good = (kit.tmp / "kit/build_studio.ps1").read_text()
+    (kit.tmp / "kit/build_studio.ps1").write_text(good.replace("            try { $null = Add-Note (", "            try { if ($to -ceq 'None') { throw 'the disk is full' }; $null = Add-Note ("))
+    kit.world(bypass="AzureServices", slow=0, log=[{**e, "from": 0} for e in kit.world()["log"]])
+    assert kit.run(*SETTLE) == 2 and "could not be written down" in kit.said and kit.world()["bypass"] == "None", kit.said
+    (kit.tmp / "kit/build_studio.ps1").write_text(good)
     assert kit.run(*SETTLE) == 0 and kit.receipt["result"] == "SETTLED" and kit.receipt["image"] is None, kit.said
 
 
