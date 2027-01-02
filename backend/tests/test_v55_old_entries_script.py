@@ -720,7 +720,7 @@ def test_the_lists_of_kinds_do_not_overlap_and_the_two_previews_are_asked_in_the
     kinds = {n: re.findall(r"'(Microsoft\.[A-Za-z/]+)'", re.search(rf"^\${n} = @\((.*?)\)$", text, re.M | re.S)[1]) for n in ("Settled", "Never")}
     itself = dict(re.findall(r"'(Microsoft\.[A-Za-z/]+)' = '(\d{4}-\d\d-\d\d-preview)'", re.search(r"^\$AskItself = .*$", text, re.M)[0]))
     every = [*kinds["Settled"], *kinds["Never"], *itself]
-    assert len(every) == len(set(every)) == 9 + 17 + 2 and set(itself) == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
+    assert len(every) == len(set(every)) == 9 + 18 + 2 and set(itself) == {"Microsoft.KeyVault/vaults", "Microsoft.Insights/actionGroups"}
     assert not [k for k in every if k.lower().startswith(("microsoft.servicefabric/", "microsoft.blueprint/", "microsoft.machinelearningservices/"))]
 
 
