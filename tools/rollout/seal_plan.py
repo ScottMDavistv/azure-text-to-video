@@ -89,7 +89,7 @@ def link(folder, before, *, pace=1):
         cps.append(cp)
     _need(cps and cps[0]["state"] == "base" and cps[0]["step"] == "start", f"{said} never began")
     receipts = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in sorted(folder.glob("receipt-*.json"))]
-    receipts = [(f, r) for f, r in receipts if not r["check_only"]]
+    receipts = [(f, r) for f, r in receipts if not r["check_only"] and r.get("counts") is not False]         # a run that was refused or changed nothing is no part of it
     _need(receipts, f"{said} has no receipt")
     file, receipt = receipts[-1]
     _need(receipt["plan"] == plan_sha and receipt["script"] == cps[0]["script"] and receipt["last_checkpoint"] == last and receipt["pace"] == pace, f"{said}: the receipt does not belong to its checkpoints")
