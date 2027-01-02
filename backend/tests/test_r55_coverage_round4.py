@@ -1335,3 +1335,20 @@ def test_without_the_record_the_end_of_a_tick_says_nothing(w):
     source.coverage = None
     source._coverage_end()
     assert source.coverage_reads == []
+
+
+def test_h2_a_thread_that_comes_to_its_end_while_the_runner_gives_it_up_takes_no_time_out_of_the_note(w):
+    """The runner asks what is open; in exactly that moment the thread says that its tick has ended."""
+    started(w)
+    source, lo, hi = w.run.source, w.clock() - 5 * HOUR, w.clock() - 4 * HOUR
+
+    class Race(type(source)):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "_coverage_closed" and value:
+                super().__setattr__("_coverage_ended", True)
+    source.coverage_plan(1)
+    source._coverage_wanted[("piece",)] = ("bill", lo, hi)
+    source._coverage_asked = True
+    source.__class__ = Race
+    assert ("bill", "unusable", lo, hi) in source.coverage_open(cut_off=True)

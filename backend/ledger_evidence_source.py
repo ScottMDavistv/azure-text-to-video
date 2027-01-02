@@ -541,13 +541,14 @@ class FalEvidenceSource:
         ``failed``. What Fal did answer, usable or not, and what was still going on and nobody knows, is ``unusable``.
         Until the tick came to its own end, every time that the runner noted before the first call is in here, also one that no read has named yet: a
         list that several questions share may have brought a part of it. Only before the first list was asked for it is known that nothing came.
-        ``cut_off``: nothing of this tick counts, although it may have come to its end. Then the whole first note stays."""
+        ``cut_off``: nothing of this tick counts, although it may have come to its end, also just now. Then every time of the first note stays,
+        unless its own outcome is known."""
         if cut_off:
             self._coverage_ended = False
         self._coverage_closed = True                                 # first: a tick that still goes on either is seen here, or sees this
         if not self._coverage_asked and not self.coverage_tried:
             return []
-        left = [] if self._coverage_ended else [(feed, "unusable", start, end) for feed, start, end in list(self._coverage_wanted.values())]      # first: its names move to ``coverage_tried``
+        left = [] if self._coverage_ended and not cut_off else [(feed, "unusable", start, end) for feed, start, end in list(self._coverage_wanted.values())]      # first: its names move to ``coverage_tried``
         known = {(feed, start, end): kind for feed, kind, start, end, _ in list(self.coverage_reads)
                  if kind == "dense" or kind == "failed" and not self._coverage_held(feed, start, end)}
         return left + [(x[0], known.get(x, "unusable"), x[1], x[2]) for x in list(self.coverage_tried)]
