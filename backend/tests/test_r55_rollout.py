@@ -1799,3 +1799,26 @@ def test_round_7_the_window_names_no_moment_for_which_the_log_had_no_time(w):
     r, newest = w.receipt, json.loads(sorted(w.folder.glob("cp-*.json"))[-1].read_text())["at"]
     assert at(newest) <= at(r["window"]["until"]) and (at(r["ended"]) - at(r["window"]["until"])).total_seconds() >= 11.9, r["window"]
 
+
+
+@pytest.mark.parametrize("late,why", [([], "has no report of run"), (['R55CHECK {{"pass": false, "run": "{}"}}'], "says something else about run")])
+def test_round_8_going_on_changes_nothing_before_the_reports_of_the_stage_before_it_are_confirmed(w, late, why):
+    last_look_open(w)
+    one, last, pace = w.receipt["last_look"][0], w.receipt["last_checkpoint"], w.pace
+    runs = len([c for c in w.load()["calls"] if "job start" in c[1] or "/start" in c[1]])
+    w.edit(lambda x: x.update(lasting={one: [n.format(one) for n in late]}))
+    w.pace = 0.00001
+    assert w.go_on() == 2 and f"{why} {one}" in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+    assert len([c for c in w.load()["calls"] if "job start" in c[1] or "/start" in c[1]]) == runs and (w.folder / f"twice-{one}.json").exists()          # not even a check was started
+    w.edit(lambda x: x.pop("lasting"))
+    w.pace = pace
+    assert w.run("-Continue", last) == 0 and w.changes == ALL and (w.folder / f"same-{one}.json").exists(), w.said
+
+
+@pytest.mark.parametrize("late,why", [([], "has no report of run"), (['R55CHECK {{"pass": false, "run": "{}"}}'], "says something else about run")])
+def test_round_8_in_one_call_stage_2_changes_nothing_before_the_reports_of_stage_1_are_confirmed(w, late, why):
+    w.edit(lambda x: x.update(lasting={"job-reader-h0101": [n.format("job-reader-h0101") for n in late]}))
+    assert w.run() == 2 and f"{why} job-reader-h0101" in w.receipt["why"] and w.changes == FIRST, w.receipt["why"]
+    assert json.loads(sorted(w.folder.glob("cp-*.json"))[-1].read_text())["step"] == "api-old-off"                       # stage 1 is done, and stage 2 never began
+    w.edit(lambda x: x.pop("lasting"))
+    assert w.go_on() == 0 and w.changes == ALL and not list(w.folder.glob("twice-job-reader-h0101.json")), w.said

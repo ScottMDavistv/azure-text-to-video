@@ -987,6 +987,9 @@ function Invoke-Rollout {
             }
         }
         Resolve-Notes $Evidence; foreach ($c in @($open)) { if ($script:S.plan.parts[$c.doc.part].kind -ceq 'jobs') { $script:S.base[$c.doc.part] = $now[$c.doc.part] } }    # a check may run in the part in between, as it is now
+        # what an earlier run read only from a run's own log stands in the lasting log too, and says the same, before this one changes anything.
+        # Only then come the new checks; they may still be open when the change is sent (review V14, round 7)
+        if (-not $CheckOnly -and -not $Settle) { Confirm-Reports }
         Confirm-Now ([string]($open | ForEach-Object { $_.doc.part } | Select-Object -First 1))
         foreach ($n in $used) { if ($script:S.plan.parts[$n].kind -ceq 'jobs') { Resolve-Runs $n } }
         if ($CheckOnly) { Confirm-Reports; Wait-Activity; if (-not $cps.Count -or $finished) { Close-Activity }; $result = 'CHECKED'; $code = 0; return $code }
@@ -1003,7 +1006,8 @@ function Invoke-Rollout {
         $n = 0
         foreach ($g in $script:S.plan.stages) {
             if (++$n -gt $Stage) { break }
-            Start-Phase "Stage ${n}: $($g.name)"; foreach ($t in $g.steps) { Invoke-Step $t (Get-Checkpoints) }
+            Start-Phase "Stage ${n}: $($g.name)"; if ($n -gt 1 -and $script:S.added) { Confirm-Reports }          # the same between two stages of one run; each step makes its checks anew
+            foreach ($t in $g.steps) { Invoke-Step $t (Get-Checkpoints) }
         }
         Start-Phase 'Looking at everything once more'
         # first the waiting for both logs; then the proof that everything is stopped and idle, as new as before a change; then both logs must show
