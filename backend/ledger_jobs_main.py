@@ -47,10 +47,11 @@ import os
 import sys
 import time
 import uuid
+from datetime import datetime
 
 from azure.core import MatchConditions
 
-from ledger_collector import CollectorHalt, batches, publish, start, take_claim
+from ledger_collector import CollectorHalt, batches, cover, coverage_receipt, publish, start, take_claim
 import r184_observability as diag
 from ledger_settlement import SettlementHalt, settlement_tick
 
@@ -176,6 +177,8 @@ class TableCollectorState(CollectorState):
             return None, None
         state = {"epoch": int(e["epoch"]), "nextGen": int(e["nextGen"]), "inFlight": e["inFlight"] is True,
                  "owner": str(e.get("owner", "")), "claimUntil": float(e.get("claimUntil", 0.0))}
+        if e.get("unread"):
+            state["unread"] = str(e["unread"])
         return state, e.metadata["etag"]
 
     def save(self, state, etag):
@@ -183,6 +186,8 @@ class TableCollectorState(CollectorState):
         entity = {"PartitionKey": "collector", "RowKey": self.row, "epoch": int(state["epoch"]),
                   "nextGen": int(state["nextGen"]), "inFlight": bool(state["inFlight"]),
                   "owner": str(state.get("owner", "")), "claimUntil": float(state.get("claimUntil", 0.0))}
+        if state.get("unread"):                                      # R246 only: without it the row is as before
+            entity["unread"] = str(state["unread"])
         try:
             if etag is None:
                 return self.table.create_entity(entity)["etag"]
@@ -194,6 +199,35 @@ class TableCollectorState(CollectorState):
 
 KEEP = ("epoch", "nextGen", "inFlight")
 RELEASE_TRIES = 3
+UNREAD_MOST = 60                         # lists and times kept in the state row; more are joined to one for each list
+
+
+def _kept(state):
+    """What one write of the state row carries on. ``unread`` (R246): what a run wanted to read for the lasting record and no
+    run has accounted for yet. It is there only while coverage is on and a run is going on, or one ended without its word."""
+    return {**{k: state[k] for k in KEEP}, **({"unread": state["unread"]} if state.get("unread") else {})}
+
+
+def _unread_text(items):
+    """[(feed, kind, start, end)] as one text: the same list from the same start once, up to its latest end."""
+    each = {}
+    for feed, kind, start, end in items:
+        if start >= end:
+            continue                                                 # no time at all: nothing to read
+        each[(feed, kind, start)] = max(end, each.get((feed, kind, start), end))
+    if len(each) > UNREAD_MOST:
+        every, each = each, {}
+        for (feed, kind, start), end in every.items():
+            first, last = each.get((feed, kind), (start, end))
+            each[(feed, kind)] = (min(first, start), max(last, end))
+        each = {(*name, start): end for name, (start, end) in each.items()}
+    return json.dumps([[feed, kind, start.isoformat(), end.isoformat()] for (feed, kind, start), end in sorted(each.items())]) if each else ""
+
+
+def _unread_items(text):
+    """The note of an earlier run. One without a kind is of an earlier build of R246: nothing says what Fal had answered."""
+    each = [x if len(x) == 4 else [x[0], "unusable", *x[1:]] for x in json.loads(text or "[]")]
+    return [(feed, kind, datetime.fromisoformat(start), datetime.fromisoformat(end)) for feed, kind, start, end in each]
 
 
 class _Claim:
@@ -205,13 +239,14 @@ class _Claim:
     def __init__(self, store, owner, clock):
         self.store, self.owner, self.clock = store, owner, clock
         self.etag, self.state, self.writer_claim = None, None, None
+        self.generation = None           # the first generation this run works on (for the log)
 
     def take(self, current, etag):
         now = self.clock()
         if current is not None and current.get("owner") and current.get("claimUntil", 0) > now:
             return "another run holds the claim"
         base = {"epoch": 0, "nextGen": 1, "inFlight": False} if current is None else \
-            {k: current[k] for k in KEEP}
+            _kept(current)
         new = {**base, "owner": self.owner, "claimUntil": now + CLAIM_SECONDS}
         try:
             self.etag = self.store.save(new, etag)
@@ -226,7 +261,7 @@ class _Claim:
             except Exception:
                 raise AcquireUnknown("unconfirmed") from None
             if cur is not None and cur.get("owner") == self.owner:
-                self.etag, self.state = read_etag, {**{k: cur[k] for k in KEEP}, "owner": self.owner,
+                self.etag, self.state = read_etag, {**_kept(cur), "owner": self.owner,
                                                     "claimUntil": cur["claimUntil"]}
                 raise AcquireUnknown("landed") from None
             raise AcquireUnknown("not_landed") from None
@@ -241,7 +276,7 @@ class _Claim:
         now = self.clock()
         if self.state["claimUntil"] <= now:
             raise ClaimLost("claim lapsed")
-        new = {**{k: self.state[k] for k in KEEP}, **changes, "owner": self.owner,
+        new = {**_kept(self.state), **changes, "owner": self.owner,
                "claimUntil": now + CLAIM_SECONDS}
         try:
             self.etag = self.store.save(new, self.etag)
@@ -261,7 +296,7 @@ class _Claim:
             return "not_held"
         for _ in range(RELEASE_TRIES):
             try:
-                self.etag = self.store.save({**{k: self.state[k] for k in KEEP}, "owner": "", "claimUntil": 0.0},
+                self.etag = self.store.save({**_kept(self.state), "owner": "", "claimUntil": 0.0},
                                             self.etag)
                 return "released"
             except StateConflict:
@@ -313,6 +348,9 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     if state is None:
         out.write(json.dumps({"job": "collector", "refused": "collector state not configured"}) + "\n")
         return 5
+    if env.get("LEDGER_COVERAGE") not in (None, "both", "only"):          # R246: a wrong value is refused, never "off"
+        out.write(json.dumps({"job": "collector", "refused": "LEDGER_COVERAGE"}) + "\n")
+        return 5
     claim = _Claim(state, owner or uuid.uuid4().hex, clock)
     try:                                               # step-3h4 Low: claim FIRST, before any writer contact
         current, etag = state.load()
@@ -335,14 +373,16 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     finally:
         released = claim.release()
     report["claim_release"] = released
+    finished = code == 0
     if released == "unconfirmed" and code == 0:
         code = 2                                       # the next tick would skip on a claim we could not release
         report["halted"] = "claim release unconfirmed"
     if code != 0:
         # Report the abandoned generation if one was acquired; never fabricate a tick receipt.
         state_snapshot = claim.state if isinstance(claim.state, dict) else {}
-        diag.emit("collector_tick", outcome="halted", epoch=state_snapshot.get("epoch"),
-                  generation=state_snapshot.get("nextGen"), claim=claim.writer_claim)
+        # R249: the run's own generation, not the next one, and whether only giving back the claim failed
+        diag.emit("collector_tick", outcome="halted", stage="claim_release" if finished else None, epoch=state_snapshot.get("epoch"),
+                  generation=claim.generation or state_snapshot.get("nextGen"), claim=claim.writer_claim, tick_committed=finished)
     return _halt(out, report, code=code)
 
 
@@ -354,12 +394,15 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         return refused[0], {"refused": refused[1]}
     try:
         claim.writer_claim = take_claim(client, claim.before_writer_call)   # the takeover commit (CAS)
+        if hasattr(source, "run_claim"):             # 5.5 (R211): the keys of this run are written down under its own claim
+            source.run_claim = claim.writer_claim
         if claim.state["epoch"] <= 0 or claim.state["inFlight"]:
             rolled = "first_run" if claim.state["epoch"] <= 0 else "abandoned_publish"
             claim.before_writer_call(inFlight=True)             # if we die here, the next owner rolls again
             epoch = start(client, claim.writer_claim)
             claim.write(epoch=epoch, nextGen=1, inFlight=False)
         epoch, next_gen = claim.state["epoch"], claim.state["nextGen"]
+        claim.generation = next_gen
         if hasattr(source, "context") and env.get("LEDGER_PROTOCOL", "3") == "3":
             # v3: the freeze / baseline windows for corr and recon rows; unknown -> none published
             from ledger_client import COMMITTED
@@ -368,19 +411,48 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             if hasattr(source, "tag_floor"):       # unknown -> the ordinary look-back; the fence then just waits
                 got = client.read("tag_floor")
                 source.tag_floor = got.result["from"] if got.kind == COMMITTED and got.result else None
+            if hasattr(source, "coverage") and env.get("LEDGER_COVERAGE") in ("both", "only"):     # R246, off by default
+                got = client.read("coverage")          # a writer that does not know it, or has it off: as before
+                source.coverage = got.result if got.kind == COMMITTED else None
+                source.coverage_only = env["LEDGER_COVERAGE"] == "only"
+        owed = []                                                # R246: what an earlier run wanted to read and never said a word about
+        if getattr(source, "coverage", None):
+            since = datetime.fromisoformat(source.coverage["baselineAt"])
+            owed = [x for x in _unread_items(claim.state.get("unread")) if x[2] >= since]
+            claim.write(unread=_unread_text(owed + source.coverage_plan(next_gen)))      # before the first call: this run may not live to say it
         budget = claim.left() - CLAIM_MARGIN_SECONDS
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
+
+
+        def unread(cut_off=True):
+            """This run ends without its word. A time of the first note leaves it only if its own outcome is known. If even this cannot be noted, the first note stays."""
+            if getattr(source, "coverage", None):
+                claim.write(unread=_unread_text(owed + source.coverage_open(cut_off)))
         try:
             rows = _bounded(lambda: list(_source_rows(source, epoch, next_gen, deadline)), budget, cap=None)
             if time.monotonic() > deadline:              # step 3i3: a result after the cutoff is discarded
                 raise PreflightTimeout()
         except PreflightTimeout:
+            unread()
             return 2, {"halted": "evidence source timed out", "epoch_rolled": rolled}
         except Exception:
+            unread()
             return 2, {"halted": "evidence source failed", "epoch_rolled": rolled}
+        unread(cut_off=False)                                    # what Fal did answer, before the first publish: should this run stop there, the next one knows it
         if _check_generations(rows, epoch, next_gen) is None:
             return 2, {"halted": "source rows are not this epoch's next generations", "epoch_rolled": rolled}
-        for index, batch in enumerate(batches(rows, epoch=epoch)):
+        reads, covered = getattr(source, "coverage_reads", None) or [], None
+        if owed:
+            reads = [(feed, kind, start, end, []) for feed, kind, start, end in owed] + list(reads)
+        # the tick is the run's last word: with coverage it follows the lists, so it is a batch of its own. A late run has none
+        word = rows[-1:] if rows and rows[-1].get("kind") == "tick" else []
+        parts = batches(rows, epoch=epoch) if not reads else batches(rows[:len(rows) - len(word)], epoch=epoch) + [None] + (batches(word, epoch=epoch) if word else [])
+        for index, batch in enumerate(parts):
+            if batch is None:
+                covered = cover(client, reads, now=source._tick_now, scope=source.coverage_scope(), epoch=epoch, claim=claim.writer_claim, gen=claim.state["nextGen"] - 1,
+                                before_call=lambda: claim.before_writer_call())
+                claim.write(unread="")                               # the writer has every one of them, as read or as failed
+                continue
             claim.before_writer_call(inFlight=True)
             try:
                 recorded += publish(client, epoch, batch, claim=claim.writer_claim,
@@ -397,6 +469,10 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}
     report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    if env.get("LEDGER_COVERAGE") in ("both", "only"):        # R246: said apart from the run's own success
+        report["coverage"] = {"reads": covered or [], **coverage_receipt(client, covered or [])}
+        diag.emit("collector_tick", stage="coverage", epoch=epoch, generation=claim.state["nextGen"] - 1, claim=claim.writer_claim,
+                  receipt_valid=report["coverage"]["complete"])
     attested = attest_open_check(client, source, claim.state["nextGen"] - 1)
     if attested is not None:
         report["attest"] = attested
@@ -554,10 +630,24 @@ def collector_attest_entry(env, args, *, connect=None, prod=None, out=sys.stdout
     return 0 if result.startswith("attested") else 2
 
 
+def _collector_with_key_versions():
+    import fal_key_jobs
+    from ledger_identity import LedgerConfigError, connect
+    try:
+        fal_key_jobs.switched_on(os.environ)
+        return fal_key_jobs.balance_reader_main(dict(os.environ), connect=connect, production=_production_collector,
+                                                run=collector_main, out=sys.stdout)
+    except (LedgerConfigError, fal_key_jobs.KeyVersionUnknown):
+        sys.stdout.write(json.dumps({"job": "collector", "refused": "key versions"}) + "\n")
+        return 3
+
+
 def main(argv=None):
     job = (argv or sys.argv[1:] or [""])[0]
     if job == "settlement":
         return settlement_main()
+    if job == "collector" and os.environ.get("LEDGER_KEY_VERSIONS", "0") != "0":          # 5.5 (R210); off: as before
+        return _collector_with_key_versions()
     if job == "collector":
         return collector_main(**_production_collector(os.environ))
     if job == "collector-attest":                    # v3 §10.3: owner-started, one challenge

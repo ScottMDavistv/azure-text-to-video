@@ -16,10 +16,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend-tests:
-    name: Backend tests (Python 3.12)
+  # Every test of backend/tests, in sixteen parts side by side: in one run they no longer fit into an hour (release 5.5).
+  # tools/ci/ci_test_parts.py divides them. Each part writes down what it ran; the job below fails unless all parts passed and
+  # every test ran exactly once.
+  regression:
+    name: Backend regression, part ${{ matrix.part }} of 16
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
       PYTHONPATH: backend
       VIDEO_PROVIDER: disabled
@@ -50,7 +57,104 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt
+          python -m pip install jsonschema==4.26.0 pytest-xdist==3.6.1
+
+      - name: Name this week
+        id: week
+        run: echo "name=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the FFmpeg packages between runs
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-packages
+          key: ffmpeg-packages-${{ runner.os }}-${{ steps.week.outputs.name }}
+          restore-keys: |
+            ffmpeg-packages-${{ runner.os }}-
+
+      - name: Install FFmpeg for the media tests
+        timeout-minutes: 15
+        run: |
+          # the package server is sometimes very slow: what was downloaded is kept, also between runs; the second and later tries use Ubuntu's main server.
+          set -euo pipefail
+          keep="$HOME/ffmpeg-packages"; mkdir -p "$keep/partial"
+          apt="sudo apt-get -o Dir::Cache::Archives=$keep -o APT::Keep-Downloaded-Packages=true -o APT::Sandbox::User=root -o Acquire::Retries=2 -o Acquire::http::Timeout=20"
+          for try in 1 2 3 4; do
+            if [ "$try" -gt 1 ]; then sudo sed -i 's#http://azure.archive.ubuntu.com#http://archive.ubuntu.com#g' /etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/*.sources 2>/dev/null || true; fi
+            if timeout -k 10 200 $apt update -qq && timeout -k 10 200 $apt install -y --no-install-recommends ffmpeg; then break; fi
+            sudo dpkg --configure -a || true
+          done
+          sudo rm -rf "$keep/partial" "$keep/lock"; sudo chown -R "$(id -u)" "$keep"
+          test -x /usr/bin/ffmpeg
+          test -x /usr/bin/ffprobe
+          /usr/bin/ffmpeg -hide_banner -version > /tmp/ffmpeg-version; head -n1 /tmp/ffmpeg-version
+
+      - name: Run this part of the backend regression tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          python -c "import jsonschema"
+          python tools/ci/ci_test_parts.py run "$PART" "$RUNNER_TEMP/ran-$PART.txt"
+
+      - name: Keep the list of what this part ran
+        uses: actions/upload-artifact@v4
+        with:
+          name: ran-${{ matrix.part }}
+          path: ${{ runner.temp }}/ran-${{ matrix.part }}.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
+
+  backend-tests:
+    name: Backend tests (Python 3.12)
+    needs: regression
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: backend
+      VIDEO_PROVIDER: disabled
+      VIDEO_RENDER_PROVIDER: disabled
+      ENABLE_PAID_FAL_WORKER: 'false'
+      ENABLE_LIVE_VIDEO_RENDERING: 'false'
+      ENABLE_WORKER_CONSUMPTION: 'false'
+      ENABLE_PROJECT_ROUTES: 'false'
+      FAL_KEY: ''
+      FAL_API_KEY: ''
+      AZURE_CLIENT_ID: ''
+      AZURE_TENANT_ID: ''
+      AZURE_SUBSCRIPTION_ID: ''
+    steps:
+      - name: All parts of the regression tests passed
+        env:
+          RESULT: ${{ needs.regression.result }}
+        run: test "$RESULT" = success
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
           python -m pip install jsonschema==4.26.0
+
+      - name: Fetch what each part ran
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ran-*
+          path: ${{ runner.temp }}/ran
+
+      - name: Every test ran exactly once
+        run: python tools/ci/ci_test_parts.py check "$RUNNER_TEMP/ran"
 
       - name: Test Design Management audit (offline, no API calls)
         run: python -m unittest discover -s tests/design_management -p 'test_*.py' -v
@@ -185,11 +289,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
           test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
           /usr/bin/ffmpeg -hide_banner -version | head -n1
-
-      - name: Run all backend regression tests
-        run: |
-          python -c "import jsonschema"
-          python -m pytest -q backend/tests
 
       - name: Summarize test outcome
         if: always()

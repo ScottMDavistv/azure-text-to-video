@@ -51,6 +51,8 @@
 .studio-services { margin-bottom: 18px; }
 .studio-services-buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 12px; }
 .studio-services .danger { background: #b3261e; color: #fff; border: 0; border-radius: 9px; padding: 12px 17px; font-weight: 700; }
+.studio-services .go { background: #1b7f3b; color: #fff; border: 0; border-radius: 9px; padding: 12px 17px; font-weight: 700; } .studio-services .go:disabled { background: #304762; }
+.studio-stage { display: block; width: 100%; height: auto; border-radius: 9px; background: #0b172b; } .studio-versions .studio-hide { margin-left: 8px; }
 .studio-services-report { margin: 0; } .studio-services-report > div { border-left: 4px solid #6f86a3; padding-left: 14px; margin-block: 14px; }
 .studio-services-report > div[data-state="on"] { border-color: #5bbf8a; } .studio-services-report > div[data-state="stopped"] { border-color: #e2685f; }
 .studio-services-report > div[data-state="partly"], .studio-services-report > div[data-state="unknown"] { border-color: #e5b454; }

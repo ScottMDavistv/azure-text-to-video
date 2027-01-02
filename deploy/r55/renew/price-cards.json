@@ -1,0 +1,191 @@
+{
+ "name": "price-cards-@@CARDS_DAY@@",
+ "release": "5.5.0, new price cards",
+ "after": {
+  "8-finished-parts": [
+   "parts-cards"
+  ]
+ },
+ "subscription": "@@SUBSCRIPTION@@",
+ "api_version": "2024-03-01",
+ "log_workspace": "@@LOG_WORKSPACE@@",
+ "ledger_probe": "ledger",
+ "ledger_fresh_seconds": 300,
+ "gates": [
+  "services"
+ ],
+ "guards": {
+  "the registry": {
+   "path": "/subscriptions/@@SUBSCRIPTION@@/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca?api-version=2023-07-01",
+   "equals": {
+    "properties.publicNetworkAccess": "Disabled",
+    "properties.networkRuleBypassOptions": "None",
+    "properties.adminUserEnabled": false,
+    "properties.anonymousPullEnabled": false
+   }
+  }
+ },
+ "parts": {
+  "voice": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-vr-prod-finishing",
+   "image_now": "@@VOICE_IS@@"
+  },
+  "api": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-api-v44-pilot",
+   "image_now": "@@API_IS@@"
+  },
+  "studio": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-studio-v44-pilot",
+   "image_now": "@@STUDIO_IS@@"
+  },
+  "writer": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-vr-prod-ledger-writer",
+   "image_now": "@@WRITER_IS@@"
+  },
+  "reader": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-collector",
+   "image_now": "@@READER_IS@@"
+  },
+  "settlement": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-settlement",
+   "image_now": "@@SETTLEMENT_IS@@"
+  },
+  "clip": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-adopter",
+   "image_now": "@@CLIP_IS@@"
+  },
+  "render": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-lane-long",
+   "image_now": "@@RENDER_IS@@"
+  }
+ },
+ "probes": {
+  "ledger": {
+   "part": "settlement",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/ledger.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "client": "@@SETTLEMENT_CLIENT@@",
+    "account": "@@ACCOUNT@@",
+    "plan": "none",
+    "admissionStopped": true,
+    "dispatchStopped": true,
+    "baselineSet": true,
+    "exposureNano": "0",
+    "unmatchedNano": "0",
+    "openBillAnomalies": 0,
+    "openConflicts": 0
+   },
+   "keep": [
+    "activation",
+    "activationSha256",
+    "collectorEpoch",
+    "stopVersion",
+    "postedNano"
+   ],
+   "moves": [
+    "collectorEpoch"
+   ]
+  },
+  "services": {
+   "part": "voice",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/services.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "stopped": true,
+    "reserved": 0,
+    "running": 0,
+    "waiting": 0,
+    "uncertain": 0,
+    "messages": 0
+   },
+   "keep": [
+    "stops"
+   ]
+  },
+  "prices": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/prices.py",
+    "@@PRICE_CARDS@@",
+    "@@CARDS_DAY@@"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "readable": true,
+    "happywan": "covered",
+    "current": true,
+    "prices": "as published",
+    "exact": true,
+    "day": true
+   },
+   "keep": [
+    "ends",
+    "without"
+   ]
+  }
+ },
+ "off_at_start": {},
+ "on_at_start": {
+  "reader": [
+   "LEDGER_PRICE_EXACT"
+  ],
+  "writer": [
+   "LEDGER_PRICE_CARDS"
+  ]
+ },
+ "forms": {
+  "CARDS_DAY": "20[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])-[1-9]"
+ },
+ "stages": [
+  {
+   "name": "new price cards take the place of the old ones, while no video is being made",
+   "steps": [
+    {
+     "id": "new-cards",
+     "part": "writer",
+     "before": [
+      "prices"
+     ],
+     "env": {
+      "LEDGER_PRICE_CARDS": "@@PRICE_CARDS@@"
+     },
+     "revision": "r55-550-cards-@@CARDS_DAY@@",
+     "quiet_seconds": 300
+    }
+   ]
+  }
+ ]
+}

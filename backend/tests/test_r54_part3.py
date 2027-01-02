@@ -11,6 +11,7 @@ from datetime import timedelta
 
 import pytest
 
+import azure_post
 import film_logo as fl
 import film_versions as fv
 import film_voice as voice
@@ -286,7 +287,7 @@ def test_a_connection_that_took_all_the_time_sends_nothing(monkeypatch):
         sock = real(*a, **k)
         time.sleep(0.4)
         return sock
-    monkeypatch.setattr(fs.socket, "create_connection", slow)
+    monkeypatch.setattr(azure_post.socket, "create_connection", slow)
     with pytest.raises(TimeoutError):
         fs.post_once(url, headers={}, body=b"secret", limit=10, seconds=0.3)
     assert gone.wait(5) and got == [b""]
@@ -714,7 +715,7 @@ def test_every_reason_of_part_three_is_known_to_the_gateway():
 
     from studio_durable_gateway import versions as gwv
     root = Path(fv.__file__).parent
-    text = "".join((root / n).read_text() for n in ("film_voice.py", "film_words.py", "finishing_services.py", "finishing_sound.py", "finishing_job_main.py"))
+    text = "".join((root / n).read_text() for n in ("azure_post.py", "content_safety.py", "film_voice.py", "film_words.py", "finishing_services.py", "finishing_sound.py", "finishing_job_main.py"))
     said = set(re.findall(r'(?:VoiceRefused|MediaRefused|TryAgain|ServiceDown)\("([a-z_]+)"', text)) | set(re.findall(r'_need\(.*?"([a-z_]+_[a-z_]+)"(?:, [a-z]+=[a-z]+)?\)', text))
     assert {"line_too_long", "script_invalid", "service_unavailable"} <= said
     assert {x for x in said if not x.startswith(("remove_", "scene_"))} - {"unavailable"} <= gwv._ENDED | {"json_schema"}, said - gwv._ENDED

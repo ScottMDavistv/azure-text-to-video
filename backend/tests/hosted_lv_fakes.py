@@ -7,6 +7,7 @@ way the existing fakes do, and record every call for the assertions.
 """
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -22,9 +23,9 @@ from deadline_send import emulate_dispatch
 
 
 class Row(dict):
-    def __init__(self, data, version):
+    def __init__(self, data, version, at=None):
         super().__init__(data)
-        self.metadata = {"etag": f'W/"{version}"'}
+        self.metadata = {"etag": f'W/"{version}"', "timestamp": at}
 
 
 def _guard(options):
@@ -34,7 +35,8 @@ def _guard(options):
 
 class MemTable:
     def __init__(self):
-        self.rows, self.versions = {}, {}
+        self.rows, self.versions, self.times = {}, {}, {}
+        self.now = None               # callable: the storage's own clock, which stamps every batch
         self.lock = RLock()
         self.batches = []
         self.before_batch = None      # callable(operations) -> None; may mutate rows first
@@ -46,13 +48,15 @@ class MemTable:
         with self.lock:
             key = (partition_key, row_key)
             if key not in self.rows:
-                raise ResourceNotFoundError("missing")
-            return Row(self.rows[key], self.versions[key])
+                gone = ResourceNotFoundError("missing")
+                gone.error_code = "ResourceNotFound"                 # Azure's own word for a row; a missing table says TableNotFound
+                raise gone
+            return Row(self.rows[key], self.versions[key], self.times.get(key))
 
     def query_entities(self, query_filter=None, **_):
         partition = query_filter.split("'")[1]
         with self.lock:
-            return [Row(v, self.versions[k]) for k, v in self.rows.items() if k[0] == partition]
+            return [Row(v, self.versions[k], self.times.get(k)) for k, v in self.rows.items() if k[0] == partition]
 
     # -- single writes -------------------------------------------------
     def create_entity(self, entity=None, **options):
@@ -105,6 +109,7 @@ class MemTable:
                 key = (entity["PartitionKey"], entity["RowKey"])
                 self.rows[key] = dict(entity)
                 self.versions[key] = self.versions.get(key, 0) + 1
+                self.times[key] = self.now() if self.now else None
             self.batches.append([op[1]["RowKey"] for op in operations])
         if self.lose_ack_after and self.lose_ack_after(operations):
             self.lose_ack_after = None
@@ -224,6 +229,10 @@ class MemContainer:
         self.objects[name] = {"path": Path(path), "etag": f'"v{self._n}"', "metadata": dict(metadata),
                               "content_type": content_type}
         return self.objects[name]["etag"]
+
+    def list_blobs(self, *, name_starts_with):
+        """5.5: names, sizes and times only, as Azure lists them."""
+        return [{"name": k, "size": v["path"].stat().st_size, "last_modified": datetime.now(timezone.utc), "etag": v["etag"].strip('"')} for k, v in sorted(self.objects.items()) if k.startswith(name_starts_with)]
 
     def get_container_properties(self, **_):
         return {"public_access": self.public_access}

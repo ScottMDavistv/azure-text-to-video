@@ -58,6 +58,9 @@ RELEASE_TRIES = 4
 RELEASE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 
 
+WORK_THREAD = "ledger-preflight"          # fal_key_jobs looks for it: while one is alive, a key may still be in use
+
+
 class PreflightTimeout(Exception):
     pass
 
@@ -74,7 +77,7 @@ def _bounded(fn, seconds, cap=PREFLIGHT_MAX_SECONDS):
             box["value"] = fn()
         except BaseException as exc:          # noqa: BLE001 - handed to the caller
             box["error"] = exc
-    t = threading.Thread(target=run, daemon=True, name="ledger-preflight")
+    t = threading.Thread(target=run, daemon=True, name=WORK_THREAD)
     t.start()
     t.join(seconds if cap is None else min(seconds, cap))
     if t.is_alive():
@@ -287,7 +290,38 @@ def _lease_left(clock, started):
     return LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS - (clock() - started)
 
 
-def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep, binding_env=None):
+def input_gate(env):
+    """5.5 (R157, V10 round 7): None while ``LEDGER_INPUT_CHECK`` is not 1. Otherwise (item key, payload) -> None, or why this shot may not be
+    sent now: its video was not admitted with exactly these bytes, something stricter was found since, or it is not known.
+    The job only reads one table of Studio's for it."""
+    if env.get("LEDGER_INPUT_CHECK", "0") == "0":
+        return None
+    if env["LEDGER_INPUT_CHECK"] != "1" or not env.get("STUDIO_VERSIONS_TABLE_ACCOUNT") or not env.get("STUDIO_VERSIONS_TABLE"):
+        return lambda item_key, payload: "input_check_unclear"
+    from azure.data.tables import TableServiceClient
+    from content_safety import Store
+    from ledger_identity import managed_identity_credential
+    store = Store(TableServiceClient(endpoint=f"https://{env['STUDIO_VERSIONS_TABLE_ACCOUNT']}.table.core.windows.net",
+                                     credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env), connection_timeout=2, read_timeout=3,
+                                     retry_total=0).get_table_client(env["STUDIO_VERSIONS_TABLE"]))
+    return gate_of(store)
+
+
+def gate_of(store):
+    from content_safety import SafetyRefused
+
+    def gate(item_key, payload):
+        try:
+            store.still_admitted("film:" + item_key.split(":")[1], send=hashlib.sha256(payload).hexdigest())
+        except SafetyRefused as no:
+            return {"content_refused": "input_refused", "content_unchecked": "input_not_admitted"}.get(str(no), "input_check_unclear")
+        except Exception:
+            return "input_check_unclear"
+        return None
+    return gate
+
+
+def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep, binding_env=None, gate=None):
     if lane not in LANES:
         raise ValueError("lane")
     started = clock()                         # before acquire: the lease cannot have started earlier
@@ -343,16 +377,34 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
                 report["stopped_because"] = "lease_low"
                 break
             binding = lane_binding(key, binding_env) if binding_env is not None else None
+            why = None
+
+            def look():
+                if gate is None:
+                    return None
+                try:
+                    return _bounded(lambda: gate(item_key, payload), _lease_left(clock, started))      # noqa: B023 - used in this turn only
+                except PreflightTimeout:
+                    return "input_check_unclear"
             try:
                 for _ in range(SHOT_TRIES):
+                    why = look()                             # before an attempt is made, and once more right before the ledger's word to send
+                    if why is not None:
+                        break
                     r = run_shot(client, item_key=item_key, execution_id=execution_id, payload=payload,
-                                 fal_key=lambda: key, post=post, clock=clock, binding=binding, sleep=sleep)
+                                 fal_key=lambda: key, post=post, clock=clock, binding=binding, sleep=sleep, last=look)
+                    if r.outcome == "held":
+                        why = r.detail
+                        break
                     # another attempt only when the ledger itself says this one is aborted and unsent
                     if not (r.outcome == "abandoned" and r.detail == "aborted_unsent") \
                             or _lease_left(clock, started) <= 0:
                         break
             finally:
                 key = None
+            if why is not None:                              # nothing was sent for it in this try; its money stays held until the video is stopped or its cutoff ends it
+                report["shots"].append({"item": item_key, "outcome": "skipped", "detail": why})
+                continue
             report["shots"].append({"item": item_key, "outcome": r.outcome, "recorded": r.recorded,
                                     "bound": r.bound, "detail": r.detail})
             if (r.outcome == "no_intent" and r.detail in STOPPING_CODES) or \
@@ -391,18 +443,52 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     except LedgerConfigError as exc:
         out.write(json.dumps({"lane": lane, "refused": str(exc)}) + "\n")
         return 4 if "writer" in str(exc) else 3
+    may_send = True
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0":              # 5.5 (R210); off: as before
+        import fal_key_jobs
+        try:
+            fal_key_jobs.switched_on(env)
+            named, may_send = fal_key_jobs.lane_env(client, env)
+        except fal_key_jobs.KeyVersionUnknown:
+            out.write(json.dumps({"lane": lane, "refused": "key version unknown"}) + "\n")
+            return 5
+        if named is None:                                       # no key is activated, and none is waiting
+            out.write(json.dumps({"lane": lane, "idle": "no key in use", "unclear": fal_key_jobs.after_work(client, env)}) + "\n")
+            return 0
+        env = named
     if read_fal_key is None:
         from studio_vault_credentials import read_render_key
         read_fal_key = lambda: read_render_key(env=env)            # noqa: E731
+    uses = []
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0":
+        read_fal_key = fal_key_jobs.lane_key(client, env, read_fal_key, uses, attest=not may_send)
+    try:
+        return _lane_main(fal_key_jobs.lane_client(client, uses) if env.get("LEDGER_KEY_VERSIONS", "0") != "0" else client, lane, env, may_send, source, read_fal_key, post, out)
+    finally:
+        if env.get("LEDGER_KEY_VERSIONS", "0") != "0":          # also with no use yet: a read that is just ending may still add one
+            fal_key_jobs.end_uses(client, uses)
+
+
+def _lane_main(client, lane, env, may_send, source, read_fal_key, post, out):
     if env.get("LEDGER_ATTEST_CHALLENGE"):                      # v3 §10.3: attest only, never send
         result = attest_render_main(client, lane, env["LEDGER_ATTEST_CHALLENGE"], read_fal_key, env)
         out.write(json.dumps({"lane": lane, "attest": result}, sort_keys=True) + "\n")
         return 0 if result == "attested" else 2
-    if source is None:
+    if env.get("LEDGER_KEY_VERSIONS", "0") != "0" and may_send:
+        import fal_key_jobs
+        try:
+            fal_key_jobs.lane_loaded(client, read_fal_key)
+        except Exception as no:                                    # the vault, the ledger, or another key: nothing is sent
+            out.write(json.dumps({"lane": lane, "refused": "not the recorded key" if type(no) is fal_key_jobs.KeyVersionUnknown else "key not confirmed"}) + "\n")
+            return 5
+    if source is None and may_send:
         source = _production_source(env, lane)
     attested = attest_open_check(client, lane, read_fal_key, env)
+    if not may_send:                                            # the new key is saved but not activated yet
+        out.write(json.dumps({"lane": lane, "attest": attested, "idle": "key not activated"}, sort_keys=True) + "\n")
+        return 0
     report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport(),
-                      binding_env=env)
+                      binding_env=env, gate=input_gate(env))
     if attested is not None:
         report["attest"] = attested
     report["counts"] = summary_counts(report)

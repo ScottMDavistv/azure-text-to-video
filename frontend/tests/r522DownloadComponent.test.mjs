@@ -89,7 +89,7 @@ function longVideo({ download } = {}) {
     './longVideoBuild.mjs': builds, './LongVideoBuilds': { LongVideoBuilds: () => null },
     './LongVideoMoney': { LongVideoMoney: () => null }, './LongVideoRedo': { LongVideoRedo: () => null },
     './LongVideoShotImages': { LongVideoShotImages: () => null },
-    './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, './StudioPages': { StudioPages: () => null },
+    './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, './contentSafety.mjs': { safetyText: () => null }, './StudioRelease': { StudioReleaseItems: () => null }, './StudioPages': { StudioPages: () => null },
   })[name] ?? assert.fail('unmocked module: ' + name), window: { setTimeout: () => 0, clearTimeout() {} },
   URL: { createObjectURL: () => 'blob:fixture-' + Math.random(), revokeObjectURL() {} }, performance, AbortController })
   const props = { projectName: 'Fixture', estimate: async () => assert.fail('no estimate'), onClose() {}, download }
@@ -185,9 +185,11 @@ function secureStudio({ readAccount }) {
     './mockJourney.mjs': journey, './statusPolling.mjs': {},
     './composer/questions.mjs': { readyToConfirm: () => true },
     './composer/brandTerms.mjs': { DEFAULT_BRAND_TERMS: [] },
-    './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
+    './firstVisit.mjs': { afterFirstRead: () => ({}) }, './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
     './StudioJobList': { StudioJobList: () => null }, './StudioAdmin': { StudioAdmin: () => null }, './StudioStart': { __esModule: true, default: () => null },
     './LongVideoStudio': { __esModule: true, default: LongVideoScreen },
+    './moneyReading': { MoneyReading: ({ value, children }) => { assert.equal(value, null); return children }, WorkReading: ({ value, children }) => { assert.equal(value, null); return children } },
+    './FalKeys': { __esModule: true, default() { throw new Error('The default-off Fal keys page must not mount') } },
     './LedgerSetup': { __esModule: true, default() { throw new Error('The default-off Ledger setup must not mount') } },
   }
   runInNewContext(secureStudioJs, { exports, require: name => {

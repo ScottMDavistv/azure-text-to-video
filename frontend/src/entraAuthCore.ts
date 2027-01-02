@@ -175,5 +175,22 @@ export function createEntraAuth(options: EntraAuthOptions) {
     }
   }
 
-  return { isAuthConfigured, initializeAuth, getSignedInAccount, signIn, signOut, acquireApiToken, acquireScopedToken }
+  // R208 / R259: a NEW sign-in for one action, every time. Never silent and never the cache: Microsoft's page opens and
+  // asks again (prompt=login). This only asks; the server decides from the token's own sign-in time and second factor.
+  // Call it directly from the click, with everything else already loaded, or the browser may block the window.
+  async function signInAgain(scopes: string[]): Promise<AuthenticationResult> {
+    if (!Array.isArray(scopes) || scopes.length !== 1 || typeof scopes[0] !== 'string' || !scopes[0]) {
+      throw new Error('One scope is required')
+    }
+    const auth = await initializeAuth()
+    const account = await getSignedInAccount()
+    if (!account) throw new Error('Sign in with Microsoft before requesting API permission')
+    const result = await auth.acquireTokenPopup({ account, scopes, prompt: 'login' })
+    if (result.account?.homeAccountId !== account.homeAccountId || result.fromCache !== false) {
+      throw new Error('Sign in again with the same account')
+    }
+    return result
+  }
+
+  return { isAuthConfigured, initializeAuth, getSignedInAccount, signIn, signOut, acquireApiToken, acquireScopedToken, signInAgain }
 }

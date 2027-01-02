@@ -462,6 +462,21 @@
     "Ledger.AdoptLong"
    ]
   },
+  "record_coverage": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "claim": "nano",
+    "epoch": "nano",
+    "facts": "coverage_facts",
+    "gen": "int",
+    "read": "object"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
   "record_cutover": {
    "executionId": false,
    "optional": {
@@ -865,6 +880,7 @@
  ],
  "nullableReads": [
   "activation",
+  "coverage",
   "fence",
   "freeze",
   "open_challenge",
@@ -888,6 +904,18 @@
    ]
   },
   "approve": {
+   "cardValues": [
+    "cutoff",
+    "endpoint",
+    "freshRender",
+    "lane",
+    "maxChargeNano",
+    "prices",
+    "project",
+    "quoteDigest",
+    "quoteExpiresAt",
+    "shots"
+   ],
    "values": [
     "cutoff",
     "endpoint",
@@ -1075,6 +1103,17 @@
    "purpose",
    "state"
   ],
+  "coverage": [
+   "back",
+   "baselineAt",
+   "feeds",
+   "held",
+   "next",
+   "oldList",
+   "problem",
+   "residual",
+   "terms"
+  ],
   "fence": [
    "approvalId",
    "outstanding",
@@ -1223,6 +1262,17 @@
    "renderDigest": "sha256",
    "snapshot": "object",
    "state": "enum:open|used|superseded|expired"
+  },
+  "coverage": {
+   "back": "object",
+   "baselineAt": "iso",
+   "feeds": "object",
+   "held": "list[object]",
+   "next": "list[object]",
+   "oldList": "bool",
+   "problem": "str?",
+   "residual": "sha256",
+   "terms": "list[str]"
   },
   "fence": {
    "approvalId": "str",
@@ -1469,6 +1519,23 @@
     "Ledger.Api",
     "Ledger.Collect",
     "Ledger.DispatchLong"
+   ]
+  },
+  "coverage": {
+   "fields": [
+    "back",
+    "baselineAt",
+    "feeds",
+    "held",
+    "next",
+    "oldList",
+    "problem",
+    "residual",
+    "terms"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect"
    ]
   },
   "fence": {
@@ -1823,6 +1890,10 @@
   "record_archive": {
    "archived": "true"
   },
+  "record_coverage": {
+   "problem": "str?",
+   "state": "enum:partial|complete|refused|narrowed"
+  },
   "record_final": {
    "recorded": "true"
   },
@@ -1926,6 +1997,10 @@
   ],
   "record_archive": [
    "archived"
+  ],
+  "record_coverage": [
+   "problem",
+   "state"
   ],
   "record_final": [
    "recorded"

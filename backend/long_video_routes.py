@@ -122,7 +122,9 @@ async def _read_plan(request, *, max_bytes=_MAX_REQUEST_BYTES):
 
 
 def _model_quote_flags(permit):
-    return {"model_quotes": os.getenv("ENABLE_V51_LONG_VIDEO_MODEL_QUOTES") == "true",
+    from long_video_reservations import words_bound
+    return {**({"bound": True} if words_bound() else {}),
+            "model_quotes": os.getenv("ENABLE_V51_LONG_VIDEO_MODEL_QUOTES") == "true",
             "fixture_model": permit is not None and os.getenv("ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL") == "true"}
 
 
@@ -581,13 +583,17 @@ def _redo_sound(base, body):
     return {"sound": asked}
 
 
+@contextmanager
 def _saved_videos():
-    """The private videos, read only. Without them no clip could be reused."""
+    """The private videos, read only. Without them no clip could be reused. 5.5 (R220): a clip in the bin is not there."""
+    import film_segments
+    import film_version_routes
     import long_video_hosted as hosted
     settings = hosted.export_settings()
     if settings is None:
         raise _problem(422, "redo_base_unavailable")
-    return hosted.open_export_container(settings[0])
+    with hosted.open_export_container(settings[0]) as container:
+        yield film_segments.without_binned(container, os.environ, lambda: film_version_routes._versions_table())
 
 
 def _replacements(body, places):
@@ -618,6 +624,7 @@ async def redo_quote(project_id: UUID, quote_id: UUID, request: Request):
 def _approve(project_id, authorization, quote_id, digest, *, permit=None):
     gate = dict(permit=permit, action="approve", project=project_id, quote=quote_id) if permit else {}
     _reservation_gate(write=True, scope_action="approve", **gate)
+    closed_while_checked()
     try:
         with _ledger_tables() as (owners, ledger):
             owner_id = _owner(project_id, authorization, table=owners)
@@ -765,14 +772,15 @@ def _r184_deps():
 
 
 def _r184_quote(project_id, authorization, quote_id, digest=None):
-    """The stored, digest-checked quote (5.2.2 reader), for its owner only."""
+    """The stored, digest-checked quote (5.2.2 reader), for its owner only. 5.5 (R247): by its own frozen terms, so a
+    lowered limit never closes a finished video or a cancel. Anything that leads to paid work asks ``_r184_admitted``."""
     from long_video_reservations import _check_storage_binding, _frozen_snapshot, _read_quote
     from long_video_plan import check_acknowledgment
     with _ledger_tables() as (owners, ledger):
         owner_id = _owner(project_id, authorization, table=owners)
         row = _read_quote(ledger, project_id, owner_id, quote_id)
         _check_storage_binding(row)
-        quote = _frozen_snapshot(row, quote_id=quote_id, project=project_id, owner=owner_id, limits=_limits())
+        quote = _frozen_snapshot(row, quote_id=quote_id, project=project_id, owner=owner_id)
     if digest is not None:
         try:
             check_acknowledgment(quote, project_id=project_id, owner_id=owner_id, quote_digest=digest,
@@ -782,11 +790,147 @@ def _r184_quote(project_id, authorization, quote_id, digest=None):
     return quote
 
 
+def _r184_admitted(project_id, authorization, quote_id, digest=None):
+    """The stored quote on its way to paid work (preview, approval, and pressing either again): today's limits too."""
+    from long_video_reservations import admitted
+    return admitted(_r184_quote(project_id, authorization, quote_id, digest), _limits())
+
+
+def _safety(project_id):
+    """(store, client, settings) of the content check, or None while it is off. 5.5 (R157)."""
+    import content_safety as cs
+    conf = cs.settings(os.environ)
+    if conf is None:
+        return None
+    from azure_post import SCOPE, post_once
+    from film_version_routes import _versions_table
+    from ledger_identity import managed_identity_credential
+    env = os.environ
+    cred = managed_identity_credential(env["AZURE_CLIENT_ID"], env)
+    return cs.Store(_versions_table()), cs.Client(conf, lambda: cred.get_token(SCOPE).token, post_once), conf
+
+
+def safe(project_id, items):
+    """Every one of these has passed the content check, or it is refused here. ``items``: a function, called only when the
+    check is on. Before a price can be approved and again at the approval: a decision that exists is only read. Returns them
+    without their content, for ``admit``; an empty list while the check is off."""
+    import content_safety as cs
+    on = _safety(project_id)
+    if on is not None:
+        store, client, conf = on
+        if (began := cs.since(os.environ)) is not None:
+            store.cutover(began)                                  # kept with the first paid work that was checked, whatever is set later
+        some = items()
+        cs.check(some, project=project_id, store=store, client=client, conf=conf)
+        return [cs.Known(i.kind, i.sha, i) for i in some]
+    return []
+
+
+def admit(project_id, work, about, items, sends=()):
+    """The last thing before paid work is approved: everything that goes into it, once more and together (``Store.admit``)."""
+    on = _safety(project_id)
+    if on is not None:
+        on[0].admit(project_id, work, about, items, sends)
+
+
+def may_be_seen(project_id, shas, made_at, *, released=True):
+    """5.5 (R199): a finished file is played, downloaded or worked on only when its own check passed or ADMIN released it.
+    Files that were finished before the check began stay as they are; ``made_at``: when exactly this file was finished, by its
+    receipt, or None when that is not known: then it is not "from before"; or a function that says it. ``shas``: a function. This
+    does not ask whether the check is switched on now: what was held back stays held back."""
+    began = check_began()
+    if began is None:
+        return
+    import content_safety as cs
+    from film_version_routes import _versions_table
+    store = cs.Store(_versions_table())
+    if not from_before(store, began, made_at() if callable(made_at) else made_at):
+        store.may_be_seen(project_id, shas(), released=released)
+
+
+def smaller_picture(data):
+    """For a picture that is too large for Azure's check (ADMIN, December 31, 2026). The decision belongs to the original."""
+    import content_safety as cs
+    import reference_images
+    try:
+        return reference_images.smaller(data)
+    except reference_images.ReferenceRefused:
+        raise cs.SafetyRefused("safety_unavailable") from None
+
+
+def check_began():
+    """Since when finished videos need a check, or None: never. The setting, and without it the date that was kept with the first
+    use: taking all settings away again shows nothing that was held back. "Never" needs the table's own answer that no date was
+    kept. Without the table nobody knows, so nothing is shown (V10, round 3)."""
+    import content_safety as cs
+    began = cs.since(os.environ)
+    if began is not None:
+        return began
+    if not os.environ.get("STUDIO_VERSIONS_TABLE"):
+        raise cs.SafetyRefused("safety_unavailable")
+    from film_version_routes import _versions_table
+    return cs.Store(_versions_table()).kept_date()
+
+
+def from_before(store, began, made_at):
+    return made_at is not None and made_at < store.cutover(began)
+
+
+def finished_at(quote, committed):
+    """When the ledger recorded the finished file. A video from before 5.3 has no such record, only its entry in the fixed
+    list of old videos: then the plan's own date stands for it."""
+    if committed is None:
+        return quote.issued_at
+    try:
+        at = datetime.fromisoformat(committed)
+        return at if at.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def set_aside(key, project_id, seconds, shots, *, films=1, scene=False, write=True):
+    """5.5: before paid work is approved, the most that checking its result can cost is set aside, or the work is refused. It is
+    never given back: no single read proves that another approval of the same work is not still on its way (V10, round 3). The
+    same work uses what was set aside for it when it is approved again."""
+    import content_safety as cs
+    on = _safety(project_id)
+    if on is not None:
+        store, _, conf = on
+        store.set_aside(key, project_id, cs.cost_of_result(conf, seconds, shots, films=films, scene=scene), conf, write=write)
+
+
+def closed_while_checked():
+    """5.5 (R194): the paid ways from before the ledger have no content check, so they are closed while it is on."""
+    if os.environ.get("STUDIO_CONTENT_SAFETY", "") not in ("", "0"):
+        raise _problem(503, "safety_unavailable")
+
+
+def _safe_quote(project_id, quote):
+    def items():
+        import content_safety as cs
+        import reference_images
+        if not any(s.references for s in quote.shots):
+            return cs.quote_items(quote, None)
+        with _reference_container() as container:
+            def picture(r):
+                from hashlib import sha256
+                data = container.get_blob_client(reference_images.blob_key(project_id, r.image)).download_blob(
+                    offset=0, length=reference_images.MAX_STORED + 1, max_concurrency=1).readall()
+                if sha256(data).hexdigest() != r.image:                 # the stored picture is named by its own bytes
+                    raise cs.SafetyRefused("safety_unavailable")
+                return data
+            return cs.quote_items(quote, picture, smaller_picture)
+    return safe(project_id, items)
+
+
 def _r184_call(fn):
+    from content_safety import SafetyRefused
     from ledger_identity import LedgerConfigError
     from ledger_studio import StudioHeld
     try:
         return fn()
+    except SafetyRefused as refused:
+        raise HTTPException(409 if str(refused) in ("content_held", "content_not_checked", "viewing_over") else 422, {"code": str(refused), **({"where": refused.where} if refused.where else {})}, headers=_NO_STORE) from None
     except StudioHeld as error:
         code = str(error)
         raise _problem({"confirm_mismatch": 409, "approval_exists": 409, "lane_fenced": 409,
@@ -865,7 +1009,9 @@ async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
     authorization = _authorization(request)
 
     def run():
-        quote = _r184_quote(str(project_id), authorization, str(quote_id))
+        quote = _r184_admitted(str(project_id), authorization, str(quote_id))
+        _safe_quote(str(project_id), quote)                     # before a maximum is shown, so a refused plan is never approved
+        set_aside("film:" + quote.quote_id, str(project_id), quote.film_seconds, len(quote.film_slots), write=False)
         client, _ = _r184_deps()
         return ledger_studio.preview(client, quote, datetime.now(timezone.utc))
     result = await run_in_threadpool(_r184_call, run)
@@ -883,15 +1029,42 @@ async def _r184_approve(project_id, quote_id, request):
         raise _problem(422, "ledger_confirmation_invalid")
 
     def run():
-        quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
+        try:
+            quote = _r184_admitted(project_id, authorization, quote_id, body["quote_digest"])
+        except (AdmissionRejected, PlanRejected, HTTPException):     # 5.5 (R204): Build pressed again on a video that was approved before the switch
+            from long_video_reservations import words_bound as bound_now
+            stored = _r184_quote(project_id, authorization, quote_id) if bound_now() else None
+            before = ledger_studio.approved_before(_r184_deps()[0], stored) if stored is not None and stored.quote_digest == body["quote_digest"] else None
+            if before is None:
+                raise
+            return before
+        sure, held = _safe_quote(project_id, quote), []
+        set_aside("film:" + quote.quote_id, project_id, quote.film_seconds, len(quote.film_slots))
         client, rows = _r184_deps()
         import reference_images
+        import film_segments
+        import film_version_routes
+        film_segments.reserve(os.environ, lambda: film_version_routes._versions_table(), quote)      # 5.5 (R220): from here on the bin cannot take a clip of this plan
         pictures = any(s.references for s in quote.shots)
+
+        def last():                                                  # the last thing before the approval is sent (V10, round 6)
+            from content_safety import SafetyRefused
+            from ledger_payload_rows import canonical_payload
+            try:
+                admit(project_id, "film:" + quote.quote_id, quote.quote_digest, sure,
+                      [canonical_payload(s["body"])[1] for s in ledger_studio.ledger_shots(quote)])
+            except SafetyRefused as no:
+                held.append(no)
+                raise ledger_studio.StudioHeld(str(no)) from None
         try:
             with (_saved_videos() if quote.film is not None else nullcontext() as container,
                   _reference_container() if pictures else nullcontext() as images):
                 return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
-                                             owner_token=token, container=container, images=images)
+                                             owner_token=token, container=container, images=images, last=last)
+        except ledger_studio.StudioHeld:
+            if held:                                                 # with what was found; the ledger has closed the plan's request meanwhile
+                raise held[0] from None
+            raise
         except reference_images.ReferenceRefused as refused:                 # not set up: nothing was asked for
             raise _image_problem(refused) from None
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
@@ -908,8 +1081,8 @@ async def _r184_cancel(project_id, quote_id, request):
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
-def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes):
-    """R184 owner download: (owner id, verified receipt). The owner is proved from the stored quote's
+def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes, held=False):
+    """R184 owner download: (owner id, verified receipt). ``held``: for the private look of R259 alone. The owner is proved from the stored quote's
     project before any ledger or Blob read, and again after the bytes were verified."""
     import ledger_studio
     from ledger_identity import LedgerConfigError
@@ -920,7 +1093,9 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
         quote = _r184_quote(project_id, authorization, quote_id)
         try:
             client, _ = _r184_deps()
-            final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
+            final, committed = ledger_studio.delivery(client, os.environ, project_id, quote_id)
+            if not held:
+                may_be_seen(project_id, lambda: [final["sha256"]], finished_at(quote, committed))
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None

@@ -133,11 +133,16 @@ def preview(client, quote, now):
         raise StudioHeld(got.code or "refused")
     if got.kind != COMMITTED:
         raise StudioHeld("ledger_unavailable")
+    values = got.result["values"]
+    if "prices" in values and values["maxChargeNano"] != str(quote.estimated_cents * NANO_PER_CENT):
+        # R248: the quote's own price was checked against today's spending limit; what the ledger would hold has to be the same
+        raise StudioHeld("confirm_mismatch")
     # acknowledged first: Build is offered only after this. The maximum lets the account summary say if it fits.
-    _register(client, "prepare_build", quote, max_charge_nano=got.result["values"]["maxChargeNano"])
+    _register(client, "prepare_build", quote, max_charge_nano=values["maxChargeNano"])
     return {**got.result, "cutoff": cutoff}
 
 
+NANO_PER_CENT = 10_000_000
 APPROVE_RETRY_SECONDS = (0.3, 0.7, 1.5)     # 5.3: only after "nothing was written", same operation ID
 
 
@@ -146,10 +151,11 @@ def operation_id(quote_id, confirm):
     return "approve:" + quote_id + ":" + confirm[:16]
 
 
-def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None):
+def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None, last=lambda: None):
     """Stage every payload row, then the owner approve. A redo's reused clips (in ``container``) are checked
     again right before it, against the pins the owner approved: nothing is held for a video that could not be joined. Unknown -> read back ``op`` by the same
-    operation ID; never a refusal and never retried with a new token. Returns a status word."""
+    operation ID; never a refusal and never retried with a new token. ``last`` (5.5) comes after everything else, right before the
+    request; it may raise StudioHeld. Returns a status word."""
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
     op = operation_id(quote.quote_id, confirm)
@@ -164,7 +170,7 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
             owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
             quote_digest=wire["quote_digest"], endpoint=wire.get("endpoint"), operation_id=op,
             quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
-            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote)))
+            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote), last()))
     except StudioHeld as held:                       # a reused clip or a reference image: no approve was sent
         return _refused(client, quote.quote_id, str(held))
     except PayloadConflict:                          # another review's cutoff: nothing was approved here
@@ -197,17 +203,30 @@ def check_references(rows, images, quote):
 
 def open_build(client, quote):
     """5.3: put this Build on the ledger's record before asking for its approval. None: recorded, go on. An
-    approval that already exists for this quote is answered as approved (pressing Build twice approves once).
+    approval that already exists for this quote is answered as approved (pressing Build twice approves once); one that was
+    stopped is not.
     Anything unclear stops here: no approval was asked for, and the record decides (``decline_build``)."""
     try:
         _register(client, "open_build", quote)
     except StudioHeld as held:
         if str(held) == "approval_exists":
             got = client.read("approval", {"key": "approval:" + quote.quote_id})
-            if got.kind == COMMITTED and got.result.get("quoteDigest") == quote.quote_digest:
+            if got.kind == COMMITTED and got.result.get("quoteDigest") == quote.quote_digest and got.result.get("state") != "cancelled":
                 return {"state": "approved", "approval_id": quote.quote_id}
         raise
     return None
+
+
+def approved_before(client, quote):
+    """5.5 (R204): with bound quotes switched on, Build pressed again on an older quote that was already approved still gets
+    its answer; that video is finished under its own terms. Reads only. None: nothing was approved, the refusal stands."""
+    got = client.read("approval", {"key": "approval:" + quote.quote_id})
+    if got.kind == COMMITTED:
+        same = got.result.get("quoteDigest") == quote.quote_digest and got.result.get("state") != "cancelled"
+        return {"state": "approved", "approval_id": quote.quote_id} if same else None
+    if got.kind == REFUSED and got.code == "not_found":
+        return None
+    raise StudioHeld("ledger_unavailable")
 
 
 def _register(client, command, quote, **shown):
@@ -235,6 +254,25 @@ def _refused(client, quote_id, code):
     if o.kind == COMMITTED and o.result["state"] == "approved":
         return {"state": "approved", "approval_id": quote_id}
     raise StudioHeld(code)
+
+
+def close_if_never_approved(client, quote_id):
+    """5.5 (R220, review V12): this plan can never be approved any more, or it was. The ledger decides both in one step
+    (``decline_build``, unchanged since 5.3): its lasting row and every approval need the same version of the account, so only one of the two
+    can win, and an approval that arrives later is refused by that row. True: closed for good, and it was never approved. False: it
+    was approved, now or long ago, and nothing of it was touched. Anything unclear is StudioHeld: then nothing may be released.
+    ``cancel`` is something else: it also stops a plan that was approved."""
+    import time
+    from ledger_client import RETRY
+    for wait in APPROVE_RETRY_SECONDS + (None,):                      # asking again changes nothing: the first answer stays
+        o = client.command("decline_build", {"approval_id": quote_id})
+        if o.kind not in (RETRY, UNKNOWN) or wait is None:
+            break
+        time.sleep(wait)
+    state = o.result.get("state") if o.kind == COMMITTED and type(o.result) is dict else None
+    if state not in ("not_approved", "stopped", "approved"):          # stopped: a Stop that came before any approval left the same lasting row
+        raise StudioHeld("ledger_unavailable")
+    return state != "approved"
 
 
 def read_back(client, quote_id, confirm):
@@ -373,7 +411,12 @@ def legacy_receipt(env, project_id, quote_id):
 
 
 def delivery_receipt(client, env, project_id, quote_id):
-    """5.3: the receipt to serve a final video under. The ledger's write-once ``final`` row, recorded by
+    return delivery(client, env, project_id, quote_id)[0]
+
+
+def delivery(client, env, project_id, quote_id):
+    """(receipt, when the ledger recorded the finished file; None for a video published before 5.3).
+    5.3: the receipt to serve a final video under. The ledger's write-once ``final`` row, recorded by
     the adopter, comes first; the settings table is only for videos published before 5.3. The ledger being
     unreadable is never treated as "no receipt"."""
     got = client.read("final", {"approval_id": quote_id})
@@ -382,10 +425,10 @@ def delivery_receipt(client, env, project_id, quote_id):
         if (r["approvalId"] != quote_id or r["project"] != project_id
                 or r["blobKey"] != f"long-videos/{project_id}/{quote_id}/final.mp4"):
             raise StudioHeld("export_publication_unverified")
-        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}
+        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}, r.get("committedAt") or ""      # a missing date is not "before 5.3"
     if got.kind != REFUSED or got.code != "not_found":
         raise StudioHeld("ledger_unavailable")
-    return final_receipt(env, project_id, quote_id)
+    return final_receipt(env, project_id, quote_id), None
 
 
 def verified_final(client, container, quote, receipt, *, max_bytes):
@@ -457,4 +500,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "close_if_never_approved", "ledger_shots", "operation_id", "UNKNOWN"]

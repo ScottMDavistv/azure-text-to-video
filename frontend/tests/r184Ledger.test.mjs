@@ -191,3 +191,12 @@ test('R184 browser creates a separate correlation ID for each preview and sends 
   assert.notEqual(values[0],values[1])
   assert.equal(calls[0][1].headers['X-Ledger-Owner-Token'],undefined)
 })
+test('5.5 (R248): what the maximum rests on is said in words, and an odd basis approves nothing', () => {
+  const row = { shots: 2, endpoint: 'alibaba/happy-wan/text-to-video', resolution: '720p', unit: 'second', units: 5, usd_per_unit: '0.10', source: 'Fal’s price page',
+    checked_at: '2027-01-02T00:00:00+00:00', expires_at: '2027-02-01T00:00:00+00:00', estimate_nano: '500000000', shot_max_nano: '500000000' }
+  const p = readLedgerPreview({ ...SUMMARY, price_basis: [row] }, PROJECT, quote())
+  assert.deepEqual(p.basis, ['2 shots of 5 seconds in 720p, at most $0.50 each. Our price card: $0.10 a second, checked Jan 2, 2027, valid until Feb 1, 2027 (Fal’s price page). Fal’s own estimate: $0.50 a shot. Model: alibaba/happy-wan/text-to-video.'])
+  for (const bad of [[], [{ ...row, shots: 1 }], [{ ...row, source: '' }], [{ ...row, estimate_nano: '0.5' }], [{ ...row, checked_at: 'soon' }], {}, null]) {
+    assert.throws(() => readLedgerPreview({ ...SUMMARY, price_basis: bad }, PROJECT, quote()), /did not match/)
+  }
+})

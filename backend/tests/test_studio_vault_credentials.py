@@ -235,3 +235,12 @@ def test_a_render_name_equal_to_a_configured_read_name_is_refused():
         run(read_render_key, f, RENDER, STUDIO_FAL_RENDER_SECRET_NAME="team-fal-billing-read",
             STUDIO_FAL_BILLING_SECRET_NAME="team-fal-billing-read")
     assert f.trace == []
+
+
+def test_the_vaults_own_end_dates_are_kept_by_name_and_version_and_never_a_value():
+    from studio_vault_credentials import ENDS
+    ENDS.clear()
+    f = FixtureVault(**{"fal-billing-read": {"expires_on": NOW + timedelta(hours=2)}})
+    keys = run(read_settlement_keys, f, SETTLEMENT)
+    assert sorted(n for n, _ in ENDS) == ["fal-billing-read", "fal-requests-read"] and ENDS[next(k for k in ENDS if k[0] == "fal-billing-read")] == (NOW + timedelta(hours=2)).isoformat()
+    assert not any(k in repr(ENDS) for k in keys)

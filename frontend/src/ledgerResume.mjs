@@ -35,6 +35,11 @@ export async function runCheck(api, { signal, purpose = 'reverify', onProgress =
   const opened = await api.run('activation-challenge', args, await api.preview('activation-challenge', args, signal), signal)
   const id = opened.result?.challengeId
   if (opened.state !== 'committed' || !id) throw new Error('The check was sent but is not confirmed yet. Refresh the status first.')
+  return checkDone(api, id, { signal, onProgress, sleep, now })
+}
+
+/** Wait until both jobs have attested this open check. Reads only: nothing is opened, activated or resumed. */
+export async function checkDone(api, id, { signal, onProgress = () => {}, sleep = pause, now = () => Date.now() }) {
   for (;;) {
     let check
     try { check = (await api.status(signal)).check } catch (cause) {

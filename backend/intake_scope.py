@@ -68,15 +68,23 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/film-scripts/parsed",
         rf"/projects/{_SCOPE_ID}/film-scripts",
         rf"/projects/{_SCOPE_ID}/film-descriptions",
+        rf"/projects/{_SCOPE_ID}/film-checks",                                   # 5.5: asks for the check of a finished video
+        rf"/projects/{_SCOPE_ID}/content-overrides",                             # 5.5 (R259): these three also need a new sign-in
+        rf"/projects/{_SCOPE_ID}/film-viewings",
+        rf"/projects/{_SCOPE_ID}/film-viewings/{_SCOPE_ID}/release",
         rf"/projects/{_SCOPE_ID}/film-versions/preview",
         rf"/projects/{_SCOPE_ID}/film-versions",
         rf"/projects/{_SCOPE_ID}/film-services/start",                            # 5.4.2: its Stop is a stop route below
+        rf"/projects/{_SCOPE_ID}/film-segments/{_SCOPE_ID}/[1-9][0-9]?/(?:bin|back)",  # 5.5: the bin of saved clips; deletes nothing
     )),
     # No HTTP route: only the worker's admission check consults this scope.
     RENDER_SCOPE: (),
     SETUP_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
         rf"/projects/{_SCOPE_ID}/ledger/setup/{_SETUP_STEP}/preview",            # commits nothing
         rf"/projects/{_SCOPE_ID}/ledger/setup/{_SETUP_STEP}",
+        rf"/projects/{_SCOPE_ID}/fal-keys/checks",                               # 5.5 (R205): only with the page's own switch
+        rf"/projects/{_SCOPE_ID}/fal-keys/checks/[0-9a-f]{{32}}/(?:preview|permit)",
+        rf"/projects/{_SCOPE_ID}/fal-keys/(?:save|discard|discard/preview|unclear/preview|unclear/close|runs/preview|runs/close|handover|handover/preview|start|start/preview)",
     )),
 }
 # Route-level actions each scope may open (pre-review L2): a route gate must

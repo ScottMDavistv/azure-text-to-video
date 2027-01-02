@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import os
 import time
@@ -15,7 +16,14 @@ from pydantic import BaseModel, Field
 from storage import get_jobs_table_client
 
 
+@asynccontextmanager
+async def _lifespan(_app):
+    diag.startup("api", _START, _STARTED_AT)
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="Azure Text-to-Video API",
     description="Backend API for cinematic AI video generation",
     version="0.2.0",
@@ -43,6 +51,16 @@ from long_video_routes import router as long_video_router
 app.include_router(long_video_router)
 from film_version_routes import router as film_version_router
 app.include_router(film_version_router)
+from film_segment_routes import router as film_segment_router
+app.include_router(film_segment_router)
+from long_video_money import router as long_video_money_router
+app.include_router(long_video_money_router)
+from find_work import router as work_router
+app.include_router(work_router)
+from fal_key_routes import router as fal_key_router
+app.include_router(fal_key_router)
+from film_override_routes import router as film_override_router
+app.include_router(film_override_router)
 from long_video_routes import reference_router
 app.include_router(reference_router)
 
@@ -85,11 +103,6 @@ app.add_middleware(JobApiAuthMiddleware)
 from job_timeline import JobTimelineMiddleware
 app.add_middleware(JobTimelineMiddleware)
 app.add_middleware(diag.ApiTraceMiddleware)
-
-
-@app.on_event("startup")
-def _r184_startup_diagnostics():
-    diag.startup("api", _START, _STARTED_AT)
 
 
 class VideoJobRequest(BaseModel):

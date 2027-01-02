@@ -27,11 +27,12 @@ ADOPTER_SETTINGS = ("LV_QUOTE_STORAGE_ACCOUNT", "LV_QUOTE_TABLE", "LV_ARCHIVE_ST
                     "STUDIO_FAL_COLLECTOR_CLIENT_ID")          # 5.4: without it, "not the collector" was never checked
 
 
-def load_quote(table, quote_id, limits):
-    """The stored quote exactly as 5.2.2 persisted it, rebuilt and digest-checked (_frozen_snapshot)."""
+def load_quote(table, quote_id, limits=None):
+    """The stored quote exactly as 5.2.2 persisted it, rebuilt and digest-checked (_frozen_snapshot). 5.5 (R247): by its
+    own frozen terms. ``limits`` no longer matters: a paid clip is saved also after a limit was lowered."""
     from long_video_reservations import PARTITION, _frozen_snapshot, _quote_key
     row = table.get_entity(partition_key=PARTITION, row_key=_quote_key(quote_id))
-    return _frozen_snapshot(row, quote_id=quote_id, project=row["projectId"], owner=row["ownerId"], limits=limits)
+    return _frozen_snapshot(row, quote_id=quote_id, project=row["projectId"], owner=row["ownerId"])
 
 
 def adopt_approval(client, fal, container, quote, *, validate):
@@ -175,15 +176,41 @@ def main(argv=None, *, env=None, connect=None, deps=None, out=sys.stdout):
     except LedgerConfigError as exc:
         out.write(json.dumps({"job": "adopter", "refused": str(exc)}) + "\n")
         return 4 if "writer" in str(exc) else 3
+    versions = env.get("LEDGER_KEY_VERSIONS", "0") != "0"       # 5.5 (R210); off: as before
+    if versions:
+        import fal_key_jobs
+        try:
+            fal_key_jobs.switched_on(env)
+            env, proof = fal_key_jobs.clip_env(client, env)
+        except fal_key_jobs.KeyVersionUnknown:
+            out.write(json.dumps({"job": "adopter", "refused": "key version unknown"}) + "\n")
+            return 5
     try:
         d = deps if deps is not None else _production(env)
     except Exception:
         out.write(json.dumps({"job": "adopter", "refused": "adopter dependencies unavailable"}) + "\n")
         return 5
+    if versions:
+        try:
+            use_id = fal_key_jobs.clip_seen(client, env, proof, d["fal"])
+        except fal_key_jobs.KeyVersionUnknown as no:
+            out.write(json.dumps({"job": "adopter", "refused": "key not confirmed" if isinstance(no, fal_key_jobs.KeyNotTold) else "not the recorded key"}) + "\n")
+            return 5
+        plain, client = client, fal_key_jobs.clip_client(client, use_id)
+    try:
+        return _work(client, d, args, out, None if not versions else lambda report: fal_key_jobs.clip_after(client, env, use_id, report, d["fal"], proof))
+    finally:
+        if versions:
+            fal_key_jobs.end_uses(plain, [use_id])
+
+
+def _work(client, d, args, out, after):
     if args[:1] == ["assemble"] and len(args) == 2:
         code, report = assemble_only(client, d["container"], d["load"], args[1])
     elif not args:
         code, report = tick(client, d["fal"], d["container"], d["load"], validate=d["validate"])
+        if after is not None:
+            report["falKeys"] = after(report)
     else:
         out.write(json.dumps({"job": "adopter", "refused": "usage: ledger_adopter_main.py [assemble <approval_id>]"}) + "\n")
         return 64

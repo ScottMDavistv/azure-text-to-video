@@ -1,0 +1,448 @@
+{
+ "name": "keys",
+ "after": {
+  "1-mp4": [
+   "api-old-off",
+   "studio"
+  ],
+  "2-ledger-and-jobs": [
+   "writer",
+   "reader",
+   "clip",
+   "render"
+  ]
+ },
+ "parts": {
+  "key-service": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-vr-prod-fal-keys",
+   "image_now": "@@KEYS_APP_IS@@"
+  }
+ },
+ "probes": {
+  "keys-service": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "service",
+    "@@KEYS_APP_URL@@"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "target": "@@KEYS_APP_URL@@",
+    "alive": 200,
+    "open": 403,
+    "save": 403,
+    "tidy": 403
+   },
+   "keep": [],
+   "settings": false
+  },
+  "keys-api": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/api.py",
+    "https://ca-textvideo-api-v44-pilot--r55-550-keys.@@DOMAIN@@",
+    "@@WRITER_URL@@",
+    "@@PROJECT@@"
+   ],
+   "seconds": 300,
+   "settings": false,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "target": "https://ca-textvideo-api-v44-pilot--r55-550-keys.@@DOMAIN@@",
+    "setup": "401 identity_required",
+    "setupStop": "401 identity_required",
+    "preview": "401 identity_required",
+    "builds": "401 identity_required",
+    "build": "401 identity_required",
+    "redo": "401 identity_required",
+    "prompts": "401 identity_required",
+    "export": "401 identity_required",
+    "jobCreate": "503 studio_intake_paused",
+    "versionsOther": "404 versions_off",
+    "versionsMine": "401 identity_required",
+    "start": "401 identity_required",
+    "segments": "@@CLIPS_ANSWER@@",
+    "keys": "401 identity_required",
+    "writer.ok": true,
+    "writer.protocol": 3,
+    "writer.inventory": "@@INVENTORY_DIGEST@@"
+   },
+   "keep": []
+  },
+  "keys-recorded-reader": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "recorded",
+    "billing",
+    "requests"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "billing": "the same",
+    "requests": "the same"
+   },
+   "keep": []
+  },
+  "keys-recorded-clip": {
+   "part": "clip",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "recorded",
+    "clip"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "clip": "the same"
+   },
+   "keep": []
+  },
+  "keys-recorded-render": {
+   "part": "render",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "recorded",
+    "render"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "render": "the same"
+   },
+   "keep": []
+  },
+  "keys-used-reader": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "used",
+    "billing",
+    "requests"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "billingConfirmed": true,
+    "requestsConfirmed": true,
+    "billingWorked": true,
+    "requestsWorked": true
+   },
+   "keep": []
+  },
+  "keys-used-clip": {
+   "part": "clip",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "used",
+    "clip"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "clipConfirmed": true
+   },
+   "keep": []
+  },
+  "keys-used-render": {
+   "part": "render",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "used",
+    "render"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "renderConfirmed": true
+   },
+   "keep": []
+  },
+  "keys-caller": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:keys/check.py",
+    "service-used"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "asked": 200
+   },
+   "keep": []
+  }
+ },
+ "off_at_start": {
+  "writer": [
+   "LEDGER_KEY_VERSIONS",
+   "LEDGER_KEY_JOBS"
+  ],
+  "api": [
+   "STUDIO_FAL_KEYS",
+   "STUDIO_FAL_KEYS_ADMIN",
+   "STUDIO_FAL_KEYS_START"
+  ],
+  "studio": [
+   "STUDIO_ENABLE_FAL_KEYS"
+  ],
+  "reader": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "clip": [
+   "LEDGER_KEY_VERSIONS"
+  ],
+  "render": [
+   "LEDGER_KEY_VERSIONS"
+  ]
+ },
+ "stages": [
+  {
+   "name": "Fal keys: the ledger writer, the API and Studio know the page. No job uses it yet. Ends with ADMIN's first set-up in Studio",
+   "steps": [
+    {
+     "id": "keys-writer",
+     "part": "writer",
+     "before": [
+      "keys-service"
+     ],
+     "env": {
+      "LEDGER_KEY_VERSIONS": "1",
+      "LEDGER_KEY_JOBS": "@@THREE_JOBS@@",
+      "LEDGER_ROLE_OIDS": "@@WRITER_ROLES@@"
+     },
+     "revision": "r55-550-keys"
+    },
+    {
+     "id": "keys-api",
+     "part": "api",
+     "needs": [
+      "keys-writer"
+     ],
+     "revision": "r55-550-keys",
+     "no_visitors": true,
+     "probes": [
+      "keys-api"
+     ],
+     "env": {
+      "STUDIO_FAL_KEYS": "1",
+      "STUDIO_FAL_KEYS_ADMIN": "@@ADMIN_ACCOUNT@@",
+      "STUDIO_FAL_KEYS_START": "@@KEYS_START@@",
+      "FAL_KEY_SERVICE_URL": "@@KEYS_APP_URL@@",
+      "FAL_KEY_SERVICE_AUDIENCE": "@@KEYS_APP_AUDIENCE@@"
+     }
+    },
+    {
+     "id": "keys-api-visitors",
+     "part": "api",
+     "needs": [
+      "keys-api"
+     ],
+     "traffic": "ca-textvideo-api-v44-pilot--r55-550-keys"
+    },
+    {
+     "id": "keys-api-old-off",
+     "part": "api",
+     "needs": [
+      "keys-api-visitors"
+     ],
+     "stop_revision": "@@API_REVISION_IS@@",
+     "quiet_seconds": 300
+    },
+    {
+     "id": "keys-studio",
+     "part": "studio",
+     "needs": [
+      "keys-api-old-off"
+     ],
+     "quiet_seconds": 0,
+     "env": {
+      "STUDIO_ENABLE_FAL_KEYS": "true"
+     },
+     "revision": "r55-550-keys",
+     "web": [
+      {
+       "name": "Studio's page",
+       "url": "@@STUDIO_URL@@/",
+       "status": 200,
+       "sha256": "@@PAGE_SHA256@@"
+      },
+      {
+       "name": "Studio's health",
+       "url": "@@STUDIO_URL@@/healthz",
+       "status": 200
+      },
+      {
+       "name": "Studio without a sign-in",
+       "url": "@@STUDIO_URL@@/projects/@@PROJECT@@/ledger/setup",
+       "status": 401,
+       "echo": "X-Video-Trace-Id"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Fal keys: after ADMIN's set-up, the jobs take their versions from the ledger",
+   "steps": [
+    {
+     "id": "keys-reader",
+     "part": "reader",
+     "needs": [
+      "keys-writer",
+      "keys-api-old-off"
+     ],
+     "before": [
+      "keys-recorded-reader",
+      "keys-caller"
+     ],
+     "env": {
+      "LEDGER_KEY_VERSIONS": "1",
+      "FAL_KEY_SERVICE_URL": "@@KEYS_APP_URL@@",
+      "FAL_KEY_SERVICE_AUDIENCE": "@@KEYS_APP_AUDIENCE@@"
+     },
+     "probes": [
+      "keys-used-reader"
+     ],
+     "watch": {
+      "marker": "r184.collector_tick",
+      "lines": {
+       "seen": {
+        "stage": "observation"
+       },
+       "over": {
+        "stage": "completed_tick"
+       }
+      },
+      "equals": {
+       "seen.observation_ok": true,
+       "over.tick_committed": true,
+       "over.tags_read": true,
+       "seen.account_fp": "@@ACCOUNT@@",
+       "seen.environment": "prod",
+       "over.account_fp": "@@ACCOUNT@@",
+       "over.environment": "prod"
+      },
+      "same": [
+       [
+        "seen.epoch",
+        "over.epoch"
+       ],
+       [
+        "seen.generation",
+        "over.generation"
+       ],
+       [
+        "seen.claim",
+        "over.claim"
+       ]
+      ],
+      "least": {
+       "over.recorded": 3
+      },
+      "keep": [
+       "over.epoch",
+       "over.generation"
+      ],
+      "in_order": "over.generation",
+      "runs": 4,
+      "minutes": 45
+     }
+    },
+    {
+     "id": "keys-clip",
+     "part": "clip",
+     "needs": [
+      "keys-reader"
+     ],
+     "before": [
+      "keys-recorded-clip"
+     ],
+     "env": {
+      "LEDGER_KEY_VERSIONS": "1"
+     },
+     "probes": [
+      "keys-used-clip"
+     ],
+     "watch": {
+      "marker": "\"job\": \"adopter\"",
+      "equals": {
+       "job": "adopter"
+      },
+      "absent": [
+       "refused",
+       "halted"
+      ],
+      "keep": [
+       "job"
+      ],
+      "runs": 1,
+      "minutes": 20
+     }
+    },
+    {
+     "id": "keys-render",
+     "part": "render",
+     "needs": [
+      "keys-clip"
+     ],
+     "before": [
+      "keys-recorded-render"
+     ],
+     "env": {
+      "LEDGER_KEY_VERSIONS": "1"
+     },
+     "probes": [
+      "keys-used-render"
+     ],
+     "watch": {
+      "marker": "\"lane\": \"long-video\"",
+      "equals": {
+       "lane": "long-video"
+      },
+      "absent": [
+       "refused",
+       "halted"
+      ],
+      "keep": [
+       "lane"
+      ],
+      "runs": 1,
+      "minutes": 20
+     }
+    }
+   ]
+  }
+ ]
+}

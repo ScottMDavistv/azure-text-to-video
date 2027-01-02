@@ -182,12 +182,13 @@ class WriterConfig:
     audience validated is ``token_audience``, the bare GUID."""
 
     def __init__(self, *, tenant, audience, role_oids, owner_oids, studio_client_id,
-                 account, environment, inventory):
+                 account, environment, inventory, more_roles=()):
         if not _guid(tenant):
             raise ValueError("tenant must be a canonical UUID")
         if not _api_uri(audience):
             raise ValueError("audience must be api://<application id>")
-        if set(role_oids) - set(ALL_ROLES):
+        self.roles = ALL_ROLES + tuple(more_roles)               # 5.5 (R206): the key service's, only with its switch
+        if set(role_oids) - set(self.roles):
             raise ValueError("unknown role in role_oids")
         self.tenant, self.audience, self.token_audience = tenant, audience, audience[6:]
         self.issuer = f"https://login.microsoftonline.com/{tenant}/v2.0"
@@ -204,8 +205,8 @@ class WriterConfig:
         self.account, self.environment, self.entry = account, environment, dict(mine[0])
 
     @classmethod
-    def from_env(cls):
-        return cls(tenant=os.environ["LEDGER_TENANT_ID"], audience=os.environ["LEDGER_AUDIENCE"],
+    def from_env(cls, more_roles=()):
+        return cls(more_roles=more_roles, tenant=os.environ["LEDGER_TENANT_ID"], audience=os.environ["LEDGER_AUDIENCE"],
                    role_oids=json.loads(os.environ["LEDGER_ROLE_OIDS"]),
                    owner_oids=json.loads(os.environ["LEDGER_OWNER_OIDS"]),
                    studio_client_id=os.environ["LEDGER_STUDIO_CLIENT_ID"],
@@ -241,7 +242,7 @@ def app_caller(token, cfg, jwks_client):
     if "scp" in claims:
         raise PermissionDenied("delegated token on the app header")
     roles = claims.get("roles")
-    if not isinstance(roles, list) or len(roles) != 1 or roles[0] not in ALL_ROLES:
+    if not isinstance(roles, list) or len(roles) != 1 or roles[0] not in cfg.roles:
         raise PermissionDenied("exactly one ledger role required")
     role = roles[0]
     if oid not in cfg.role_oids.get(role, frozenset()):
@@ -302,6 +303,10 @@ def _amounts(v):
 def _rows(v):
     # the ledger validates every row against EVIDENCE_SCHEMA; here only the envelope
     return type(v) is list and 1 <= len(v) <= MAX_EVIDENCE_ROWS and all(type(r) is dict for r in v)
+
+
+def _facts(v):
+    return type(v) is list and len(v) <= 90 and all(type(f) is list for f in v)      # the ledger checks each one
 
 
 def _bool(v):
@@ -384,6 +389,7 @@ COMMANDS = {
     "collector_claim": ((ROLE_COLLECT,), False, {"expected": N}, {}, False),
     "collector_start": ((ROLE_COLLECT,), False, {"claim": N}, {}, False),
     "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows, "claim": N}, {}, False),
+    "record_coverage": ((ROLE_COLLECT,), False, {"epoch": N, "claim": N, "gen": _int, "read": _obj, "facts": _facts}, {}, False),  # 5.5
     "attest_key_policy": ((ROLE_COLLECT,), False,
                           {"challenge_id": S, "nonce": S, "found": B, "key_list_digest": _sha, "obs_gen": _int},
                           {"team_fp": S, "key_id_fp": _sha, "effective": _obj, "key_ends": _obj}, False),
@@ -537,7 +543,7 @@ class Boundary:
 
 
 # ----------------------------------------------------------------------------- app
-def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
+def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client, *, key_versions=False):
     if (ledger.account, ledger.env) != (cfg.account, cfg.environment):
         raise ValueError("the ledger and the identity config name different accounts")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -602,9 +608,15 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
     def healthz():
         return reply(200, {"ok": True, "protocol": PROTOCOL_VERSION, "inventory": cfg.inventory_digest})
 
+    if key_versions:                            # the three approved jobs (LEDGER_KEY_JOBS). 5.5 (R206 to R212); off: these names are unknown, as before
+        import sys
+        from ledger_key_writer import attach
+        attach(app, ledger, cfg, jwks_client, jobs=key_versions, svc=sys.modules[__name__], bearer=bearer, this_ledger=this_ledger,
+               off_loop=off_loop, reply=reply)
+
     @app.post("/v1/commands/{name}")
     async def command(name: str, request: Request):
-        if name not in COMMANDS:
+        if name not in COMMANDS or (name == "record_coverage" and ledger.coverage is None):      # off: as a 5.4.4 writer
             return reply(404, {"code": "unknown_command"})
         raw = await request.body()
 
@@ -619,7 +631,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 raise BadRequest("arguments")            # v3 §7: every owner command has a receipt
             caller.execution_id = execution_id
             call = getattr(ledger, name)
-            challenge_context = diag.CHALLENGE.set(args.get("challenge_id"))
+            challenge_context, replay_context = diag.CHALLENGE.set(args.get("challenge_id")), diag.REPLAYED.set(False)
             fields = {"command": name, "approval_id": args.get("approval_id"), "attempt_id": args.get("attempt_key"),
                       "item_id": args.get("item_key")}
             try:
@@ -644,18 +656,23 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 diag.emit("writer_command", outcome="unavailable", reason="storage_unavailable", **fields)
                 raise
             else:
+                outcome = "replayed" if diag.REPLAYED.get() else "committed"        # R249: what was saved, in one word
                 if type(result) is dict:
                     if name == "approve" and type(result.get("maxChargeNano")) is int:
-                        fields["max_charge_nano"] = result["maxChargeNano"]
+                        fields["max_charge_nano"] = fields["hold_nano"] = result["maxChargeNano"]
+                    if name == "publish_evidence" and result.get("faults"):
+                        outcome, fields["reason"] = "rejected", "evidence_conflict"     # none of the batch; both stops are set
                     if name == "mark_sending":
                         fields["authorization_issued"] = "authorization" in result
                         fields["reason"] = result.get("reason")
+                        outcome = "committed" if "authorization" in result else "declined" if result.get("reason") else "replayed"
                     if name == "create_intent":
                         fields["attempt_id"] = result.get("attempt")
-                diag.emit("writer_command", outcome="committed", **fields)
+                diag.emit("writer_command", outcome=outcome, **fields)
                 return reply(200, {"result": result})
             finally:
                 diag.CHALLENGE.reset(challenge_context)
+                diag.REPLAYED.reset(replay_context)
         kind = "stop" if name in STOP_COMMANDS else "control" if name in CONTROL_COMMANDS else "general"
         trace = diag.TRACE.set(diag.request_id(request.scope.get("headers", [])))
         started = time.monotonic()
@@ -676,7 +693,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
 
     @app.post("/v1/read/{kind}")
     async def read(kind: str, request: Request):
-        if kind not in READ_ROLES:
+        if kind not in READ_ROLES or (kind == "coverage" and ledger.coverage is None):
             return reply(404, {"code": "unknown_read"})
         raw = await request.body()
 
@@ -725,6 +742,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
         try:
             response = await off_loop("general", run)
             diag.emit("writer_command", command=kind, stage="read_response", status=response.status_code,
+                      outcome="read_ok" if response.status_code == 200 else "refused" if response.status_code < 500 else "unavailable",
                       elapsed_ms=int((time.monotonic()-started)*1000))
             return response
         finally:
@@ -893,6 +911,7 @@ V3_READS = {
     "build": _keyed(lambda l: l.read_build, "approval_id"),
     "open_challenge": _empty(lambda l: l.read_open_challenge),
     "tag_floor": _empty(lambda l: l.read_tag_floor),
+    "coverage": _empty(lambda l: l.read_coverage),                     # 5.5
     "key_policy": _empty(lambda l: l.read_key_policy),                 # 5.4
 }
 
@@ -910,6 +929,7 @@ READ_ROLES = {
     "pending_finals": (ROLE_ADOPT_LONG,),
     "builds": (ROLE_API,),
     "tag_floor": (ROLE_COLLECT,),
+    "coverage": (ROLE_COLLECT, ROLE_API),
     "key_policy": (ROLE_API,),
     "build": (ROLE_API,),
     "open_challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),

@@ -1,0 +1,259 @@
+{
+ "name": "7-fal-record-decides",
+ "release": "5.5.0, the lasting Fal record (R246), second part: it decides",
+ "held_for": "WorkSpace's PASS for R246, and ADMIN's own approval",
+ "after": {
+  "2-ledger-and-jobs": [
+   "writer",
+   "settlement",
+   "reader",
+   "clip",
+   "render"
+  ],
+  "6-fal-record": [
+   "record-writer",
+   "record-reader"
+  ]
+ },
+ "subscription": "@@SUBSCRIPTION@@",
+ "api_version": "2024-03-01",
+ "log_workspace": "@@LOG_WORKSPACE@@",
+ "ledger_probe": "ledger",
+ "ledger_fresh_seconds": 300,
+ "gates": [
+  "services"
+ ],
+ "guards": {
+  "the registry": {
+   "path": "/subscriptions/@@SUBSCRIPTION@@/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca?api-version=2023-07-01",
+   "equals": {
+    "properties.publicNetworkAccess": "Disabled",
+    "properties.networkRuleBypassOptions": "None",
+    "properties.adminUserEnabled": false,
+    "properties.anonymousPullEnabled": false
+   }
+  }
+ },
+ "parts": {
+  "voice": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-vr-prod-finishing",
+   "image_now": "@@VOICE_IS@@"
+  },
+  "api": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-api-v44-pilot",
+   "image_now": "@@API_IS@@"
+  },
+  "studio": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-textvideo-studio-v44-pilot",
+   "image_now": "@@STUDIO_IS@@"
+  },
+  "writer": {
+   "kind": "containerApps",
+   "group": "rg-textvideo-r4-window",
+   "name": "ca-vr-prod-ledger-writer",
+   "image_now": "@@WRITER_IS@@"
+  },
+  "reader": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-collector",
+   "image_now": "@@READER_IS@@"
+  },
+  "settlement": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-settlement",
+   "image_now": "@@SETTLEMENT_IS@@"
+  },
+  "clip": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-adopter",
+   "image_now": "@@CLIP_IS@@"
+  },
+  "render": {
+   "kind": "jobs",
+   "group": "rg-textvideo-r4-window",
+   "name": "job-r184-lane-long",
+   "image_now": "@@RENDER_IS@@"
+  }
+ },
+ "probes": {
+  "ledger": {
+   "part": "settlement",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/ledger.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "client": "@@SETTLEMENT_CLIENT@@",
+    "account": "@@ACCOUNT@@",
+    "plan": "none",
+    "admissionStopped": true,
+    "dispatchStopped": true,
+    "baselineSet": true,
+    "exposureNano": "0",
+    "unmatchedNano": "0",
+    "openBillAnomalies": 0,
+    "openConflicts": 0
+   },
+   "keep": [
+    "activation",
+    "activationSha256",
+    "collectorEpoch",
+    "stopVersion",
+    "postedNano"
+   ],
+   "moves": [
+    "collectorEpoch"
+   ]
+  },
+  "services": {
+   "part": "voice",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/services.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "stopped": true,
+    "reserved": 0,
+    "running": 0,
+    "waiting": 0,
+    "uncertain": 0,
+    "messages": 0
+   },
+   "keep": [
+    "stops"
+   ]
+  },
+  "coverage": {
+   "part": "reader",
+   "command": [
+    "python",
+    "-c",
+    "@file:checks/coverage.py"
+   ],
+   "seconds": 300,
+   "marker": "R55CHECK",
+   "equals": {
+    "pass": true,
+    "ok": true,
+    "fits": true,
+    "sameRequests": true,
+    "sameBills": true,
+    "booked": true,
+    "tagsKnown": true,
+    "nothingOpen": true,
+    "explained": true,
+    "idle": true,
+    "problem": "none",
+    "open": 0
+   },
+   "keep": [
+    "residual"
+   ]
+  }
+ },
+ "off_at_start": {
+  "writer": [
+   "LEDGER_COVERAGE_RESIDUAL"
+  ]
+ },
+ "stages": [
+  {
+   "name": "the record decides; then the old list of every ID is no longer read",
+   "steps": [
+    {
+     "id": "decides-writer",
+     "part": "writer",
+     "before": [
+      "coverage"
+     ],
+     "env": {
+      "LEDGER_COVERAGE": "enforce"
+     },
+     "revision": "r55-550-decides",
+     "quiet_seconds": 300,
+     "probes": [
+      "coverage"
+     ]
+    },
+    {
+     "id": "decides-reader",
+     "part": "reader",
+     "needs": [
+      "decides-writer"
+     ],
+     "before": [
+      "coverage"
+     ],
+     "env": {
+      "LEDGER_COVERAGE": "only"
+     },
+     "watch": {
+      "marker": "r184.collector_tick",
+      "lines": {
+       "seen": {
+        "stage": "observation"
+       },
+       "over": {
+        "stage": "completed_tick"
+       },
+       "record": {
+        "stage": "coverage"
+       }
+      },
+      "equals": {
+       "seen.observation_ok": true,
+       "over.tick_committed": true,
+       "over.tags_read": true,
+       "record.receipt_valid": true,
+       "seen.account_fp": "@@ACCOUNT@@",
+       "seen.environment": "prod",
+       "over.account_fp": "@@ACCOUNT@@",
+       "over.environment": "prod"
+      },
+      "same": [
+       [
+        "seen.epoch",
+        "over.epoch",
+        "record.epoch"
+       ],
+       [
+        "seen.generation",
+        "over.generation",
+        "record.generation"
+       ],
+       [
+        "seen.claim",
+        "over.claim",
+        "record.claim"
+       ]
+      ],
+      "keep": [
+       "over.epoch",
+       "over.generation"
+      ],
+      "in_order": "over.generation",
+      "runs": 3,
+      "minutes": 40
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -1,6 +1,6 @@
 // Release 5.4.4: what the voice-over and logo pages work with before anything is sent: a file with all translations, the
 // draft of a voice-over, times from shots, and a reading that tries again. Nothing here approves or pays.
-import { LANGUAGES, showClock } from './filmVersions.mjs'
+import { LANGUAGES, showClock, TONES } from './filmVersions.mjs'
 
 // ---- one file with the script and its translations
 const CODES = Object.keys(LANGUAGES)
@@ -75,7 +75,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 function draftOk(d) {
   const codes = v => Array.isArray(v) && v.every(codeOk) && new Set(v).size === v.length
   return !!d && typeof d.script === 'string' && codeOk(d.source) && codes(d.chosen) && !d.chosen.includes(d.source) && codes(d.approved) && ['female', 'male'].includes(d.speaker) &&
-    Number.isInteger(d.scene) && d.scene >= 0 && d.scene <= 100 && typeof d.captions === 'boolean' &&
+    (d.tone === undefined || d.tone === '' || Object.hasOwn(TONES, d.tone)) && Number.isInteger(d.scene) && d.scene >= 0 && d.scene <= 100 && typeof d.captions === 'boolean' &&
     (d.lines === null || (Array.isArray(d.lines) && d.lines.length > 0 && d.lines.every(l => (l?.shot === null || Number.isInteger(l?.shot)) && l.text && typeof l.text === 'object' &&
       Object.entries(l.text).every(([c, t]) => codeOk(c) && typeof t === 'string') && typeof l.text[d.source] === 'string'))) &&
     (d.task === null || (UUID.test(d.task?.id ?? '') && codes(d.task.to) && Number.isFinite(d.task.at) && Array.isArray(d.task.of?.source) && d.task.to.every(c => Array.isArray(d.task.of.texts?.[c]))))

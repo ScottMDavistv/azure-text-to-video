@@ -57,6 +57,7 @@ SENT, NOT_SENT, SEND_UNKNOWN = "sent", "not_sent", "unknown"
 # refused the write). Only that outcome is repeated, a bounded number of times.
 INTENT_RETRY_SECONDS = (0.3, 0.7, 1.5, 3.0, 5.0)
 MARK_RETRY_SECONDS = (0.2, 0.4, 0.8, 1.6)
+LOOK_SECONDS = 8.0                       # the last look's share of the send window; the two steps after it need the rest
 MARK_RETRY_BUDGET_SECONDS = 6.0          # of the send window, from its fixed start; the POST needs the rest
 
 
@@ -409,6 +410,18 @@ def _body(head, raw):
     return rest
 
 
+def _refusal(head, raw):
+    """R252: the whole, short body of a 401, 402 or 403, or nothing. An answer that names a request in its head, is cut
+    off or is too long proves no refusal."""
+    if _NAMES_A_REQUEST.search(raw[:head.body_start]):
+        return b""
+    try:
+        body = _body(head, raw)
+    except IncompleteResponse:
+        return b""
+    return body if len(body) <= MAX_REFUSAL_BYTES else b""
+
+
 def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clock=time.monotonic):
     """The production transport for the one POST, with an absolute deadline through the last body
     byte (see _DeadlineConnection). Returns (status, body_bytes, sent_path). Raises NotStarted when
@@ -432,6 +445,8 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
             conn.endheaders(message_body=body)                 # headers + body, deadline per piece
             # the request is fully written: ONE total budget for the whole answer (step-3d Medium)
             head, raw = _read_raw_response(conn.sock, clock() + RESPONSE_TOTAL_SECONDS, clock)
+            if head.status in FAL_REFUSED:
+                return head.status, _refusal(head, raw), path  # R252: only whole, short, and without a request
             if head.status not in SUCCESS_STATUSES:
                 return head.status, b"", path                  # no body is decoded for any other status
             return head.status, _body(head, raw), path
@@ -466,6 +481,34 @@ def _strict_json(raw):
         return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
     except (ValueError, TypeError, RecursionError):
         return None
+
+
+FAL_REFUSED = frozenset({401, 402, 403})       # the ledger's own set (fal_capacity_ledger); a test compares them
+
+
+MAX_REFUSAL_BYTES = 4096
+_NAMES_A_REQUEST = re.compile(rb"\r\nx-fal-request-id:", re.IGNORECASE)
+# Fal's documented error types name none for a refused account or key. These are the beginnings of Fal's own sentences as
+# its users report them; any other text is not taken for a refusal.
+FAL_REFUSAL_WORDS = {401: ("No user found for Key ID", "Cannot access application"), 402: ("User is locked.",),
+                     403: ("User is locked.", "Cannot access application")}
+
+
+def fal_said_no(status, body):
+    """R252: Fal refused only when its error document says so in Fal's known words and names no request. An empty body, a
+    page of something in between, or a bare ``detail`` is no proof. It only explains the stop: the hold stays and nothing
+    is sent again either way, until Fal's records decide."""
+    doc = _strict_json(body) if type(body) is bytes and 0 < len(body) <= MAX_REFUSAL_BYTES else None
+    return type(doc) is dict and type(doc.get("detail")) is str and "request_id" not in doc \
+        and doc["detail"].startswith(FAL_REFUSAL_WORDS.get(status, ()))
+
+
+def _answered(value):
+    """The HTTP number Fal answered with, for the log."""
+    seen = re.fullmatch(r"(?:status|unproven)_([1-5][0-9]{2})", value)
+    return {"status": int(seen[1])} if seen else {}
+
+
 def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=None):
     """Make the single POST. Returns (SENT, request_id) | (NOT_SENT, reason) | (SEND_UNKNOWN, reason).
     v3 §8: when ``locators`` (a dict) is given, Fal's returned status_url and response_url are copied
@@ -495,6 +538,8 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=No
         headers.clear()
     if sent_path != "/" + authorization.endpoint:
         return SEND_UNKNOWN, "path_rewritten"
+    if status in FAL_REFUSED and not fal_said_no(status, body):
+        return SEND_UNKNOWN, f"unproven_{status}"               # R252: not Fal's own refusal; nothing is known
     if status not in SUCCESS_STATUSES or len(body) > MAX_FAL_RESPONSE_BYTES:
         return SEND_UNKNOWN, f"status_{status}"
     result = _strict_json(body)
@@ -577,13 +622,17 @@ def _recover(client, item_key, execution_id):
 
 
 def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=time.monotonic, binding=None,
-             sleep=time.sleep):
+             sleep=time.sleep, last=lambda: None):
     """One logical shot end to end. Never sends twice; every path ends in a ledger report, an
     explicit recovery result, or a refusal that committed nothing.
 
     5.3: create_intent and mark_sending are repeated only on RETRY (nothing committed), with the same
     command ID and inside the send window fixed by the first mark_sending. An unknown outcome is never
-    repeated: it goes to the recovery view, as before."""
+    repeated: it goes to the recovery view, as before.
+
+    5.5: ``last`` is asked between the two, when only the ledger's word to send is missing. If it names a reason, nothing is sent; the
+    attempt stays unsent and the next run takes it back, as after any run that ended here. The send window
+    of 20 seconds begins before this look, so an older one sends nothing."""
     intent = client.command("create_intent", {"item_key": item_key}, execution_id=execution_id)
     for wait in INTENT_RETRY_SECONDS:
         if intent.kind != RETRY:
@@ -596,7 +645,12 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
         return ShotResult("no_intent", detail=intent.code or intent.kind)
     attempt, command_id, tag = intent.result["attempt"], intent.result["sendCommandId"], intent.result["tag"]
 
-    started_at = clock()                            # the absolute deadline is fixed from here
+    started_at = clock()                            # the absolute deadline is fixed from here: this last look counts too
+    why = last()
+    if why is None and clock() - started_at > LOOK_SECONDS:
+        why = "input_check_slow"
+    if why is not None:                             # no right to send was asked for, so none is used up
+        return ShotResult("held", detail=why)
     mark_args = {"attempt_key": attempt, "command_id": command_id, "payload_b64": b64encode(payload).decode()}
     if binding is not None:                         # v3 §10.3: the credential this send will use
         mark_args.update(binding)
@@ -635,5 +689,8 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
     refused = {"fal_status": int(value[len("status_"):])} if value.startswith("status_") else {}
     rec = _report(client, "record_unknown", {"attempt_key": attempt, **refused}, execution_id, attempt,
                   lambda a: a.get("state") == "unknown")
-    diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec)
+    # R252: the ledger takes a 401, 402 or 403 for Fal's refusal, so an unproven one stays out of it; the log keeps the number
+    diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec,
+              **_answered(value),
+              reason="fal_refused" if refused.get("fal_status") in FAL_REFUSED else "send_unconfirmed")
     return ShotResult(SEND_UNKNOWN, recorded=rec, detail=value)

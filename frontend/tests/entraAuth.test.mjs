@@ -319,3 +319,25 @@ test('a scoped ledger-owner token is silent first and never redirects', async ()
   await assert.rejects(second.acquireScopedToken([]), /One scope/)
   await assert.rejects(second.acquireScopedToken([...LEDGER, ...SCOPES]), /One scope/)
 })
+
+test('signInAgain always opens a new sign-in for the same account, never the cache or a silent token', async () => {
+  const again = mockMsal({ accounts: [ACCOUNT], acquireTokenPopup: async (r) => ({ accessToken: 't', account: r.account, fromCache: false }) })
+  const { auth } = setup({ clients: [again] })
+  assert.equal((await auth.signInAgain(SCOPES)).accessToken, 't')
+  assert.deepEqual(again.calls.find(([n]) => n === 'acquireTokenPopup')[1], { account: ACCOUNT, scopes: SCOPES, prompt: 'login' })
+  assert.ok(!names(again).includes('acquireTokenSilent'))
+  for (const result of [
+    { accessToken: 't', account: { ...ACCOUNT, homeAccountId: 'acct-2' }, fromCache: false },
+    { accessToken: 't', account: null, fromCache: false },
+    { accessToken: 't', account: ACCOUNT, fromCache: true },
+    { accessToken: 't', account: ACCOUNT },
+  ]) {
+    const other = setup({ clients: [mockMsal({ accounts: [ACCOUNT], acquireTokenPopup: async () => result })] })
+    await assert.rejects(other.auth.signInAgain(SCOPES), /same account/)
+  }
+  await assert.rejects(setup({ clients: [mockMsal()] }).auth.signInAgain(SCOPES), /Sign in with Microsoft/)
+  for (const scopes of [[], ['a', 'b'], [''], null]) await assert.rejects(auth.signInAgain(scopes), /One scope/)
+  const closed = mockMsal({ accounts: [ACCOUNT], acquireTokenPopup: async () => { throw new Error('user_cancelled') } })
+  await assert.rejects(setup({ clients: [closed] }).auth.signInAgain(SCOPES), /user_cancelled/)
+  assert.ok(!names(closed).includes('acquireTokenSilent'))
+})

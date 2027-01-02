@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from deadline_send import DeadlineSend
 from finance_controls import FinanceConflict, FinanceDenied, PARTITION, audit, commit, create, replace, scope_key
-from long_video_plan import PlanRejected, QuoteLimits, _PRICING_VERSION, _canonical_hash, make_quote, restore_quote
+from long_video_plan import PlanRejected, QuoteLimits, _PRICING_VERSION, _canonical_hash, admit_quote, make_quote, restore_quote
 from long_video_reservations import AdmissionRejected, _counter, _id, _instant, utc_now, valid_digest
 from long_video_settlement import SettlementHeld, _read, _same, settled_failed_attempt
 from paid_admission import available_cents, duration_key
@@ -81,11 +81,15 @@ def _offer(parent, scope, proposal, *, limits, issued, historical=None):
     try:
         body = {"shared_brief": parent.shared_brief, "concurrency": 1,
                 "shots": [{"duration_s": shot.duration_s, "prompt": shot.prompt}]}
-        args = dict(project_id=parent.project_id, owner_id=parent.owner_id,
-                    limits=limits, now=issued, quote_id=proposal)
-        plan = (make_quote(body, **args) if historical is None else
-                restore_quote(body, **args, pricing_version=historical.get("pricingVersion", _PRICING_VERSION)))
-    except PlanRejected:
+        args = dict(project_id=parent.project_id, owner_id=parent.owner_id, now=issued, quote_id=proposal)
+        if historical is None:
+            plan = make_quote(body, limits=limits, **args)
+        else:
+            plan = restore_quote(body, **args, pricing_version=historical.get("pricingVersion", _PRICING_VERSION),
+                                 expires_at=_instant(historical.get("expiresAt")))
+            if limits is not None:                     # about to be reserved: today's limits (R247)
+                admit_quote(plan, limits, offered_terms=True)
+    except (PlanRejected, AdmissionRejected):
         raise ReplacementHeld("replacement_terms_unavailable") from None
     data = {**scope, "proposalId": proposal, "issuedAt": plan.issued_at.isoformat(),
             "expiresAt": plan.expires_at.isoformat(), "durationSeconds": plan.total_seconds,
@@ -154,13 +158,12 @@ def _bound(table, *, project, owner, quote_id, position, proposal, offer_digest,
     parent, attempt, parent_hold, proof, cancel_phase, scope = _source(table, project, owner, quote_id, position)
     row = _read_row(table, _proposal_key(proposal), optional=True)
     _need(row is not None and _same(row, scope), "replacement_proposal_not_found")
-    shot = parent.shots[position - 1]
     try:
         issued = _instant(row.get("issuedAt"))
-        rules = limits if limits is not None else QuoteLimits(shot.duration_s, 1, 1, _counter(row.get("maximumCents"), positive=True))
-    except (AdmissionRejected, PlanRejected):
+        _counter(row.get("maximumCents"), positive=True)
+    except AdmissionRejected:
         raise ReplacementHeld("replacement_terms_unavailable") from None
-    offer = _offer(parent, scope, proposal, limits=rules, issued=issued, historical=row)
+    offer = _offer(parent, scope, proposal, limits=limits, issued=issued, historical=row)
     _need(_same(row, offer) and valid_digest(offer_digest)
           and compare_digest(offer["offerDigest"], offer_digest), "replacement_proposal_mismatch")
     return row, offer, attempt, parent_hold, proof, cancel_phase

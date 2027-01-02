@@ -77,6 +77,10 @@ def _read_secrets(env, pairs):
     return tuple(out)
 
 
+# 5.5 (R212): the vault's own end date of each version that this process has read. Names and dates, never a value.
+ENDS = {}
+
+
 class VaultCredentialUnavailable(RuntimeError):
     """Fixed, redacted failure. Do not fall back to another credential."""
 
@@ -170,6 +174,7 @@ def _read_checked(lane, env, client_factory, clock, before_io=None):
                 raise ValueError("Invalid Fal credential format")
             keys.append(value)
             expirations.append(expires.astimezone(timezone.utc))
+            ENDS[(name, version)] = expirations[-1].isoformat()
         checkpoint('vault_cleanup')
     if len({key.partition(":")[0] for key in keys}) != len(keys):
         raise ValueError("Settlement credentials must have different key IDs")

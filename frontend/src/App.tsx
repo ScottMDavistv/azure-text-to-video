@@ -1,4 +1,5 @@
 import { draftGuard } from './filmWork.mjs'
+import { RELEASE } from './release'
 import { useEffect, useRef, useState } from 'react'
 import {
   getSignedInAccount, initializeAuth,
@@ -93,7 +94,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">◈ Video Render Tool</div>
+        <div className="brand">◈ Video Render Tool<span className="brand-release">Release {RELEASE}</span></div>
         <div className="nav-label">Workspace</div>
         <p className="nav-item active studio-default">Studio</p>
         <nav id="studio-menu" aria-label="Studio" />

@@ -59,6 +59,9 @@ ENDPOINTS = sorted([FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, base
 ORIGIN = "https://studio.example"
 FINISHING_ENV = {"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
                  "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3)}
+# the one approved table of the versions, as an install names it (R220, review V12a)
+VERSIONS_TABLE = {"STUDIO_VERSIONS_TABLE_ACCOUNT": "synthetic", "STUDIO_VERSIONS_TABLE": "FilmVersions",
+                  "STUDIO_VERSIONS_TABLE_ID": "/subscriptions/00000000-0000-4000-8000-0000000000aa/resourceGroups/rg-synthetic/providers/Microsoft.Storage/storageAccounts/synthetic/tableServices/default/tables/FilmVersions"}
 REFERENCE_KEY = "5a" * 32                       # synthetic: signs only the addresses of these tests
 CLOUD_SETTINGS = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY", "AZURE_CLIENT_SECRET",
                   "AZURE_FEDERATED_TOKEN_FILE", "IDENTITY_ENDPOINT", "MSI_ENDPOINT", "AZURE_STORAGE_CONNECTION_STRING",
@@ -91,6 +94,7 @@ class SyntheticFal:
         self.never_arrive = set()        # POST numbers lost before Fal: no record will ever exist
         self.fail = set()                # shots (1-based order of arrival) that Fal reports as failed
         self.hide_locators = False
+        self.refusal_body = b'{"detail": "User is locked."}'       # as Fal documents its errors
         self.refuse = {}                 # POST number -> the HTTP status Fal refuses it with (no request exists)
 
     def post(self, url, headers, body, deadline):
@@ -100,7 +104,7 @@ class SyntheticFal:
             raise ConnectionResetError("synthetic: lost before Fal")
         rid, endpoint = str(uuid.uuid4()), url[len("https://queue.fal.run/"):]
         if n in self.refuse:
-            return self.refuse[n], b"", "/" + endpoint
+            return self.refuse[n], self.refusal_body, "/" + endpoint
         tag = {k.lower(): v for k, v in headers.items()}["x-fal-tags"].removeprefix("vr-op=")      # as the collector does
         self.requests[rid] = {"n": len(self.requests) + 1, "endpoint": endpoint, "body": json.loads(body),
                               "tag": tag, "at": self.clock()}
@@ -222,10 +226,18 @@ class SyntheticStudio:
                      "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}.items():
             p.setenv(k, v)
         import film_version_routes
+        import film_versions
         self.versions = MemTable()
         for k, v in FINISHING_ENV.items():
             p.setenv(k, v)
         p.setenv("STUDIO_FINISHING_PRICES_READ", self.clock().date().isoformat())
+        for k, v in VERSIONS_TABLE.items():                     # 5.5: an empty table is the proof that no content check was ever used
+            p.setenv(k, v)
+        # every install begins with a Stop of the voice services, which writes the project's budget row. The saved clips (R220, review
+        # V12) take that row as the proof that this is the right table
+        store = film_versions.Store(self.versions)
+        store.stop(PROJECT)
+        store.start(PROJECT)
         p.setattr(film_version_routes, "_versions_table", lambda: self.versions)
         store = api_world.World(self.root, p)
         self.container = store.container

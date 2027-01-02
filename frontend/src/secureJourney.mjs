@@ -1,8 +1,13 @@
+import { segmentsApi } from './filmSegments.mjs'
+import { readMoneyApart } from './moneyApart.mjs'
+import { readOneWork, readWork } from './workIds.mjs'
+import { readFilmCheck } from './contentSafety.mjs'
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
 import { MAX_LOGO_BYTES, readCaptions, readKeptScript, readLogo, readOldPrompts, readScriptLines, readStills, readVersion, readVersionList, readVersionPreview,
   readMoney, readWords } from './filmVersions.mjs'
 import { readServices } from './studioServices.mjs'
+import { createFalKeys } from './falKeys.mjs'
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, makePreviewPlan, readBoundQuote, readStoredImage, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
   readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
@@ -236,8 +241,10 @@ export class OwnerSignInError extends Error {
   constructor() { super('Owner sign-in did not finish. Nothing was sent.') }
 }
 
+const released = (d, item) => { if (d?.released !== true || d.item !== item) throw new Error('The answer could not be read.') }
+
 export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false,
-  r184Ledger = false, ownerTokenProvider, r184Setup = false } = {}) {
+  r184Ledger = false, ownerTokenProvider, freshTokenProvider, r184Setup = false } = {}) {
   if (r184Ledger && typeof ownerTokenProvider !== 'function') throw new Error('Owner token provider required')
   if (r184Setup && !r184Ledger) throw new Error('Ledger setup needs the capacity ledger')
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
@@ -257,11 +264,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, file, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, traceId } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, file, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, freshToken, traceId } = {}) {
     if (ownerToken !== undefined && (typeof ownerToken !== 'string' || ownerToken.length > 8192 || !OWNER_TOKEN.test(ownerToken))) {
       throw new VideoApiError(401, 'Owner sign-in for the ledger is required.')
     }
-    const token = await tokenProvider(interactive)
+    const token = freshToken ?? await tokenProvider(interactive)           // R259: the token of the new sign-in itself
     if (typeof token !== 'string' || !token.trim()) {
       throw new VideoApiError(401, 'Microsoft API permission is required.')
     }
@@ -341,6 +348,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       // The gateway passes a long-video refusal's reason only as one fixed lower-case code.
       if (typeof refusal?.code === 'string' && /^[a-z][a-z_]{2,40}$/.test(refusal.code)) failure.code = refusal.code
       for (const k of ['line', 'shot']) if (failure.code && Number.isInteger(refusal[k]) && refusal[k] > 0 && refusal[k] <= 999) failure[k] = refusal[k]
+      if (failure.code && Array.isArray(refusal.where)) failure.where = refusal.where
       throw failure
     }
     if (video || videoLimit) {
@@ -589,6 +597,18 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/build', { signal, interactive: false })
       return readBuildStatus(data, id, quote)
     },
+    /** 5.5 (R188): held, booked and billed of each shot. null: the server has it switched off, or there is no approval. */
+    async longVideoMoney(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId), quote = validateProjectId(quoteId)
+      try { return readMoneyApart(await request('/projects/' + id + '/long-video/quotes/' + quote + '/money', { signal, interactive: false }), id, quote) }
+      catch (cause) { if (cause?.status === 404 || cause?.status === 405) return null; throw cause }
+    },
+    /** 5.5 (R242): every approved piece of work with its one lasting ID, and what lies behind one of them. Reads only. */
+    work(projectId) {
+      const id = validateProjectId(projectId), root = '/projects/' + id + '/work'
+      return { list: async signal => readWork(await request(root, { signal, interactive: false }), id),
+        one: async (workId, signal) => readOneWork(await request(root + '/' + validateProjectId(workId), { signal, interactive: false }), id, workId) }
+    },
     // Release 5.4: the prompts a finished video was made from. Asked for only by "Start from the old prompt".
     async longVideoPrompts(projectId, quoteId, signal) {
       const id = validateProjectId(projectId), quote = validateProjectId(quoteId)
@@ -601,6 +621,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const press = what => async signal => readServices(await request(root + what, { method: 'POST', signal, interactive: false }), readMoney)
       return { read: async signal => readServices(await request(root, { signal, interactive: false }), readMoney), stop: press('/stop'), start: press('/start') }
     },
+    /** 5.5 (R220): the private list of saved clips and the bin. Asked only when the server says that it is on. */
+    segments: projectId => segmentsApi(request, validateProjectId(projectId), { videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000 }),
     films(projectId) {
       const root = '/projects/' + validateProjectId(projectId) + '/'
       const get = (path, signal) => request(root + path, { signal, interactive: false })
@@ -617,6 +639,18 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           return v
         },
         describe: async (quoteId, signal) => readVersion(await post('film-descriptions', { quote_id: validateProjectId(quoteId) }, signal)),
+        check: async (quoteId, versionId, again, signal) => readFilmCheck(await post('film-checks', { quote_id: validateProjectId(quoteId), version_id: versionId && validateProjectId(versionId), again }, signal), quoteId, versionId),
+        // R259. ``fresh``: the token of a new sign-in, used for this one step and kept nowhere
+        signInAgain: async () => { if (typeof freshTokenProvider !== 'function') throw new Error('not available'); return freshTokenProvider() },
+        releaseItem: async ({ kind, item, reason }, fresh, signal) => { released(await request(root + 'content-overrides', { method: 'POST', body: { kind, item, reason }, freshToken: fresh, signal, interactive: false }), item) },
+        beginViewing: async (quoteId, versionId, item, fresh, signal) => {
+          const d = await request(root + 'film-viewings', { method: 'POST', body: { quote_id: validateProjectId(quoteId), version_id: versionId && validateProjectId(versionId), item }, freshToken: fresh, signal, interactive: false })
+          if (d?.item !== item) throw new Error('The answer could not be read.')
+          return { id: validateProjectId(d.viewing_id), endsAt: d.ends_at }
+        },
+        // the private look and the release take only the token that opened the session
+        viewing: (id, fresh, signal) => request(root + 'film-viewings/' + validateProjectId(id) + '/video', { freshToken: fresh, videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000, signal, interactive: false }),
+        releaseFilm: async (id, item, reason, fresh, signal) => { released(await request(root + 'film-viewings/' + validateProjectId(id) + '/release', { method: 'POST', body: { item, reason, looked: true }, freshToken: fresh, signal, interactive: false }), item) },
         words: async (id, signal) => readWords(await get(one(id) + '/words', signal), id),
         captions: async (id, signal) => readCaptions(await get(one(id) + '/captions', signal), id),
         stills: async (id, signal) => readStills(await get(one(id) + '/stills', signal), id),
@@ -693,6 +727,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readSetupResult(data, step)
     },
+    falKeys: projectId => createFalKeys({ request, project: validateProjectId(projectId) }),      // 5.5 (R205)
     async ledgerSetupStop(projectId, signal) {                  // 5.4.2: a Stop depends on no switch
       const id = validateProjectId(projectId)
       const data = await request('/projects/' + id + '/ledger/setup/stop', { method: 'POST', signal, interactive: false })

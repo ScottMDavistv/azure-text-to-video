@@ -3,7 +3,7 @@ import type { VersionMoney } from './filmVersions.mjs'
 import type { LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
 
 export type Services = { stopped: boolean; stoppedAt: string | null; running: number; waiting: number; runningUntil: string | null; runsToday: number
-  failed: { kind: 'film' | 'stills' | 'voice' | 'words'; reason: string | null; at: string }[]; spentMicro: number | null; money: VersionMoney | null }
+  failed: { kind: 'film' | 'stills' | 'voice' | 'words' | 'one'; reason: string | null; at: string }[]; spentMicro: number | null; money: VersionMoney | null }
 export type Seen = { ledger: LedgerSetupStatus | null; extras: Services | 'off' | null }
 export type PartState = 'on' | 'stopped' | 'partly' | 'off' | 'unknown'
 export function readServices(value: unknown, money: (value: unknown) => VersionMoney): Services | 'off'

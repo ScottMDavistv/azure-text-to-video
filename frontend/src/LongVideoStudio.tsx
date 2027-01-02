@@ -8,6 +8,8 @@ import { createBuildWatch, forgetBuild, keyEndsText, readinessText, readWhenRead
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { LongVideoRedo } from './LongVideoRedo'
 import { LongVideoShotImages, type AddImage, type PickedImage } from './LongVideoShotImages'
+import { safetyText } from './contentSafety.mjs'
+import { StudioReleaseItems } from './StudioRelease'
 import { LongVideoMoney } from './LongVideoMoney'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
@@ -84,7 +86,7 @@ const ARRIVING = new Set(['price_unavailable', 'account_missing'])
 
 function ledgerProblem(cause: unknown, fallback: string) {
   const code = cause instanceof VideoApiError ? cause.code : undefined
-  return (code && LEDGER_REASONS[code]) || fallback
+  return safetyText(cause) ?? ((code && LEDGER_REASONS[code]) || fallback)
 }
 
 function downloadProblem(cause: unknown) {
@@ -136,6 +138,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [pasted, setPasted] = useState('')
   const [preview, setPreview] = useState<DraftPreview | null>(null)
   const [notice, setNotice] = useState('')
+  const [refused, setRefused] = useState<{ text: string; cause: unknown } | null>(null)      // R259: what a shown refusal was about
+  const named = (cause: unknown, fallback: string) => { const text = ledgerProblem(cause, fallback); setRefused({ text, cause }); return text }
   const [busy, setBusy] = useState(false)
   const [model, setModel] = useState<FalQuoteModel>('happywan-720p')
   const [sound, setSound] = useState<Sound>('scene')
@@ -336,7 +340,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         if (inFlight.current === task && !task.signal.aborted) setPreview(result)
       }
     } catch (error) {
-      if (inFlight.current === task && !task.signal.aborted) setNotice(ledgerProblem(error, previewProblem(error)))
+      if (inFlight.current === task && !task.signal.aborted) setNotice(named(error, previewProblem(error)))
     } finally {
       if (inFlight.current === task) {
         inFlight.current = null
@@ -361,7 +365,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         await readHold(exact, task)
       }
     } catch (cause) {
-      if (inFlight.current === task && !task.signal.aborted) setNotice(ledgerProblem(cause, previewProblem(cause)))
+      if (inFlight.current === task && !task.signal.aborted) setNotice(named(cause, previewProblem(cause)))
     } finally {
       if (inFlight.current === task) {
         inFlight.current = null
@@ -388,7 +392,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         buildWatch.current?.refresh()                         // the summary now says whether this maximum fits
       }
     } catch (cause) {
-      if (current()) setNotice(ledgerProblem(cause, 'The maximum price was not confirmed. Nothing was approved. Try reading it again, or get a fresh quote.'))
+      if (current()) setNotice(named(cause, 'The maximum price was not confirmed. Nothing was approved. Try reading it again, or get a fresh quote.'))
     }
   }
 
@@ -457,7 +461,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         setPreview(null)                                      // that quote is closed for good
         setQuote(null)
         const detail = code === 'insufficient_capacity' && buildView?.account?.quote?.id === quote.id ? shortText(buildView.account) : ''
-        const why = (ledgerProblem(cause, 'The build was not approved. Nothing was held or charged.') + ' ' + detail).trim()
+        const why = (named(cause, 'The build was not approved. Nothing was held or charged.') + ' ' + detail).trim()
         setNotice(why.includes('fresh quote') ? why : why + ' Get a fresh quote to try again.')
       }
     } finally {
@@ -650,6 +654,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       </form>
   const quotePanel = <>
       {notice ? <p role="status">{notice}</p> : null}
+      {pages?.films && refused && notice === refused.text && <StudioReleaseItems films={pages.films} cause={refused.cause} />}
       {preview ? <section className="long-video-preview" aria-label="Server estimate" aria-live="polite">
         <h3>Estimated render cost: {usd(preview.estimated_cents)}</h3>
         {quote && <p>Model: {FAL_QUOTE_MODELS[quote.model_id].label}. Quote ID: {quote.id}</p>}
@@ -670,6 +675,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {holding && <div className="long-video-ledger" aria-label="Build approval">
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
           <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
+          {holding.basis && <details><summary>What this amount rests on</summary><ul>{holding.basis.map(line => <li key={line}>{line}</li>)}</ul></details>}
           {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS.insufficient_capacity} {shortText(account)}</p>}
           {readiness?.keyEnds && approval === 'idle' && <p role="status">{keyEndsText(readiness.keyEnds)}</p>}
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}
@@ -687,7 +693,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   </>
   const anotherButton = ledgerMode && approval === 'reserved' &&
         <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>
-  const moneyPanel = ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} />
+  const moneyPanel = ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} build={buildView.build} />
   const onStop = stop ? (id: string) => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined
   const canRedo = approval === 'idle' || approval === 'reserved'
   const refresh = () => buildWatch.current?.refresh()

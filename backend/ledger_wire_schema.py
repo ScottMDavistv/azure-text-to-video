@@ -2,7 +2,7 @@
 
 One small type language, used for v3 results and reads:
   str (1..maxStr chars, or any length for URLs/keys up to 2048), str? (null allowed), int (0..maxNano),
-  bool, true, sha256 (64 lowercase hex), iso (ISO-8601 with offset), object, list[str], any,
+  bool, true, sha256 (64 lowercase hex), iso (ISO-8601 with offset), object, list[str], list[object], any,
   enum:a|b|c.
 A value must carry exactly the declared fields (no extras); a field may be absent only where the
 contract marks it optional (``challenge`` attestation fields appear once attested).
@@ -12,8 +12,10 @@ import os
 import re
 from datetime import datetime
 
+from ledger_key_names import with_keys
+
 _PATH = os.path.join(os.path.dirname(__file__), "ledger_writer_protocol.json")
-CONTRACT = json.load(open(_PATH))
+CONTRACT = with_keys(json.load(open(_PATH)))
 _SHA = re.compile(r"[0-9a-f]{64}")
 MAX_NANO = CONTRACT["limits"]["maxNano"]
 OPTIONAL_READ_FIELDS = {"challenge": {"keyIdFp", "nonce", "policyDigest", "renderDigest", "snapshot"},
@@ -46,6 +48,8 @@ def type_ok(tok, v):
         return type(v) is dict
     if tok == "list[str]":
         return type(v) is list and all(type(x) is str and x for x in v)
+    if tok == "list[object]":
+        return type(v) is list and all(type(x) is dict for x in v)
     if tok.startswith("enum:"):
         return type(v) is str and v in tok[5:].split("|")
     raise ValueError("unknown wire type " + tok)

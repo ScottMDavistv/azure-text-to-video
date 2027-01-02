@@ -101,6 +101,9 @@ class OwnerGateway:
         self.log = logger
         self.clock = clock
 
+    def _started(self):
+        """The program is up. Nothing waits for what happens here."""
+
     # ---- ASGI entry -------------------------------------------------------
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -118,6 +121,7 @@ class OwnerGateway:
                         except Exception:
                             pass
                     await send({"type": "lifespan.startup.complete"})
+                    self._started()
                 elif message["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""A stand-in for Azure's command line, for rehearsals on this computer only (R219). Its whole world is one JSON file,
+``ROLLOUT_WORLD``; it opens no connection. ``faults`` in that file make a call fail, lose its answer, come late or come twice."""
+import copy
+import fcntl
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+now = lambda: datetime.now(timezone.utc)  # noqa: E731
+MADE = "2026-12-31T00:00:00+00:00"
+iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S+00:00")  # noqa: E731
+
+
+def main(argv):
+    path = os.environ["ROLLOUT_WORLD"]
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        world = json.load(open(path))
+        line = " ".join(argv)
+        world["calls"].append([now().isoformat(), line[:400]])
+        code, out, err = 0, None, ""
+        fault = next((f for f in world["faults"] if f["match"] in line and f.get("skip", 0) <= 0 and f["times"] > 0), None)
+        for f in world["faults"]:
+            if f["match"] in line and f.get("skip", 0) > 0:
+                f["skip"] -= 1
+        if fault:
+            fault["times"] -= 1
+        if fault and fault["how"] == "refuse":
+            code, err = 1, fault["error"]
+            if fault.get("logged"):                                  # Azure read the question, said no, and wrote that down
+                write_down(world, argv, state="Failed", under=fault["logged"])
+        else:
+            try:
+                out = answer(world, argv, line, fault)
+            except KeyError as exc:
+                code, err = 3, f"ERROR: (ResourceNotFound) {exc}"
+            if fault and fault["how"] == "lose":
+                code, out, err = 1, None, fault.get("error", "ERROR: connection was reset")
+        tick(world)
+        text = json.dumps(world)
+        with open(path + ".new", "w") as f:
+            f.write(text)
+        os.replace(path + ".new", path)
+    if err:
+        print(err, file=sys.stderr)
+    if code == 0 and out is not None:
+        print(out if isinstance(out, str) else json.dumps(out))
+    return code
+
+
+def option(argv, name):
+    return argv[argv.index(name) + 1]
+
+
+def resource(argv, kind, tail=""):
+    return f"/subscriptions/{option(argv, '--subscription')}/resourceGroups/{option(argv, '-g')}/providers/Microsoft.App/{kind}/{option(argv, '-n')}{tail}"
+
+
+def write_down(world, argv, state="Succeeded", under="OK"):
+    """Azure's activity log: two entries for a change or a start, seen by others ``activity_late`` calls later."""
+    path, number = option(argv, "--url").split("?")[0].split("management.azure.com")[1], option(argv, "--headers").split("=")[1]
+    kind, rest = path.split("/providers/Microsoft.App/")[1].split("/")[0], path.split("/")[-1]
+    does = f"Microsoft.App/{kind}/start/action" if rest == "start" else f"Microsoft.App/{kind}/revisions/deactivate/action" if rest == "deactivate" else f"Microsoft.App/{kind}/write"
+    world["n_ops"] = world.get("n_ops", 0) + 1
+    for s in ("Started", state):
+        world.setdefault("activity", []).append({"from": len(world["calls"]) + world.get("activity_late", 2), "category": {"value": "Administrative"}, "operationName": {"value": does}, "resourceId": path[:-len(rest) - 1] if rest in ("start", "deactivate") else path,
+                                                 "correlationId": number, "operationId": f"op-{world['n_ops']}", "eventTimestamp": iso(now()), "status": {"value": s}, "subStatus": {"value": "" if s == "Started" else under}})
+
+
+def part_of(world, name):
+    return world["parts"][name]
+
+
+def answer(world, argv, line, fault):
+    if argv[0] == "rest":
+        url, method = option(argv, "--url").split("?")[0], option(argv, "--method")
+        if url.startswith("https://api.loganalytics.io/v1/workspaces/"):
+            query = json.load(open(option(argv, "--body")[1:]))["query"]
+            if " by g=" in query:
+                if world.get("lasting_cut"):
+                    return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "g", "type": "string"}], "rows": None}], "error": {"code": "PartialError"}}
+                mine = query.split("startswith '")[1].split("'")[0]
+                return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "g", "type": "string"}], "rows": [[k + "-x1"] for k in world["logs"] if k.startswith(mine)]}]}
+            run = json.load(open(option(argv, "--body")[1:]))["query"].split("startswith '")[1].split("'")[0]
+            return {"tables": [{"name": "PrimaryResult", "columns": [{"name": "t", "type": "datetime"}, {"name": "l", "type": "string"}], "rows": [[iso(now()), x] for x in world.get("lasting", {}).get(run[:-1], world["logs"].get(run[:-1], []))]}]}
+        if "/providers/Microsoft.App/" not in url:
+            return world["others"][url.split("/")[-1]]
+        bits = url.split("/providers/Microsoft.App/")[1].split("/")
+        part = part_of(world, bits[1])
+        if method == "get":
+            return {"id": world.get("odd_resource", {}).get(bits[1]) or url.split("management.azure.com")[1], "type": "Microsoft.App/" + bits[0], **{k: part[k] for k in ("name", "location", "properties", "identity") if k in part}}
+        write_down(world, argv)
+        body = json.load(open(option(argv, "--body")[1:]))
+        if method == "post" and bits[2:] == ["start"]:
+            return {"name": start(world, bits[1], body, by="hand")}
+        world["changes"].append([bits[1], body])
+        if method == "post" and bits[2] == "revisions" and bits[4:] == ["deactivate"]:
+            part["revisions"][bits[3].split("--")[1]]["active"] = False
+            return None
+        part["pending"] = {"at": world["took"], "body": body}
+        part["properties"]["provisioningState"] = "InProgress"
+        return {}
+    if argv[:3] == ["monitor", "activity-log", "list"]:
+        return [{k: v for k, v in e.items() if k != "from"} for e in world.get("activity", []) if e["from"] <= len(world["calls"]) and f"/resourceGroups/{option(argv, '--resource-group')}/" in e["resourceId"]]
+    if argv[:4] == ["containerapp", "job", "execution", "list"]:
+        runs = [show(r) for r in part_of(world, option(argv, "-n"))["runs"] if r["name"] not in world.get("hide", []) and not (world.get("list_stands_still") and r["name"] > world["list_stands_still"])]
+        return runs + runs[-1:] if fault and fault["how"] == "twice" else runs[:-1] if fault and fault["how"] == "drop" else runs
+    if argv[:4] == ["containerapp", "job", "execution", "show"]:
+        want = option(argv, "--job-execution-name")
+        for r in part_of(world, option(argv, "-n"))["runs"]:
+            if r["name"] == want:
+                return {**show(r, template=True), "id": f"/subscriptions/{option(argv, '--subscription')}/resourceGroups/{option(argv, '-g')}/providers/Microsoft.App/jobs/{world.get('odd_job') or option(argv, '-n')}/executions/{want}"}
+        raise KeyError(want)
+    if argv[:4] == ["containerapp", "job", "replica", "list"]:
+        want = option(argv, "--execution")
+        return [{"name": "r"}] if any(r["name"] == want and r.get("alive") for r in part_of(world, option(argv, "-n"))["runs"]) else []
+    if argv[:3] == ["containerapp", "revision", "show"]:
+        name, rev = option(argv, "-n"), option(argv, "--revision")
+        part = part_of(world, name)
+        mine = part["revisions"][rev.split("--")[1]]
+        weight = sum(t["weight"] for t in part["properties"]["configuration"]["ingress"].get("traffic", []) if t.get("revisionName", rev) == rev)
+        if part["properties"]["configuration"].get("activeRevisionsMode") != "Multiple":
+            weight = 100 if mine is list(part["revisions"].values())[-1] else 0
+        return {"id": resource(argv, "containerApps", f"/revisions/{rev}"), "name": rev, "properties": {"createdTime": mine.get("created", MADE), "healthState": world.get("health", "Healthy"), "runningState": "Running", "active": mine["active"], "trafficWeight": weight, "template": mine["template"], **world.get("revision_says", {}).get(rev, {})}}
+    if argv[:3] == ["containerapp", "revision", "list"]:
+        name = option(argv, "-n")
+        return [{"id": resource(argv, "containerApps", f"/revisions/{name}--{k}"), "name": f"{name}--{k}", "properties": {"active": v["active"], "createdTime": v.get("created", MADE), "template": v["template"]}} for k, v in part_of(world, name)["revisions"].items()]
+    if argv[:3] == ["containerapp", "replica", "list"]:
+        mine = part_of(world, option(argv, "-n"))["revisions"][option(argv, "--revision").split("--")[1]]
+        if world.get("no_copies_list"):
+            return None
+        return [{"name": "r"}] if mine["active"] or mine.get("lingers") else []
+    if argv[:4] == ["containerapp", "job", "logs", "show"]:
+        run = option(argv, "--execution")
+        if world.get("own_logs_gone") or run not in world["logs"]:
+            raise KeyError(run)
+        return "\n".join(world["logs"][run])
+    raise KeyError(line)
+
+
+def show(r, template=False):
+    return {"name": r["name"], "properties": {"status": r["status"], "startTime": r["start"], "endTime": r["end"], **({"template": r["template"]} if template else {})}}
+
+
+def start(world, name, body, *, by):
+    part = world["parts"][name]
+    world["n"] += 1
+    run = f"{name}-{world['n']:08d}" if by == "clock" else f"{name}-h{world['n']:04d}"
+    template = copy.deepcopy(body if by == "hand" else {"containers": part["properties"]["template"]["containers"]})
+    command = " ".join(template["containers"][0].get("command") or [])
+    report = world["reports"].get(next((k for k in world["reports"] if k in command), ""), None) if by == "hand" else part.get("report")
+    part["runs"].append({"name": run, "status": "Running", "start": iso(now()), "end": None, "template": template, "ends_after": world["run_calls"], "report": report})
+    return run
+
+
+def merge(old, new):
+    for k, v in new.items():
+        if isinstance(v, dict) and isinstance(old.get(k), dict):
+            merge(old[k], v)
+        else:
+            old[k] = v
+
+
+def tick(world):
+    """Time here is the number of calls: a change arrives, runs end and the clock starts the next ones after a few of them."""
+    for name, part in world["parts"].items():
+        if "pending" in part:
+            part["pending"]["at"] -= 1
+            if part["pending"]["at"] <= 0:
+                body = part.pop("pending")["body"]["properties"]
+                if "template" in body:
+                    part["properties"]["template"] = body["template"]
+                    if "revisions" in part:
+                        if part["properties"]["configuration"].get("activeRevisionsMode") != "Multiple":
+                            for r in part["revisions"].values():
+                                r["active"] = False
+                        part["revisions"][body["template"]["revisionSuffix"]] = {"active": True, "created": iso(now()), "template": {**body["template"], **world.get("revision_differs", {})}}
+                merge(part["properties"]["configuration"], body.get("configuration", {}))
+                part["properties"]["provisioningState"] = "Succeeded"
+        for r in part.get("runs", []):
+            if r["status"] == "Running" and "ends_after" in r:
+                r["ends_after"] -= 1
+                if r["ends_after"] <= 0:
+                    r["status"], r["end"] = r.get("becomes", "Succeeded"), iso(now() + timedelta(seconds=1))
+                    if r["report"] is not None:
+                        doc = {**({"run": r["name"]} if "-h" in r["name"] else {}), **r["report"]}
+                        if "generation" in doc:
+                            world["generation"] += 1
+                            doc["generation"] = world["generation"]
+                        if "generation" in doc and world.get("lines"):
+                            world["logs"][r["name"]] = [world.get("prefix", "R55") + " " + json.dumps({"generation": doc["generation"], **x}) for x in world["lines"]]
+                            continue
+                        world["logs"][r["name"]] = ["noise", world.get("prefix", "R55") + " " + json.dumps(doc)] * (2 if world.get("double_logs") else 1)
+        if part.get("every"):
+            part["since"] = part.get("since", 0) + 1
+            if part["since"] >= part["every"] and not any(r["status"] == "Running" for r in part["runs"]):
+                part["since"] = 0
+                start(world, name, None, by="clock")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

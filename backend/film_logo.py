@@ -46,11 +46,12 @@ def clean(raw, *, remove_background=False, white=False):
                 im = ImageOps.exif_transpose(im).convert("RGBA")
         im.thumbnail(KEPT)
         colour, alpha = im.convert("RGB"), im.getchannel("A")
-        if remove_background:
-            w, h = im.size
-            corners = [im.getpixel(p) for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+        w, h = im.size
+        corners = [im.getpixel(p) for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+        # 5.5 (R240): a logo that is see-through already has no background to take away; it stays as it is
+        if remove_background and not (any(c[3] < 250 for c in corners) or sum(alpha.histogram()[:16]) * 100 >= w * h):
             plain = corners[0][:3]
-            if any(c[3] < 250 or max(abs(a - b) for a, b in zip(c[:3], plain)) > 24 for c in corners):
+            if any(max(abs(a - b) for a, b in zip(c[:3], plain)) > 24 for c in corners):
                 raise LogoRefused("logo_background_not_plain")
             apart = ImageChops.difference(colour, Image.new("RGB", im.size, plain)).split()
             far = ImageChops.lighter(ImageChops.lighter(*apart[:2]), apart[2])

@@ -25,13 +25,16 @@ import r184_observability as diag
 from azure.data.tables import TableServiceClient
 from azure.identity import ManagedIdentityCredential
 
-from fal_capacity_ledger import Ledger
+from fal_capacity_ledger import Ledger, price_cards
+from ledger_key_names import ROLE_KEYS
+from ledger_key_writer import key_jobs, switched_on
 from ledger_writer_service import CachedJwks, WriterConfig, create_app
 
 
 def build_app():
     started, started_at = time.monotonic(), datetime.now(timezone.utc).isoformat()
-    cfg = WriterConfig.from_env()
+    keys = switched_on(os.environ)                       # 5.5 (R210): off unless LEDGER_KEY_VERSIONS is 1
+    cfg = WriterConfig.from_env(more_roles=(ROLE_KEYS,) if keys else ())
     entry = cfg.entry
     if os.environ["AZURE_CLIENT_ID"] != entry["identity"]:
         raise RuntimeError("AZURE_CLIENT_ID is not this writer's inventory identity")
@@ -49,14 +52,17 @@ def build_app():
         raise RuntimeError("LEDGER_TAG_SECRET must be at least 32 bytes")
     ledger = Ledger(table, account=cfg.account, environment=cfg.environment,
                     clock=lambda: datetime.now(timezone.utc), shapes=json.loads(os.environ["LEDGER_SHAPES"]),
-                    owner_oids=list(cfg.owner_oids), tag_secret=secret)
+                    owner_oids=list(cfg.owner_oids), tag_secret=secret,
+                    cards=price_cards(os.environ["LEDGER_PRICE_CARDS"]) if "LEDGER_PRICE_CARDS" in os.environ else None,
+                    coverage=os.environ.get("LEDGER_COVERAGE"),        # set but empty is refused, as any other wrong value
+                    residual_accepted=os.environ.get("LEDGER_COVERAGE_RESIDUAL"))      # the terms the read ``coverage`` names; anything else is refused
     init = os.environ.get("LEDGER_INIT_ACCOUNT")
     if init is not None:
         if init != cfg.account:
             raise RuntimeError("LEDGER_INIT_ACCOUNT does not name this writer's account")
         print(json.dumps({"ledger": "init-account", "account": cfg.account, "result": ledger.ensure_account()}),
               flush=True)
-    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url))
+    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url), key_versions=key_jobs(os.environ) if keys else False)
     diag.startup("writer", started, started_at, stage="initialized")
     return app
 

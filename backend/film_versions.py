@@ -50,14 +50,19 @@ from uuid import UUID
 PARTITION = "film-versions-v1"
 INTENT, APPROVED, EXPIRED, READY, FAILED = "intent", "approved", "expired", "ready", "failed"
 FINAL = frozenset({EXPIRED, READY, FAILED})
-KINDS = frozenset({"film", "stills", "voice", "words"})
+KINDS = frozenset({"film", "stills", "voice", "words", "one", "check"})      # "check" (5.5, R197): finished files are looked at again; "one" (5.5, R243): a finished voice-over's languages in one file
 LOOKS = frozenset({"stills", "words"})        # previews and suggestions: they have a smaller daily limit of their own
+QUIET = LOOKS | {"check"}                      # never stands in the way of a finished video, in the list or while one is made. A check
+                                               # counts against the main limit: suggestions must not use up what lets a paid film be seen
 INTENT_FOR = timedelta(minutes=15)
 SURE = timedelta(seconds=60)                   # far longer than one table request can live
-MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2}
+MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2, "one": 2, "check": 2}
 RUN_SECONDS = 900                              # one run's fixed longest time; the deployment sets the same limit
 LEASE = timedelta(seconds=RUN_SECONDS + 120)
-MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024}          # stills travel inside one answer
+MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024, "check": 64 * 1024}          # stills travel inside one answer
+MAX_ONE = 500 * 1024 * 1024                    # the one file must also pass the download's own limit
+JOB_DISK = 7 * 1024 * 1024 * 1024              # of the 8 GiB that Azure gives a job with 2 CPU
+SPARE_DISK = 64 * 1024 * 1024
 MAX_DOC = 30_000                               # one table property holds 32K characters
 PAGE = 200
 
@@ -83,6 +88,9 @@ _ACCOUNT = r"/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/
 _SKU = r"[A-Z][0-9]{1,2}/[a-z0-9]{2,30}"                      # SKU/region
 _RATES = {"speech": "STUDIO_SPEECH_MICRO_PER_MILLION", "translate": "STUDIO_TRANSLATOR_MICRO_PER_MILLION",
           "model_in": "STUDIO_MODEL_IN_MICRO_PER_MILLION", "model_out": "STUDIO_MODEL_OUT_MICRO_PER_MILLION"}
+# 5.5 (R256): this price is also the switch of the high-definition voices. Without it every rate, digest and price is the
+# one of 5.4.4. With it the services' digest is another one, so it is set only while nothing is open.
+_HD_RATE = {"speech_hd": "STUDIO_SPEECH_HD_MICRO_PER_MILLION"}
 
 
 # 5.4 part 3: which services, models and prices an approval is for. The API and the job have the same values; their
@@ -103,10 +111,66 @@ def services(env):
 
 def output_room(kind, base, settings):
     """The most one run may store. A voice-over copies the picture, so its size is known; a logo encodes it again."""
+    if kind == "one":
+        return one_file_room(kind, base, settings)
     if kind != "voice":
         return MAX_OUTPUT[kind]
     picture = MAX_OUTPUT["film"] if settings.get("logo") else base["size_bytes"]
-    return len(settings["voice"]["languages"]) * (picture + base["seconds"] * 20_000 + 2 * 1024 * 1024)
+    return len(settings["voice"]["languages"]) * picture + _sounds(base, settings["voice"]["languages"]) + one_file_room(kind, base, settings)
+
+
+def sentence_room(base, settings):
+    """5.5 (R242): the most that the kept sentences of a voice-over can take, for all its runs together: twice the film's length
+    of raw sound for each language. What is longer can never fit the film, and ends the version."""
+    if settings.get("words"):                                 # a language task's own answers, each at most as large as its result
+        return 2 * MAX_OUTPUT["words"]
+    spoken = settings.get("voice")
+    return len(spoken["languages"]) * (2 * base["seconds"] * 48_000 * 2 + 1024 * 1024) if spoken else 0
+
+
+KEPT = ("voice", "words")                       # every paid answer of these is kept, so a run that starts again does not pay for it again
+
+
+def whole_room(kind, base, settings, keep):
+    """What an approval holds: every run's output and, switched on, the kept sentences once."""
+    return MAX_RUNS[kind] * output_room(kind, base, settings) + (sentence_room(base, settings) if keep and kind in KEPT else 0)
+
+
+def keeps(version):
+    """True: this version's approval holds the room, so its finished sentences are kept. One from before, or switched off: no."""
+    args = version["kind"], version["base"], version["settings"]
+    return version["kind"] in KEPT and version["heldBytes"] >= whole_room(*args, True)
+
+
+def _sounds(base, languages):
+    return len(languages) * (base["seconds"] * 20_000 + 2 * 1024 * 1024)
+
+
+def one_file_room(kind, base, settings):
+    """5.5: the most the one file can take: the picture once, and every language's sound and captions. 0: there is none."""
+    if kind == "one":
+        picture, languages = max(f["size_bytes"] for f in settings["one"]["files"]), settings["one"]["languages"]
+    elif kind == "voice" and settings["voice"].get("together"):
+        picture, languages = MAX_OUTPUT["film"] if settings.get("logo") else base["size_bytes"], settings["voice"]["languages"]
+    else:
+        return 0
+    return picture + _sounds(base, languages)
+
+
+def disk_needed(kind, base, settings):
+    """The most one run has on its disk at one time."""
+    room = output_room(kind, base, settings) + SPARE_DISK
+    if kind in ("one", "check"):
+        return room + sum(f["size_bytes"] for f in settings[kind]["files"]) + (256 * 1024 * 1024 if kind == "check" else 0)
+    # a voice-over also needs its raw sound, the film with a logo, and one language's mix
+    return base["size_bytes"] + room + (base["seconds"] * 48_000 * 8 + MAX_OUTPUT["film"] * bool(settings.get("logo")) if kind == "voice" else 0)
+
+
+def one_file_fits(kind, base, settings):
+    """5.5, before anything is paid: the one file passes the download's limit, and a run has the disk for it."""
+    room = one_file_room(kind, base, settings)
+    _need(room <= MAX_ONE, "one_file_too_large")
+    _need(not room or disk_needed(kind, base, settings) <= JOB_DISK, "not_enough_disk")
 
 
 class Limits:
@@ -127,10 +191,11 @@ class Limits:
         self.storage = whole("STUDIO_FINISHING_STORAGE_BYTES", 1, 10**14)
         # 5.4 part 3: millionths of a dollar for a million units. Without them only their own kinds are off
         self.rates = {}
-        for unit, name in _RATES.items():
+        for unit, name in {**_RATES, **_HD_RATE}.items():
             raw = env.get(name, "")
             if re.fullmatch(r"[0-9]{1,12}", raw) and int(raw) > 0:
                 self.rates[unit] = int(raw)
+        self.keep = env.get("STUDIO_KEEP_SENTENCES") == "1"           # 5.5 (R242): a finished sentence is never paid for again
         named = services(env)
         priced = env.get("STUDIO_FINISHING_PRICES_READ", "")
         _need(re.fullmatch(r"\d{4}-\d{2}-\d{2}", priced), "versions_off")
@@ -138,7 +203,7 @@ class Limits:
             self.priced = datetime.fromisoformat(priced).replace(tzinfo=timezone.utc)
         except ValueError:
             raise VersionRefused("versions_off") from None
-        self.services = sha256(canonical({"services": named, "rates": self.rates, "read": priced}).encode()).hexdigest() if named and set(self.rates) == set(_RATES) else None
+        self.services = sha256(canonical({"services": named, "rates": self.rates, "read": priced}).encode()).hexdigest() if named and set(_RATES) <= set(self.rates) else None
 
     def one_run(self, settings):
         """The full possible price of one run: its computing and every paid call it may make, each made once."""
@@ -327,6 +392,10 @@ class Store:
         _need(doc is not None and (doc["project"], doc["owner"]) == (project, owner), "version_missing")
         return doc
 
+    def room_for(self, project, limits, kind, base, settings):
+        """Said before anything is paid. ``approve`` decides it again, in the same transaction that holds the room."""
+        _need(self._budget(project)[0]["stored"] + whole_room(kind, base, settings, limits.keep) <= limits.storage, "storage_full")
+
     def listed(self, project, owner):
         from azure.core.exceptions import AzureError
         try:
@@ -339,7 +408,7 @@ class Store:
         docs = [d for d in docs if d is not None and (d["project"], d["owner"]) == (project, owner)]
         docs.sort(key=lambda d: (d["createdAt"], d["id"]), reverse=True)
         # suggestions and stills never push a finished video off the page
-        kept = ([d for d in docs if d["kind"] not in LOOKS][:PAGE // 2 + 40] + [d for d in docs if d["kind"] in LOOKS])[:PAGE]
+        kept = ([d for d in docs if d["kind"] not in QUIET][:PAGE // 2 + 40] + [d for d in docs if d["kind"] in QUIET])[:PAGE]
         return sorted(kept, key=lambda d: (d["createdAt"], d["id"]), reverse=True)
 
     def description(self, project, owner, video):
@@ -444,7 +513,7 @@ class Store:
                 return have
             _need(not self.state(project)["stoppedAt"], "services_stopped")     # and no try of a description is used up
             more = []
-            if kind not in LOOKS:
+            if kind not in QUIET:
                 place = f"making:{project}:{base['quote_id']}"
                 other, etag = self._read(place)
                 _need(other is None or not self._open(self.get(other["id"]), self.clock()), "another_being_made")
@@ -477,7 +546,7 @@ class Store:
             b, betag = self._budget(doc["project"])
             _need(limits.project == doc["project"] and self.installed(doc["project"]), "versions_off")
             _need(not b["stoppedAt"], "services_stopped")     # the intent stays, and so does its message
-            room = MAX_RUNS[doc["kind"]] * output_room(doc["kind"], doc["base"], doc["settings"])
+            room = whole_room(doc["kind"], doc["base"], doc["settings"], limits.keep)
             look = doc["maximum"] if doc["kind"] in LOOKS else 0
             no = ("price_changed" if doc["maximum"] != MAX_RUNS[doc["kind"]] * limits.one_run(doc["settings"]) or doc["maximum"] > limits.version or doc["runPrice"] != limits.one_run(doc["settings"]) else
                   "daily_limit_reached" if b["spent"] + b["reserved"] + doc["maximum"] + limits.held_back > limits.daily else
