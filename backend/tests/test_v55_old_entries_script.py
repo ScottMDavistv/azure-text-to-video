@@ -48,7 +48,7 @@ def done(x=None, write=None):
     sys.exit(0)
 if a[:2] == ["account", "show"]: done({"id": arg("--subscription")})
 if a[:2] == ["resource", "list"] and "--resource-type" not in a:
-    done(st["others"] + [{"id": k, "name": k.split("/")[-1], "type": "Microsoft.App/jobs", "identity": {"userAssignedIdentities": {st["ids"] + st["runs_as"][k.split("/")[-1]]: {}}}}
+    done(st["others"] + [{"id": k, "name": k.split("/")[-1], "type": "Microsoft.App/jobs", "identity": {"type": "UserAssigned", "userAssignedIdentities": {st["ids"] + st["runs_as"][k.split("/")[-1]]: {}}}}
                          for k in st["arm"] if k.split("/")[-1] in st["runs_as"]])
 if a[:2] == ["resource", "list"]: done([{"id": k, "name": k.split("/")[-1]} for k in st["arm"] if ("/" + arg("--resource-type") + "/").lower() in k.lower() and not k.endswith(("/executions", "/revisions")) and "/executions/" not in k])
 if a[:3] == ["role", "assignment", "list"]:
@@ -96,6 +96,9 @@ if a[0] == "rest" and arg("--method") == "post" and arg("--url").endswith("/star
     if say.pop("other_setting", None): c["env"] = c["env"] + [{"name": "X", "value": "1"}]
     if say.pop("late_run", None): st["arm"][st["vid"].partition("/Microsoft.KeyVault")[0] + "/Microsoft.App/jobs/job-v501-prod-render/executions"]["value"].append({"name": "late", "properties": {"status": "Succeeded"}})
     if say.pop("late_right", None): st["rights"].append({**st["rights"][0], "id": "/later"})
+    if (late := say.pop("late_change", None)): st["rights"][0].update(late)                       # the same right, under the same ID
+    if say.pop("late_role", None): st["arm"]["/x/4633458b-17de-408a-b874-0445c86b69e6"]["properties"]["permissions"][0]["dataActions"].append("Microsoft.KeyVault/vaults/keys/read")
+    if say.pop("late_role_gone", None): del st["arm"]["/x/4633458b-17de-408a-b874-0445c86b69e6"]
     st["arm"][job + "/executions/" + run] = {"name": run, "properties": {"status": "Succeeded", "template": body}}
     if not st.get("hides"): st["arm"][job + "/executions"]["value"].append({"name": run, "properties": {"status": "Succeeded"}})
     st["logs"][run] = ["starting", "R55CHECK " + json.dumps(say)] * 2
@@ -103,6 +106,23 @@ if a[0] == "rest" and arg("--method") == "post" and arg("--url").endswith("/star
 if a[0] == "rest" and "api.loganalytics.io" in arg("--url"):
     run = json.load(open(arg("--body")[1:], encoding="utf-8"))["query"].split("startswith '")[1].split("-'")[0]
     done({"tables": [{"columns": [{"name": "t"}, {"name": "l"}], "rows": [["x", l] for l in st["logs"][run]]}]})
+if a[0] == "rest" and arg("--method") == "post":                    # what runs as this identity, as Azure lists it
+    at = arg("--url")
+    if at.startswith("@"): at, first = open(at[1:], encoding="utf-8").read(), False
+    else:
+        first = True
+        assert json.load(open(arg("--uri-parameters")[1:], encoding="utf-8")) == {"api-version": "2021-09-30-preview"}
+    me = at.replace("https://management.azure.com", "").partition("?")[0]
+    assert me.endswith("/listAssociatedResources"), me
+    me = me.rpartition("/")[0].lower()
+    if me in map(str.lower, st["holders_refused"]): sys.exit("403")
+    mine = [{"id": k, "type": "microsoft.app/jobs"} for k in st["arm"] if (st["ids"] + st["runs_as"].get(k.split("/")[-1], "?")).lower() == me]
+    mine += [{"id": o["id"], "type": o["type"]} for o in st["others"] if me in [x.lower() for x in ((o.get("identity") or {}).get("userAssignedIdentities") or {})]]
+    mine += [x for who, x in st["more_holders"] if (st["ids"] + who).lower() == me]
+    mine = [x for x in mine if x["id"].split("/")[-1] not in st["unlisted"]]
+    pages = [mine[:1], mine[1:]] if len(mine) > 1 else [mine]
+    done({"totalCount": len(mine) + st["miscount"], "value": pages[0 if first else 1], **({"nextLink": at.partition("?")[0] + "?skiptoken=x&y=1"} if first and len(pages) > 1 else {})}
+         if first or len(pages) > 1 else {})
 if a[0] == "rest":
     at = arg("--url")
     if at.startswith("@"): at = open(at[1:], encoding="utf-8").read()                 # the next page
@@ -165,6 +185,9 @@ def state():
     arm |= program("containerApps", "ca-vr-prod-api", {"A": "b"})
     for j in ("job-v501-prod-render", "job-v501-prod-settlement", "job-r51-api-probe"):
         arm |= program("jobs", j, {}, "Manual", ["Succeeded", "Failed"])
+    runs_as = {"job-v501-prod-render": "id-v501-prod-render", "job-v501-prod-settlement": "id-v501-prod-settlement", "job-r184-lane-long": "id-vr-prod-lane-long"}
+    for job, who in runs_as.items():
+        arm[f"{RG}/Microsoft.App/jobs/{job}"]["identity"] = {"type": "UserAssigned", "userAssignedIdentities": {f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/{who}": {}}}
     rights = [{"id": f"{VID}/secrets/{n}/r/{i}", "scope": f"{VID}/secrets/{n}", "principalId": WHO[w], "principalType": "ServicePrincipal", "roleDefinitionId": "/x/" + READER,
                "roleDefinitionName": "Key Vault Secrets User", "name": str(i), "type": "T", **MORE} for i, (n, w) in enumerate((OLD | NOW).items())]
     for role, acts in {"owner": [], "ours": ["Microsoft.KeyVault/vaults/secrets/*"], "almost": ["Microsoft.KeyVault/vaults/secrets/readMetadata/action"]}.items():
@@ -175,9 +198,8 @@ def state():
     for at in DELEGATED:
         arm[at] = {"value": []}
     rights.append({"id": "/sub/r/9", "scope": f"/subscriptions/{SUB}", "principalId": "00000000-0000-4000-8000-0000000000dd", "principalType": "User", "roleDefinitionId": "/x/owner", "roleDefinitionName": "Owner", "name": "9", "type": "T", **MORE})
-    return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID, "older_on": False, "asked": [], "logs": {}, "ledger_over": [], "no_licence": "other", "odd_right": {}, "own_log": False, "ids": f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/",
-            "ledger": ledger(), "other": None, "others": [], "kept": 90,
-            "runs_as": {"job-v501-prod-render": "id-v501-prod-render", "job-v501-prod-settlement": "id-v501-prod-settlement", "job-r184-lane-long": "id-vr-prod-lane-long"}}
+    return {"arm": arm, "rights": rights, "writes": [], "deleted": {}, "open": False, "lose": 0, "ignore": False, "late": 0, "before": [], "vid": VID, "older_on": False, "asked": [], "logs": {}, "ledger_over": [], "no_licence": "other", "odd_right": {}, "own_log": False, "holders_refused": [], "more_holders": [], "unlisted": [], "miscount": 0, "ids": f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/",
+            "ledger": ledger(), "other": None, "others": [], "kept": 90, "runs_as": runs_as}
 
 
 PERSON = "00000000-0000-4000-8000-0000000000e1"
@@ -406,8 +428,8 @@ def test_a_wider_role_that_cannot_read_values_does_not_stop_it(run):
     (lambda s: _reader(s, principalId=WHO["id-vr-prod-lv-adopter"]), "readers are not exactly"),
     (lambda s: s["rights"][0].update(condition="@Resource[x] StringEquals 'y'"), "readers are not exactly"),
     (lambda s: _reader(s, scope=VID, roleDefinitionId="/x/ours", condition="@x"), "wider scope"),
-    (lambda s: s["others"].append({"id": "/x/vm", "name": "vm-old", "type": "Microsoft.Compute/virtualMachines", "identity": {"userAssignedIdentities": {f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/id-v501-prod-render": {}}}}), "runs as an old reader"),
-    (lambda s: s["others"].append({"id": "/x/job", "name": "elsewhere", "type": "Microsoft.App/jobs", "identity": {"userAssignedIdentities": {f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/id-v501-prod-render": {}}}}), "was not looked at"),
+    (lambda s: s["others"].append({"id": "/x/vm", "name": "vm-old", "type": "Microsoft.Compute/virtualMachines", "identity": {"type": "UserAssigned", "userAssignedIdentities": {f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/id-v501-prod-render": {}}}}), "runs as an old reader"),
+    (lambda s: s["others"].append({"id": "/x/job", "name": "elsewhere", "type": "Microsoft.App/jobs", "identity": {"type": "UserAssigned", "userAssignedIdentities": {f"{RG}/Microsoft.ManagedIdentity/userAssignedIdentities/id-v501-prod-render": {}}}}), "was not looked at"),
     (lambda s: s["arm"][f"{RG}/Microsoft.App/jobs/job-r184-lane-long/executions"]["value"].append({"properties": {"status": "Running"}}), "does not show its settings"),
     (lambda s: s["arm"][f"{RG}/Microsoft.App/jobs/job-r184-lane-long/executions"]["value"].append({"properties": {"status": "Running", "template": {"containers": [{"env": [{"name": "X", "value": "team-fal-render"}]}]}}}), "still names"),
     (lambda s: s["arm"][VID]["properties"].pop("softDeleteRetentionInDays"), "how long"),
@@ -550,6 +572,62 @@ def test_a_program_that_changed_since_step_one_needs_a_new_first_step(run):
     _env(st, "job-r184-adopter", NEW="1")
     code, same, said = run.dry(st, "off")
     assert code != 0 and same["writes"] == [] and "begin again with step rights" in flat(said)
+
+
+VM = {"id": "/x/vm", "name": "vm-old", "type": "Microsoft.Compute/virtualMachines"}
+LANE = {"id": "/x/else", "type": "Microsoft.App/jobs"}
+
+
+@pytest.mark.parametrize("break_it, word", [
+    (lambda s: (s["others"].append(VM), s["more_holders"].append(["id-v501-prod-render", {k: VM[k] for k in ("id", "type")}])), "runs as an old reader"),       # silent in the one list, named in the other
+    (lambda s: (s["others"].append(VM), s["holders_refused"].append(s["ids"] + "id-v501-prod-render")), "so it is not known"),                              # silent, and it cannot be found out
+    (lambda s: (s["others"].append({**VM, "identity": None}), s["holders_refused"].append(s["ids"] + "id-vr-prod-lane-long")), "so it is not known"),
+    (lambda s: s["others"].append({**VM, "type": "Microsoft.MachineLearningServices/workspaces"}), "may leave this kind out"),
+    (lambda s: s["others"].append({**VM, "identity": {"type": "SystemAssigned, UserAssigned"}}), "does not show its identity whole"),
+    (lambda s: s["others"].append({**VM, "identity": {"userAssignedIdentities": None}}), "does not show its identity whole"),
+    (lambda s: s.update(miscount=1), "is not whole"), (lambda s: s["more_holders"].append(["id-v501-prod-render", LANE]), "was not looked at"),
+    (lambda s: s["unlisted"].append("job-r184-lane-long"), "two lists do not agree"),
+    (lambda s: (s["runs_as"].pop("job-v501-prod-render")), "another identity than")])
+def test_a_resource_whose_identity_is_not_known_stops_every_change(run, break_it, word):
+    assert run(state(), "rights")[0] == 0
+    plan, st = run.file("rights", "plan"), state()
+    break_it(st)
+    code, same, said = run(st, "rights")
+    assert code != 0 and same["writes"] == [] and word in flat(said), said
+    code, same, said = run.apply(st, "rights", plan)
+    assert code != 0 and same["writes"] == [] and word in flat(said), said
+
+
+def test_resources_without_an_identity_stand_in_the_plan_and_a_new_one_stops_it(run):
+    st = {**state(), "others": [VM, {"id": VID + "/secrets/x", "type": "Microsoft.KeyVault/vaults/secrets"}, {"id": "/x/own", "name": "own", "type": "T/t", "identity": {"type": "SystemAssigned"}}]}
+    assert run(st, "rights")[0] == 0
+    plan = run.file("rights", "plan")
+    assert json.loads(Path(plan[1]).read_text())["facts"]["withoutIdentity"] == ["/x/vm"]
+    code, same, said = run.apply({**st, "others": [*st["others"], {**VM, "id": "/x/new"}]}, "rights", plan)
+    assert code != 0 and same["writes"] == [] and "from the reviewed plan" in flat(said)
+    assert run.apply(st, "rights", plan)[0] == 0
+
+
+@pytest.mark.parametrize("over", [{"late_change": c} for c in ({"description": "x"}, {"condition": "@x", "conditionVersion": "2.0"}, {"principalType": "Group"}, {"principalId": "00000000-0000-4000-8000-0000000000ee"},
+                                                               {"roleDefinitionId": "/x/almost"}, {"delegatedManagedIdentityResourceId": "/x"}, {"news": "x"})] + [{"late_role": True}, {"late_role_gone": True}])
+def test_the_same_right_with_other_words_or_another_meaning_stops_right_before_the_change(run, over):
+    """The ID stays. The change comes after the long look, together with the ledger's word."""
+    assert run(state(), "rights")[0] == 0
+    code, same, said = run({**state(), "ledger_over": [[1, over]]}, "rights", "-Apply", *GO, *run.file("rights", "plan"))
+    assert code != 0 and same["writes"] == [] and len(same["asked"]) == 1, said
+
+
+@pytest.mark.parametrize("when", ["before the plan", "right before the change"])
+def test_a_right_is_not_given_back_when_its_role_means_something_else_by_now(run, when):
+    st = run.after("rights")
+    back = ["-Undo", "-Receipt", run.file("rights", "receipt")[1]]
+    if when == "before the plan":
+        st["arm"]["/x/" + READER]["properties"]["permissions"][0]["dataActions"].append("Microsoft.KeyVault/vaults/keys/read")
+        code, same, said = run.dry(st, "rights", *back)
+    else:
+        assert run.dry(st, "rights", *back)[0] == 0
+        code, same, said = run({**st, "ledger_over": [[1, {"late_role": True}]]}, "rights", "-Undo", "-Apply", *GO, *run.file("rights", "undo-plan"))
+    assert code != 0 and same["writes"] == [] and "means something else than when the right was taken" in flat(said), said
 
 
 @pytest.mark.parametrize("change", [{"id": "/another"}, {"description": "x"}, {"conditionVersion": "2.0"}, {"condition": "@x"}, {"principalType": "Group"}, {"delegatedManagedIdentityResourceId": "/x"}, {"type": "U"}, {"news": "x"}])
