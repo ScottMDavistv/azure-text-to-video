@@ -166,6 +166,49 @@ PASS = {"step": "studio-back-build", "result": "PASS", **{k: BUILD[k] for k in (
         "image": f"{BUILD['registry']}/{BUILD['repository']}@sha256:{'d' * 64}"}
 
 
+def built_now(tmp, image=PASS["image"]):
+    """``back/studio.json`` as it is once the real build has given its digest (back/README.md)."""
+    plan = json.loads(GO.read_text())
+    plan.pop("held_for")
+    plan["forms"]["STUDIO_BACK_IMAGE"] = image.replace(".", "\\.")
+    for d in ("plans", "back", "checks"):
+        shutil.copytree(ROOT / "deploy/r55" / d, tmp / "r55" / d, dirs_exist_ok=True)
+    (tmp / "r55/back/studio.json").write_text(json.dumps(plan))
+    return tmp / "r55/back/studio.json"
+
+
+def test_the_way_back_cannot_be_sealed_before_its_image_is_built(tmp_path, monkeypatch, capsys):
+    plan = json.loads(GO.read_text())
+    v = {**values(plan), "STUDIO_BACK_IMAGE": PASS["image"], "PAGE_SHA256": BUILD["page_sha256"]}
+    with pytest.raises(sp.NotWhole, match="STUDIO_BACK_IMAGE does not have its form"):       # also past the line that holds it
+        sp.seal(plan, v, root=ROOT / "deploy/r55")
+    for n in ("v", "s"):
+        (tmp_path / f"{n}.json").write_text("{}")
+    assert sp.main([str(GO), str(tmp_path / "v.json"), str(tmp_path / "o.json"), "--start", str(tmp_path / "s.json"), "--receipts", "x"]) == 2 and "the real build of Studio's way back" in capsys.readouterr().out
+
+
+PLAIN = "acrv437adb5497afca.azurecr.io/v43/bc54864a6f2a/studio@sha256:" + "4" * 64                        # the live 5.4.4 is another digest in the same place
+
+
+@pytest.mark.parametrize("over,ok", [({}, True), ({"STUDIO_BACK_IMAGE": PLAIN}, False), ({"STUDIO_BACK_IMAGE": PASS["image"] + "0"}, False), ({"STUDIO_BACK_IMAGE": "x" + PASS["image"]}, False),
+                                     ({"PAGE_SHA256": "c085b9ce39186fb1912fd9f6b1724e38868dc3f4473dd0fe2a620e266af38ec0"}, False), ({"PAGE_SHA256": BUILD["page_sha256"][:-1]}, False), ({"PAGE_SHA256": BUILD["page_sha256"].upper()}, False)])
+def test_once_it_is_built_only_the_reviewed_pair_is_sealed(over, ok, tmp_path):
+    """Review of the way back, number 1: with the plain 5.4.4 everything passed, and then the list of versions was refused."""
+    path = built_now(tmp_path)
+    plan = json.loads(path.read_text())
+    v = {**values(plan), "STUDIO_BACK_IMAGE": PASS["image"], "PAGE_SHA256": BUILD["page_sha256"], **over}
+    if ok:
+        assert PASS["image"] in sp.seal(plan, v, root=tmp_path / "r55")
+    else:
+        with pytest.raises(sp.NotWhole, match="does not have its form"):
+            sp.seal(plan, v, root=tmp_path / "r55")
+
+
+def test_the_plan_and_the_build_name_the_same_page():
+    plan = json.loads(GO.read_text())
+    assert plan["forms"]["PAGE_SHA256"] == BUILD["page_sha256"] and plan["forms"]["STUDIO_BACK_IMAGE"].replace("\\.", ".").startswith(f"{BUILD['registry']}/{BUILD['repository']}@sha256:")
+
+
 def seal_it(tmp, monkeypatch, path, receipt=PASS, leave=(), **over):
     plan = json.loads(path.read_text())
     v = {**values(plan), "STUDIO_BACK_IMAGE": PASS["image"], plan["way_back"]["page"].strip("@"): BUILD["page_sha256"], **over}
@@ -179,6 +222,7 @@ def seal_it(tmp, monkeypatch, path, receipt=PASS, leave=(), **over):
 @lines
 @pytest.mark.parametrize("path", [MP4, GO], ids=lambda p: p.stem)
 def test_with_the_receipt_it_is_sealed_and_the_hash_covers_the_way_back(path, tmp_path, monkeypatch, capsys):
+    path = built_now(tmp_path) if path == GO else path
     assert seal_it(tmp_path, monkeypatch, path) == 0, capsys.readouterr().out
     got = json.loads((tmp_path / "out.json").read_text())["way_back"]
     assert got["image"] == PASS["image"] and got["page"] == BUILD["page_sha256"]
