@@ -1,4 +1,137 @@
 {
+ "asked, one file off": [
+  "lv-version-preview",
+  {
+   "kind": "voice",
+   "logo": null,
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
+   "voice": {
+    "captions": true,
+    "languages": [
+     {
+      "language": "en",
+      "voice": "en-US-JennyNeural"
+     },
+     {
+      "language": "fr",
+      "voice": "fr-FR-DeniseNeural"
+     }
+    ],
+    "scene_percent": 25,
+    "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
+   },
+   "words": null
+  },
+  {
+   "approve_before": "2026-12-20T13:41:01+00:00",
+   "kind": "voice",
+   "maximum_micro": 202100,
+   "money": {
+    "daily_micro": 2800000,
+    "preview_daily_micro": 250000,
+    "preview_reserved_micro": 0,
+    "preview_spent_micro": 0,
+    "reserved_micro": 0,
+    "spent_micro": 406710,
+    "storage_bytes": 53687091200,
+    "stored_bytes": 5874574
+   },
+   "probably_too_long": [],
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
+   "seconds": 10,
+   "settings": {
+    "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+    "units": {
+     "speech": 70
+    },
+    "voice": {
+     "captions": true,
+     "languages": [
+      {
+       "billed": 36,
+       "language": "en",
+       "voice": "en-US-JennyNeural"
+      },
+      {
+       "billed": 34,
+       "language": "fr",
+       "voice": "fr-FR-DeniseNeural"
+      }
+     ],
+     "scene_percent": 25,
+     "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
+    }
+   },
+   "settings_digest": "3e82237a16e9369b09ce41446e1fba19314b025d408edb0c396dd6a77a983868"
+  }
+ ],
+ "asked, one file on": [
+  "lv-version-preview",
+  {
+   "kind": "voice",
+   "logo": null,
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
+   "voice": {
+    "captions": true,
+    "languages": [
+     {
+      "language": "en",
+      "voice": "en-US-JennyNeural"
+     },
+     {
+      "language": "fr",
+      "voice": "fr-FR-DeniseNeural"
+     }
+    ],
+    "scene_percent": 25,
+    "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
+   },
+   "words": null
+  },
+  {
+   "approve_before": "2026-12-20T13:41:01+00:00",
+   "kind": "voice",
+   "maximum_micro": 202100,
+   "money": {
+    "daily_micro": 2800000,
+    "preview_daily_micro": 250000,
+    "preview_reserved_micro": 0,
+    "preview_spent_micro": 0,
+    "reserved_micro": 0,
+    "spent_micro": 406710,
+    "storage_bytes": 53687091200,
+    "stored_bytes": 5874574
+   },
+   "probably_too_long": [],
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
+   "seconds": 10,
+   "settings": {
+    "services": "6a46ea27ede2a16aab34730f3f440e28337884cfcf66815ac65558c04ad60fa1",
+    "units": {
+     "speech": 70
+    },
+    "voice": {
+     "captions": true,
+     "languages": [
+      {
+       "billed": 36,
+       "language": "en",
+       "voice": "en-US-JennyNeural"
+      },
+      {
+       "billed": 34,
+       "language": "fr",
+       "voice": "fr-FR-DeniseNeural"
+      }
+     ],
+     "scene_percent": 25,
+     "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d",
+     "together": true
+    }
+   },
+   "settings_digest": "74fb33b6662287da02c1ba32f3d6e78f07d034cec35d258f1b7179f25cd4f4de"
+  }
+ ],
  "captions 1": [
   "lv-version-captions",
   "film-versions/00000000-0000-0000-0000-000000001001/captions",
@@ -209,7 +342,7 @@
      "kind": "voice",
      "maximum_micro": 203860,
      "notes": null,
-     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
      "reason": "services_changed",
      "seconds": 10,
      "settings": {
@@ -242,7 +375,7 @@
        "together": true
       }
      },
-     "settings_digest": "c4d9de19558bb0a54ff286e159ce27aa8e25e73e12acc42ddcc8a38d164f59bb",
+     "settings_digest": "2d005347a97dc58095ba02b14bc658b7535594bd413000ddb6e2edc0f101c4fe",
      "state": "failed",
      "version_id": "00000000-0000-0000-0000-000000001005"
     },
@@ -458,7 +591,7 @@
      "kind": "voice",
      "maximum_micro": 202280,
      "notes": null,
-     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
      "reason": null,
      "seconds": 10,
      "settings": {
@@ -530,7 +663,7 @@
        "together": true
       }
      },
-     "settings_digest": "cb165d55eccf608e678407328441044c0255f07457f3723cfa486cfde6c5f8ef",
+     "settings_digest": "d6a28744e0685b2c4b3dff59a63c023fcd4ee3277dbc1c89d908509978e87260",
      "state": "ready",
      "version_id": "00000000-0000-0000-0000-000000001004"
     },
@@ -602,7 +735,7 @@
      "kind": "voice",
      "maximum_micro": 208260,
      "notes": null,
-     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
      "reason": null,
      "seconds": 10,
      "settings": {
@@ -654,7 +787,7 @@
        "tone": "calm"
       }
      },
-     "settings_digest": "a964f9ade19cd496c365945b229c40ab039abf7d01ac9087280126bb63229df6",
+     "settings_digest": "b50ec27ba9cd1aa87634b0df7db05603d456de7b599649fb065afdbb86c3166b",
      "state": "ready",
      "version_id": "00000000-0000-0000-0000-000000001003"
     },
@@ -672,7 +805,7 @@
      "kind": "one",
      "maximum_micro": 200000,
      "notes": null,
-     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
      "reason": null,
      "seconds": 10,
      "settings": {
@@ -718,7 +851,7 @@
        ]
       }
      },
-     "settings_digest": "a28cf03ecec45ec73cfce10c0399a6ab9d8e4cec90396663a4ad62bb093c4dab",
+     "settings_digest": "7a0336a71658caf9413e414844d79b72e3279b820a4aa7240aaf81444e90b37b",
      "state": "ready",
      "version_id": "00000000-0000-0000-0000-000000001002"
     },
@@ -784,7 +917,7 @@
      "kind": "voice",
      "maximum_micro": 202880,
      "notes": null,
-     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
      "reason": null,
      "seconds": 10,
      "settings": {
@@ -815,7 +948,7 @@
        "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
       }
      },
-     "settings_digest": "656113cde690f51d11c2da9083ccfc05b72763705829ae6e24f49da204419da9",
+     "settings_digest": "3bc6129b8600f6f4908ecbeb013d2e42f6125d9b78eb07b6b166275d12c09b74",
      "state": "ready",
      "version_id": "00000000-0000-0000-0000-000000001001"
     }
@@ -900,7 +1033,7 @@
      "kind": "voice",
      "maximum_micro": 202880,
      "notes": null,
-     "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+     "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
      "reason": null,
      "seconds": 10,
      "settings": {
@@ -931,7 +1064,7 @@
        "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
       }
      },
-     "settings_digest": "656113cde690f51d11c2da9083ccfc05b72763705829ae6e24f49da204419da9",
+     "settings_digest": "3bc6129b8600f6f4908ecbeb013d2e42f6125d9b78eb07b6b166275d12c09b74",
      "state": "ready",
      "version_id": "00000000-0000-0000-0000-000000001001"
     }
@@ -1034,7 +1167,7 @@
    "kind": "voice",
    "maximum_micro": 202880,
    "notes": null,
-   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
    "reason": null,
    "seconds": 10,
    "settings": {
@@ -1065,7 +1198,7 @@
      "script": "9f38a299377a75a8a2670da73c0e50b83c334a81acba4719f51e04107995963d"
     }
    },
-   "settings_digest": "656113cde690f51d11c2da9083ccfc05b72763705829ae6e24f49da204419da9",
+   "settings_digest": "3bc6129b8600f6f4908ecbeb013d2e42f6125d9b78eb07b6b166275d12c09b74",
    "state": "ready",
    "version_id": "00000000-0000-0000-0000-000000001001"
   }
@@ -1087,7 +1220,7 @@
    "kind": "one",
    "maximum_micro": 200000,
    "notes": null,
-   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
    "reason": null,
    "seconds": 10,
    "settings": {
@@ -1133,7 +1266,7 @@
      ]
     }
    },
-   "settings_digest": "a28cf03ecec45ec73cfce10c0399a6ab9d8e4cec90396663a4ad62bb093c4dab",
+   "settings_digest": "7a0336a71658caf9413e414844d79b72e3279b820a4aa7240aaf81444e90b37b",
    "state": "ready",
    "version_id": "00000000-0000-0000-0000-000000001002"
   }
@@ -1209,7 +1342,7 @@
    "kind": "voice",
    "maximum_micro": 208260,
    "notes": null,
-   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
    "reason": null,
    "seconds": 10,
    "settings": {
@@ -1261,7 +1394,7 @@
      "tone": "calm"
     }
    },
-   "settings_digest": "a964f9ade19cd496c365945b229c40ab039abf7d01ac9087280126bb63229df6",
+   "settings_digest": "b50ec27ba9cd1aa87634b0df7db05603d456de7b599649fb065afdbb86c3166b",
    "state": "ready",
    "version_id": "00000000-0000-0000-0000-000000001003"
   }
@@ -1481,7 +1614,7 @@
    "kind": "voice",
    "maximum_micro": 202280,
    "notes": null,
-   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
    "reason": null,
    "seconds": 10,
    "settings": {
@@ -1553,7 +1686,7 @@
      "together": true
     }
    },
-   "settings_digest": "cb165d55eccf608e678407328441044c0255f07457f3723cfa486cfde6c5f8ef",
+   "settings_digest": "d6a28744e0685b2c4b3dff59a63c023fcd4ee3277dbc1c89d908509978e87260",
    "state": "ready",
    "version_id": "00000000-0000-0000-0000-000000001004"
   }
@@ -1568,7 +1701,7 @@
    "kind": "voice",
    "maximum_micro": 203860,
    "notes": null,
-   "quote_id": "a3bf9b0c-ee7d-4391-acad-af6d0b70db80",
+   "quote_id": "160012c1-4e43-4e49-9c5d-508c70903bc5",
    "reason": "services_changed",
    "seconds": 10,
    "settings": {
@@ -1601,7 +1734,7 @@
      "together": true
     }
    },
-   "settings_digest": "c4d9de19558bb0a54ff286e159ce27aa8e25e73e12acc42ddcc8a38d164f59bb",
+   "settings_digest": "2d005347a97dc58095ba02b14bc658b7535594bd413000ddb6e2edc0f101c4fe",
    "state": "failed",
    "version_id": "00000000-0000-0000-0000-000000001005"
   }

@@ -17,7 +17,7 @@ from test_r54_versions import ASK, FILM, ROOT, SEND, VERSION, write
 
 HERE = Path(__file__).resolve()
 ANSWERS = json.loads((HERE.parent / "fixtures/r55-versions.json").read_text(encoding="utf-8"))
-READS = {k: v for k, v in ANSWERS.items() if v[0] != "lv-version-file"}
+READS = {k: v for k, v in ANSWERS.items() if v[0] not in ("lv-version-file", "lv-version-preview")}
 FILES = {k: v for k, v in ANSWERS.items() if v[0] == "lv-version-file"}
 EXTRA = {"hd_voices", "one_file", "prices", "tones"}
 LIST = ANSWERS["mixed"][2]
@@ -104,6 +104,16 @@ def test_it_asks_for_nothing_of_5_5():
         assert got[0] == 422 and not conn.calls
     got, conn, _ = write(FILM, "film-versions/preview", {"kind": "one", "quote_id": ASK["quote_id"], "from": BY["1"]["version_id"]}, 200, {})
     assert got[0] == 422 and not conn.calls
+
+
+def test_a_new_voice_over_works_once_the_one_file_is_switched_off_in_the_api():
+    """Why the plan takes that switch out of the API before it changes Studio. HD price, tones and prices may stay on."""
+    for name, status in (("asked, one file off", 200), ("asked, one file on", 502)):
+        _, sent, answer = ANSWERS[name]
+        got, conn, _ = write(FILM, "film-versions/preview", sent, 200, answer)
+        assert got[0] == status and len(conn.calls) == 1, name
+        if status == 200:
+            assert got[1] == answer
 
 
 def test_a_reason_of_5_5_is_read_in_the_list_and_never_passed_as_a_refusal():
