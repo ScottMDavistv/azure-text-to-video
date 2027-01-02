@@ -392,6 +392,7 @@ def test_scheduled_runs_whose_own_log_is_gone_are_no_good_runs(w):
 
 
 def test_the_same_report_twice_is_one_report(w):
+    w.pace = 0.005                                                            # a slow machine needs longer than 18 s for three runs in a row
     w.edit(lambda x: x.update(double_logs=True))
     assert w.run() == 0, w.said
 

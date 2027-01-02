@@ -290,7 +290,7 @@ def test_the_content_checks_settings_are_tried_with_one_harmless_sentence(st, mo
 FACTS = ("fits", "sameRequests", "sameBills", "booked", "tagsKnown", "nothingOpen", "explained", "idle")
 
 
-@pytest.mark.parametrize("change,good", [({}, True), *(({"back": {k: False}}, False) for k in FACTS), *(({"back": {k: None}}, False) for k in FACTS), ({"problem": "gap"}, False), ({"held": [{"row": "x"}]}, False), ({"moves": 1}, False), ({"kind": "refused"}, False)])
+@pytest.mark.parametrize("change,good", [({}, True), *(({"back": {k: False}}, False) for k in FACTS), *(({"back": {k: None}}, False) for k in FACTS), ({"problem": "gap"}, False), ({"open": 1}, False), ({"open": 21}, False), ({"open": None}, False), ({"open": "0"}, False), ({"open": True}, False), ({"moves": 1}, False), ({"kind": "refused"}, False)])
 def test_the_lasting_record_is_switched_off_only_when_every_fact_is_proven(monkeypatch, change, good):
     """The writer's answer as Lane 2 names it in its plan, section 4. Anything missing, open, unclear or moving is a no."""
     n = []
@@ -298,9 +298,12 @@ def test_the_lasting_record_is_switched_off_only_when_every_fact_is_proven(monke
     def read(kind):
         n.append(kind)
         facts = {**dict.fromkeys(FACTS, True), **change.get("back", {})}
-        back = {k: v for k, v in {"ok": all(facts.values()), **facts}.items() if v is not None}
-        held = change.get("held", []) + [{"row": str(i)} for i in range(change.get("moves", 0) * len(n))]
-        return SimpleNamespace(kind=change.get("kind", "committed"), result={"problem": change.get("problem"), "held": held, "back": back})
+        facts["open"] = change.get("open", 0)
+        if "moves" in change:
+            facts["open"] = len(n)
+        back = {k: v for k, v in {"ok": all(v for k, v in facts.items() if k != "open"), **facts}.items() if v is not None}
+        return SimpleNamespace(kind=change.get("kind", "committed"), result={"problem": change.get("problem"), "residual": "e" * 64, "held": [], "back": back})     # ``held`` may be short; it is not asked
     monkeypatch.setattr(ledger_identity, "connect", lambda env: SimpleNamespace(read=read))
     got, code = ask("coverage")
     assert (got["pass"], code) == (good, 0 if good else 1) and set(n) == {"coverage"}
+    assert not good or got["residual"] == "e" * 64                                        # ADMIN can read the exact value that he may accept

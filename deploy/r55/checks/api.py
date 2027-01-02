@@ -47,7 +47,8 @@ for name, method, path in (
         ("builds", "GET", f"/projects/{NOBODY}/long-video/builds"), ("build", "GET", f"/projects/{NOBODY}/long-video/quotes/{QUOTE}/build"), ("redo", "POST", f"/projects/{NOBODY}/long-video/quotes/{QUOTE}/redo"),
         ("prompts", "GET", f"/projects/{NOBODY}/long-video/quotes/{QUOTE}/prompts"), ("export", "GET", f"/projects/{NOBODY}/long-video/quotes/{QUOTE}/export"), ("jobCreate", "POST", f"/projects/{NOBODY}/jobs"),
         ("versionsOther", "GET", f"/projects/{NOBODY}/film-versions"), ("versionsMine", "GET", f"/projects/{mine}/film-versions"), ("start", "POST", f"/projects/{mine}/film-services/start"),
-        ("segments", "GET", f"/projects/{mine}/film-segments"), ("keys", "GET", f"/projects/{mine}/fal-keys")):
+        ("segments", "GET", f"/projects/{mine}/film-segments"), ("keys", "GET", f"/projects/{mine}/fal-keys"),
+        ("work", "GET", f"/projects/{mine}/work"), ("money", "GET", f"/projects/{mine}/long-video/quotes/{QUOTE}/money")):
     out[name] = told(method, path)
 status, doc = call("GET", writer + "/healthz")
 out["writer"] = {"status": status, **({k: doc.get(k) for k in ("ok", "protocol", "inventory")} if type(doc) is dict else {})}
